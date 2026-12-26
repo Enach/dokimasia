@@ -362,6 +362,7 @@ def initialize_workspace(
     env_path = root / ".env"
     config_dir = root / "config"
     mailboxes_dir = config_dir / "mailboxes"
+    custom_dir = config_dir / "custom"
     instance_path = config_dir / "instance.toml"
     mailbox_path = mailboxes_dir / "primary.toml"
 
@@ -374,8 +375,10 @@ def initialize_workspace(
     # and bind-mounted :ro into non-root UID 10001 containers regardless of host UID.
     config_dir.mkdir(parents=True, exist_ok=True)
     mailboxes_dir.mkdir(parents=True, exist_ok=True)
+    custom_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(config_dir, 0o755)
     os.chmod(mailboxes_dir, 0o755)
+    os.chmod(custom_dir, 0o755)
 
     generated_portal_password = ""
     portal_pw_hash = ""

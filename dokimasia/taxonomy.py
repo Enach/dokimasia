@@ -224,7 +224,7 @@ def _active_pack_bundle(ctx: dict) -> dict:
         inst = _instance.current_instance()
         dp = inst.detection_packs
         packs = dp.taxonomy_packs
-        custom = str(inst.resolve_path(dp.custom_taxonomy_file)) if dp.custom_taxonomy_file else ""
+        custom = str(inst.resolve_config_path(dp.custom_taxonomy_file)) if dp.custom_taxonomy_file else ""
         return _load_compiled_pack_bundle(packs, custom)
 
     return _load_compiled_pack_bundle(DEFAULT_TAXONOMY_PACKS, "")

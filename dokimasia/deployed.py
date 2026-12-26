@@ -206,8 +206,17 @@ def instance_config_proof() -> str | None:
     from .instance import load_instance
     from .brand_domains import load_brand_packs
     inst = load_instance(path)
-    custom = str(inst.resolve_path(inst.brands.custom_file)) if inst.brands.custom_file else ''
-    load_brand_packs(inst.brands.packs, custom_file=custom)
+    custom = str(inst.resolve_config_path(inst.brands.custom_file)) if inst.brands.custom_file else ''
+    try:
+        load_brand_packs(inst.brands.packs, custom_file=custom)
+    except FileNotFoundError as exc:
+        if custom and not Path(custom).is_file():
+            raise FileNotFoundError(
+                f"configured [brands].custom_file not found at {custom!r}; "
+                "place custom pack files under config/custom/ (e.g. "
+                'custom_file = "/config/custom/brands-custom.toml") or mount them read-only in Compose'
+            ) from exc
+        raise
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 

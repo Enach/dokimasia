@@ -39,6 +39,8 @@ ENUMS: dict[str, frozenset[str]] = {
         "payment_request_unknown_sender", "public_intel_match", "sender_auth_unverified",
         "dmarc_failed", "reply_redirect_sensitive_ask", "off_channel_sensitive_ask",
         "unverified_auth_payment", "brand_mismatch_risk", "pivot_unresolved",
+        "opaque_wrapper_auth_unverified", "opaque_wrapper_ungrounded",
+        "opaque_wrapper_tracker_unproven", "opaque_wrapper_incomplete",
     }),
     "recheck_reason": frozenset({
         "ocr_timeout", "timeout", "budget_exceeded", "limit", "invalid_output",

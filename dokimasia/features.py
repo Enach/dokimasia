@@ -1059,6 +1059,109 @@ def verified_single_from_dmarc_pass(msg, authserv_id: str, *, require_header_fro
     return trusted_auth_results(msg, authserv_id, require_header_from=require_header_from).dmarc == "pass"
 
 
+_RFC8058_POST_RE = re.compile(r"^\s*List-Unsubscribe\s*=\s*One-Click\s*$", re.I)
+_RFC8058_URI_RE = re.compile(r"<\s*(https://[^<>\s]+)\s*>", re.I)
+
+
+def verified_rfc8058_one_click(msg: EmailMessage, authserv_id: str) -> bool:
+    """Transient diagnostic sensor for cryptographically signed RFC 8058 One-Click headers.
+
+    Observation-only in v2026.12.22: never substitutes for DMARC pass or weakens live floors.
+    Requires:
+    - Single trusted edge stamp (`matched`, no duplicate stamp), unambiguous single `From`, `dmarc != 'fail'`
+    - Non-freemail, non-shared-mailbox, non-multi-tenant sender domain
+    - Exactly one `List-Unsubscribe` header containing a valid public HTTPS URI (no IP/punycode/userinfo)
+      and exactly one `List-Unsubscribe-Post: List-Unsubscribe=One-Click` header
+    - A passing `edge.dkim_passes` clause (`header.d` aligned with `From`'s PSL registrable domain,
+      `header.b` prefix uniquely matching one `DKIM-Signature` header) with no `l=` body-length tag
+      and `h=` covering `from`, `subject`, `list-unsubscribe`, and `list-unsubscribe-post`.
+    """
+    edge = trusted_auth_results(msg, authserv_id)
+    if (
+        edge.stamp != "matched"
+        or edge.duplicate_stamp
+        or edge.dmarc == "fail"
+        or edge.dkim != "pass"
+        or not edge.from_addr
+    ):
+        return False
+    from . import public_suffix as _psl
+    from_dom = edge.from_addr.rpartition("@")[2].strip().rstrip(".").lower()
+    own = _psl.registrable_domain(from_dom, require_known_suffix=True)
+    if (
+        not own
+        or own in FREEMAIL
+        or is_shared_mailbox_domain(from_dom)
+        or is_shared_mailbox_domain(own)
+        or is_multi_tenant_host(from_dom)
+        or is_multi_tenant_host(own)
+    ):
+        return False
+    unsub_hdrs = msg.get_all("List-Unsubscribe") or []
+    post_hdrs = msg.get_all("List-Unsubscribe-Post") or []
+    if len(unsub_hdrs) != 1 or len(post_hdrs) != 1:
+        return False
+    if not _RFC8058_POST_RE.fullmatch(str(post_hdrs[0] or "")):
+        return False
+    https_uris = _RFC8058_URI_RE.findall(str(unsub_hdrs[0] or ""))
+    if not https_uris:
+        return False
+    valid_https = False
+    for uri in https_uris:
+        parsed = safe_urlparse(uri)
+        if parsed is None:
+            return False
+        if parsed.scheme.lower() != "https":
+            continue
+        if parsed.username is not None or "@" in (parsed.netloc or ""):
+            return False
+        host = (parsed.hostname or "").strip().rstrip(".").lower()
+        if not host or "xn--" in host or "." not in host:
+            return False
+        try:
+            ipaddress.ip_address(host)
+            return False
+        except ValueError:
+            pass
+        if _psl.registrable_domain(host, include_private=False, require_known_suffix=True):
+            valid_https = True
+    if not valid_https:
+        return False
+
+    signatures = msg.get_all("DKIM-Signature") or []
+    required_h = {"from", "subject", "list-unsubscribe", "list-unsubscribe-post"}
+    for clause in edge.dkim_passes:
+        domains = clause.values("header.d")
+        prefixes = clause.values("header.b")
+        if len(domains) != 1 or len(prefixes) != 1:
+            continue
+        domain = _extract_ar_domain(domains[0], allow_address=False)
+        prefix = _clean_ar_token(prefixes[0])
+        if (
+            not domain
+            or _psl.registrable_domain(domain, require_known_suffix=True) != own
+            or not re.fullmatch(r"[A-Za-z0-9+/]{8,}=*", prefix)
+        ):
+            continue
+        matches = []
+        for field in signatures:
+            pairs = [item.strip().split("=", 1) for item in str(field).split(";") if item.strip()]
+            if any(len(item) != 2 for item in pairs):
+                continue
+            tags = {k.strip().lower(): re.sub(r"\s+", "", v) for k, v in pairs}
+            if (
+                len(tags) == len(pairs)
+                and tags.get("d", "").lower().rstrip(".") == domain
+                and tags.get("b", "").startswith(prefix)
+            ):
+                matches.append(tags)
+        if len(matches) == 1 and "l" not in matches[0]:
+            signed_h = {h.strip().lower() for h in matches[0].get("h", "").split(":") if h.strip()}
+            if required_h <= signed_h:
+                return True
+    return False
+
+
 def auth_diagnostics(msg: EmailMessage, authserv_id: str, auth: dict) -> dict[str, object]:
     """Return only finite states, never header contents, identities or server names."""
     stamp, _, _ = _trusted_stamp(msg, authserv_id)
@@ -3186,6 +3289,292 @@ def extract_links(
                 if len(found) >= max_links:
                     return found
     return found
+
+
+LINK_OCCURRENCE_LIMIT = 2048
+_OCC_AMP_RE = re.compile(r"&amp;(?=[a-zA-Z0-9_.-]+=)")
+
+
+def _canonical_occ_href(href: str) -> str:
+    path, sep, query = (href or "").strip().partition("?")
+    return path + sep + _OCC_AMP_RE.sub("&", query)
+
+
+_SELF_REDIRECT_TAIL_RE = re.compile(
+    r"//|https?://|(?:^|[?&])(?:url|target|dest|redirect|next|return)=",
+    re.I,
+)
+
+
+def _normalized_url_label(anchor: str) -> str:
+    """Return normalized URL label (host + path + query) when anchor starts with a URL, else ''."""
+    raw = str(anchor or "").strip()
+    if not raw.lower().startswith(("http://", "https://", "www.")):
+        return ""
+    tok = raw.split()[0]
+    parsed = safe_urlparse(tok if "//" in tok else "http://" + tok)
+    if parsed is None:
+        return tok.lower()
+    host = (parsed.hostname or "").strip(".").lower()
+    if not host:
+        return ""
+    path = (parsed.path or "/").rstrip("/") or "/"
+    query = f"?{parsed.query}" if parsed.query else ""
+    return f"{host}{path}{query}"
+
+
+def _is_direct_self_url_label(href: str, label_anchor: str) -> bool:
+    """True only when a hidden URL-shaped anchor directly matches the href itself (no tracker/redirect)."""
+    parsed_href = safe_urlparse(href)
+    if parsed_href is None:
+        return False
+    if parsed_href.username is not None or "@" in (parsed_href.netloc or ""):
+        return False
+    href_host = (parsed_href.hostname or "").strip(".").lower()
+    tok = str(label_anchor or "").strip().split()[0]
+    parsed_lbl = safe_urlparse(tok if "//" in tok else "http://" + tok)
+    if parsed_lbl is None:
+        return False
+    if parsed_lbl.username is not None or "@" in (parsed_lbl.netloc or ""):
+        return False
+    lbl_host = (parsed_lbl.hostname or "").strip(".").lower()
+    if not href_host or not lbl_host:
+        return False
+    if is_multi_tenant_host(href_host) or is_multi_tenant_host(lbl_host):
+        return False
+    # Require exact hostname equality modulo optional `www.` prefix (never differing subdomains).
+    if href_host != lbl_host and href_host.removeprefix("www.") != lbl_host.removeprefix("www."):
+        return False
+    # Reject any embedded redirect URL or open-redirect query token inside path/query.
+    raw_tail = (parsed_href.path or "") + (f"?{parsed_href.query}" if parsed_href.query else "")
+    decoded_tail = raw_tail
+    for _ in range(2):
+        step = unquote(decoded_tail)
+        if step == decoded_tail:
+            break
+        decoded_tail = step
+    if _SELF_REDIRECT_TAIL_RE.search(raw_tail) or _SELF_REDIRECT_TAIL_RE.search(decoded_tail):
+        return False
+    href_path = (parsed_href.path or "/").rstrip("/") or "/"
+    lbl_path = (parsed_lbl.path or "/").rstrip("/") or "/"
+    return href_path == lbl_path
+
+
+class _OccurrenceLinkParser(HTMLParser):
+    """HTML5-decoded occurrence scanner covering `<a>`, `<area>`, and `<base>` tags.
+
+    Unlike `_AnchorLinkParser` (which keeps `extract_links()` byte-identical), this parser
+    uses stdlib `HTMLParser`'s decoded attribute values so unquoted `href=...`, entity-encoded
+    schemes (`&#x68;ttps://...`), protocol-relative `//...`, and `<area href>` links are all
+    observed with exact parity against `shape_link_evidence()`.
+    """
+
+    SKIP = frozenset({"script", "style"})
+    _MAX_IMG_ALTS = 8
+
+    def __init__(self, *, max_candidates: int):
+        super().__init__(convert_charrefs=True)
+        self._max_candidates = max(0, int(max_candidates))
+        self._skip_depth = 0
+        self._cur_href: str | None = None
+        self._cur_text: list[str] = []
+        self._cur_alts: list[str] = []
+        self.anchors: list[tuple[str, str]] = []
+        self.truncated = False
+        self.incomplete = False
+
+    def _emit(self, href: str, text: str) -> None:
+        if len(self.anchors) >= self._max_candidates:
+            self.truncated = True
+            return
+        self.anchors.append((href, text))
+
+    def _flush_anchor(self) -> None:
+        if self._cur_href is None:
+            return
+        href = self._cur_href
+        visible = "".join(self._cur_text).strip()
+        if self._cur_alts:
+            alt_url = next(
+                (a.split()[0] for a in self._cur_alts if a.lower().startswith(("http://", "https://", "www."))),
+                "",
+            )
+            if not visible:
+                text = alt_url or " ".join(self._cur_alts).strip()
+            elif alt_url and not visible.lower().startswith(("http://", "https://", "www.")):
+                text = alt_url
+            else:
+                text = visible
+        else:
+            text = visible
+        self._cur_href = None
+        self._cur_text = []
+        self._cur_alts = []
+        self._emit(href, text)
+
+    @staticmethod
+    def _normalize_occ_href(raw: str | None) -> str:
+        s = (raw or "").strip()
+        low = s.lower()
+        if low.startswith(("http:", "https:")):
+            return s
+        if low.startswith("//"):
+            return "https:" + s
+        return ""
+
+    def handle_starttag(self, tag, attrs):
+        if self.truncated:
+            return
+        tag_l = (tag or "").lower()
+        if tag_l in self.SKIP:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if tag_l == "base":
+            for k, v in attrs or ():
+                if (k or "").lower() == "href" and v and v.strip():
+                    self.incomplete = True
+            return
+        if tag_l == "area":
+            href = ""
+            alt = ""
+            for k, v in attrs or ():
+                kl = (k or "").lower()
+                if kl == "href" and not href:
+                    href = self._normalize_occ_href(v)
+                elif kl == "alt" and v and not alt:
+                    alt = str(v).strip()
+            if href:
+                self._emit(href, alt)
+            return
+        if tag_l == "img" and self._cur_href is not None and len(self._cur_alts) < self._MAX_IMG_ALTS:
+            for k, v in attrs or ():
+                if (k or "").lower() == "alt" and v:
+                    alt = str(v).strip()
+                    if alt:
+                        self._cur_alts.append(alt)
+                    break
+            return
+        if tag_l == "a":
+            self._flush_anchor()
+            href = ""
+            for k, v in attrs or ():
+                if (k or "").lower() == "href":
+                    href = self._normalize_occ_href(v)
+                    break
+            if href:
+                self._cur_href = href
+                self._cur_text = []
+                self._cur_alts = []
+
+    def handle_endtag(self, tag):
+        tag_l = (tag or "").lower()
+        if tag_l in self.SKIP:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if tag_l == "a" and self._skip_depth == 0:
+            self._flush_anchor()
+
+    def handle_data(self, data):
+        if self._skip_depth == 0 and self._cur_href is not None and data:
+            self._cur_text.append(data)
+
+    def close(self):
+        self._flush_anchor()
+        super().close()
+
+
+def extract_link_occurrences(
+    msg: EmailMessage,
+    *,
+    max_occurrences: int = LINK_OCCURRENCE_LIMIT,
+    skip_dsn_encapsulated: bool = False,
+) -> dict:
+    """Bounded occurrence-level HTML link scan kept separate from `extract_links()` indexing.
+
+    Inspects every reachable HTML `<a>`, `<area>`, and `<base>` link occurrence (visible text
+    and image/area `alt` text, HTML5-decoded attributes) across MIME parts under its own
+    occurrence cap so repeated header/footer links never crowd out later unique links or
+    conceal a conflicting second URL-shaped label.
+    """
+    cap = max(1, int(max_occurrences))
+    leaves = list(_iter_content_leaf_parts(msg, include_dsn_encapsulated=not skip_dsn_encapsulated))
+    remaining = cap
+    truncated = False
+    incomplete = False
+    total = 0
+    seen_first: dict[str, dict] = {}
+    href_counts: dict[str, int] = {}
+    duplicate_hrefs: set[str] = set()
+    duplicate_conflicts: list[dict] = []
+
+    for part in leaves:
+        if part.get_content_type() != "text/html":
+            continue
+        try:
+            html = _decode_text_part(part)
+        except Exception:
+            incomplete = True
+            continue
+        if not html:
+            continue
+        parser = _OccurrenceLinkParser(max_candidates=remaining)
+        try:
+            parser.feed(html)
+            parser.close()
+        except Exception:
+            incomplete = True
+        if parser.incomplete:
+            incomplete = True
+        for href, text in parser.anchors:
+            if not href.lower().startswith(("http://", "https://")):
+                continue
+            total += 1
+            remaining -= 1
+            if remaining < 0:
+                truncated = True
+                break
+            canon = _canonical_occ_href(href)
+            href_counts[canon] = href_counts.get(canon, 0) + 1
+            label_norm = _normalized_url_label(text)
+            first = seen_first.get(canon)
+            if first is None:
+                seen_first[canon] = {
+                    "href": href,
+                    "anchor": text[:240],
+                    "url_label": label_norm,
+                }
+            else:
+                duplicate_hrefs.add(canon)
+                first_label = first["url_label"]
+                # Conflict when a repeated destination carries a differing normalized URL label
+                # (including same host with a different path), OR introduces a non-self URL label
+                # that the first occurrence lacked (hidden from extract_links()).
+                if label_norm and label_norm != first_label:
+                    if not first_label and _is_direct_self_url_label(href, text):
+                        first["url_label"] = label_norm
+                    else:
+                        duplicate_conflicts.append({
+                            "href": href,
+                            "first_anchor": first["anchor"][:120],
+                            "conflict_anchor": text[:120],
+                            "first_url_label": first_label[:160],
+                            "conflict_url_label": label_norm[:160],
+                        })
+        if parser.truncated or truncated:
+            truncated = True
+            break
+
+    return {
+        "total_occurrences": total,
+        "unique_hrefs": len(seen_first),
+        "href_counts": href_counts,
+        "has_duplicate_hrefs": bool(duplicate_hrefs),
+        "duplicate_conflicts": duplicate_conflicts,
+        "truncated": truncated,
+        "incomplete": incomplete,
+    }
 
 
 def risky_attachments(msg: EmailMessage) -> list[str]:
