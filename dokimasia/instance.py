@@ -956,6 +956,29 @@ class InstanceConfig:
         p = pathlib.Path(os.path.expanduser(raw))
         return p if p.is_absolute() else (self.config_dir / p).resolve()
 
+    def resolve_config_path(self, raw: str) -> pathlib.Path:
+        """Resolve a config-relative or container `/config/...` path against `self.config_dir`.
+
+        When running on the host (`config_dir != /config`), container paths under `/config/`
+        such as `/config/custom/brands-custom.toml` or legacy `/config/brands-custom.toml`
+        map onto `self.config_dir` rather than trying to read host `/config`.
+        """
+        text = str(raw or "").strip()
+        if not text:
+            return pathlib.Path("")
+        p = pathlib.Path(os.path.expanduser(text))
+        if p.is_absolute():
+            cfg_root = self.config_dir.resolve()
+            container_root = pathlib.Path("/config")
+            if p.is_relative_to(container_root):
+                rel = p.relative_to(container_root)
+                if ".." in rel.parts:
+                    raise ValueError(f"config path must not traverse parent directories: {raw!r}")
+                if cfg_root != container_root:
+                    return (cfg_root / rel).resolve()
+            return p
+        return (self.config_dir / p).resolve()
+
 
 def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:
     """Load and strictly validate a Dokimasia `instance.toml` file."""
