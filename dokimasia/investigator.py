@@ -2649,6 +2649,112 @@ def verify_evidence_contract(
 
     shared_compound_vetoes = tuple(flag_investigation.collect_vetoes(_shared_compound_blockers()))
 
+    # Mandatory opaque click-wrapper gate (evaluated BEFORE every early-return clearance route:
+    # iban_website, iban_context, sent_solicitation_proof, org_baseline_corroboration, aged_domain,
+    # ai_lowering, and grounded_ai). No early route may clear an unverified opaque click wrapper
+    # without DMARC pass, single-tracker consistency, grounding tool check, and positive corroboration
+    # (established history, CNAME ESP + aged sender, same-SLD + aged, or bulk + aged sender & tracker).
+    opaque_wrapper_present = "opaque_click_wrapper" in sig_codes
+    opaque_wrapper_blockers: tuple[str, ...] = ()
+    if opaque_wrapper_present:
+        rel_in_ow, _rel_out_ow = flag_investigation._two_way_counts(relation)
+        rel_junk_ow = int((relation or {}).get("in_junk") or 0)
+        established_sender_ow = rel_in_ow >= 3 and rel_junk_ow == 0
+        dom_rel_name_ow = (
+            str((domain_relation or {}).get("dom") or "").strip().lower()
+            if isinstance(domain_relation, dict) else ""
+        )
+        dom_rel_in_ow = int((domain_relation or {}).get("in_n") or 0) if isinstance(domain_relation, dict) else 0
+        dom_rel_junk_ow = int((domain_relation or {}).get("in_junk") or 0) if isinstance(domain_relation, dict) else 0
+        established_org_ow = bool(
+            not is_freemail_or_shared
+            and bool(sender_reg)
+            and dom_rel_name_ow == sender_reg
+            and dom_rel_in_ow >= 3
+            and dom_rel_junk_ow == 0
+            and rel_junk_ow == 0
+        )
+        cname_entries = sig.get("link_host_enrichment") or sig.get("link_host_cname_context") or ()
+        mismatch_hosts = {
+            str(h).strip().lower().rstrip(".")
+            for h in (sig.get("link_mismatch_hosts") or ())
+            if str(h or "").strip()
+        }
+        single_tracker_ok = len(mismatch_hosts) == 1
+        cname_esp_ok = bool(
+            cname_entries
+            and mismatch_hosts
+            and all(
+                isinstance(c, dict)
+                and c.get("esp_tracker") is True
+                and str(c.get("host") or "").strip()
+                for c in cname_entries
+            )
+            and mismatch_hosts.issubset({
+                str(c.get("host") or "").strip().lower().rstrip(".")
+                for c in cname_entries
+                if isinstance(c, dict)
+            })
+        )
+        sender_age_entry = _aged_domain_entry(ev, sender_reg)
+        sender_aged_ok = bool(sender_age_entry and _valid_aged_domain_proof(*sender_age_entry) is not None)
+        mismatch_hosts_aged_ok = bool(
+            mismatch_hosts
+            and all(
+                (bool(sender_reg) and features.registrable_domain(h) == sender_reg)
+                or (
+                    (_m_entry := _aged_domain_entry(ev, h)) is not None
+                    and _valid_aged_domain_proof(*_m_entry) is not None
+                )
+                for h in mismatch_hosts
+            )
+        )
+        from . import signals as _sig_mod
+        same_sld_hosts_ok = bool(
+            mismatch_hosts
+            and sender_reg
+            and all(
+                _sig_mod._same_sld_different_tld(features.registrable_domain(h), sender_reg)
+                or features.registrable_domain(h) == sender_reg
+                for h in mismatch_hosts
+            )
+        )
+        raw_bulk = sig.get("bulk")
+        is_bulk_esp_mail = bool(
+            sig.get("bulk_esp_header") is True
+            or (isinstance(raw_bulk, str) and raw_bulk.strip().lower() in ("list-unsubscribe", "list-id", "feedback-id"))
+        )
+        bulk_aged_ok = bool(is_bulk_esp_mail and single_tracker_ok and sender_aged_ok and mismatch_hosts_aged_ok)
+        same_sld_aged_ok = bool(same_sld_hosts_ok and sender_aged_ok and mismatch_hosts_aged_ok)
+        ow_auth_ok = bool(auth.get("dmarc") == "pass" and bool(sender_reg) and not is_freemail_or_shared)
+        ow_complete_ok = bool(
+            single_tracker_ok
+            and not sig.get("link_occurrences_incomplete")
+            and not bill_warning
+            and not unreadable_payment_att
+            and not iban_needs_verification()
+            and not any(asks.get(k) for k in ("credentials", "payment", "personal_data", "off_channel"))
+        )
+        ow_corroborated = bool(
+            established_sender_ow
+            or established_org_ow
+            or (cname_esp_ok and sender_aged_ok)
+            or same_sld_aged_ok
+            or bulk_aged_ok
+        )
+
+        def _opaque_wrapper_vetoes():
+            if not ow_auth_ok:
+                yield "opaque_wrapper_auth_unverified"
+            if not ow_complete_ok:
+                yield "opaque_wrapper_incomplete"
+            if not tool_grounded:
+                yield "opaque_wrapper_ungrounded"
+            if not ow_corroborated:
+                yield "opaque_wrapper_tracker_unproven"
+
+        opaque_wrapper_blockers = tuple(flag_investigation.collect_vetoes(_opaque_wrapper_vetoes()))
+
     # Exact reviewed consumer-provider collisions (e.g. posteo.de/posteo.net <-> postnl.nl)
     # that Phase-1 post-model rules verified as non-impersonating soft lookalikes may proceed
     # through Stage-2 evidence verification without tripping identity_domain_shared.
@@ -2719,10 +2825,12 @@ def verify_evidence_contract(
                 if code == "off_channel_sensitive_ask" and asks.get("off_channel"):
                     continue
                 yield code
+            for code in opaque_wrapper_blockers:
+                yield code
 
         blockers = flag_investigation.collect_vetoes(iban_blockers())
         proof_present = isinstance(iban_website_proof, dict)
-        if not blockers and not shared_compound_vetoes:
+        if not blockers and not shared_compound_vetoes and not opaque_wrapper_blockers:
             trace.check("lowering_proof", "triggered", "iban_website_proof_verified")
             routes["iban_website"] = "success"
             refs_with_proof = evidence_refs + [f"iban_website_proof:{iban_website_proof['verified_url']}"]  # type: ignore[index]
@@ -2891,6 +2999,24 @@ def verify_evidence_contract(
         return decision_result("keep_human", keep_level, "unverified_or_changed_iban", evidence_refs,
                                blocked_reasons=["unverified_or_changed_iban", *blockers])
 
+    # Enforce mandatory opaque_click_wrapper gate BEFORE Contract 1 (Sent), Contract 2 (org baseline),
+    # Contract 2b (aged lookalike), Contract 3 (AI lowering), and Contract 4 (grounded AI).
+    if opaque_wrapper_present and (opaque_wrapper_blockers or shared_compound_vetoes):
+        primary_ow = (
+            "sender_auth_unverified"
+            if auth.get("dmarc") != "pass"
+            else (opaque_wrapper_blockers[0] if opaque_wrapper_blockers else shared_compound_vetoes[0])
+        )
+        combined_ow = list(dict.fromkeys([*opaque_wrapper_blockers, *shared_compound_vetoes]))
+        return decision_result(
+            "keep_human",
+            keep_level,
+            "no_deterministic_lowering_contract",
+            evidence_refs,
+            blocked_reason=primary_ow,
+            blocked_reasons=combined_ow,
+        )
+
     # Contract 1: Verified Sent origin solicitation proof from Python IMAP tool.
     sent_detail = ev.get("sent_solicitation_detail")
     sent_proof = bool(
@@ -3026,106 +3152,6 @@ def verify_evidence_contract(
             reason = "lookalike_unproven_domain" if has_lookalike_sig else "impersonation_unproven_sender"
             return decision_result("keep_human", keep_level, reason, evidence_refs,
                                    blocked_reasons=[reason, *shared_compound_vetoes])
-
-    # Opaque click wrappers (§3.3) must never auto-clear on a cold unproven sender:
-    # require DMARC pass, non-freemail/non-shared, zero sensitive asks/payment anomalies,
-    # single-tracker routing consistency, grounding tool check, AND positive corroboration:
-    # - established non-junk sender history (>= 3) OR org-domain history (>= 3, 0 junk), OR
-    # - passive CNAME ESP corroboration + aged sender domain, OR
-    # - same-SLD different-TLD pair (e.g. komoot.com -> komoot.de) + aged sender domain, OR
-    # - bulk newsletter with single consistent click-tracking host + aged sender domain.
-    # Never requires outbound Sent replies to a newsletter, and never clears on domain-age outage.
-    if "opaque_click_wrapper" in sig_codes:
-        rel_in, _rel_out = flag_investigation._two_way_counts(relation)
-        rel_junk = int((relation or {}).get("in_junk") or 0)
-        established_sender = rel_in >= 3 and rel_junk == 0
-        dom_rel_name = str((domain_relation or {}).get("dom") or "").strip().lower() if isinstance(domain_relation, dict) else ""
-        dom_rel_in = int((domain_relation or {}).get("in_n") or 0) if isinstance(domain_relation, dict) else 0
-        dom_rel_junk = int((domain_relation or {}).get("in_junk") or 0) if isinstance(domain_relation, dict) else 0
-        established_org = bool(
-            not is_freemail_or_shared
-            and bool(sender_reg)
-            and dom_rel_name == sender_reg
-            and dom_rel_in >= 3
-            and dom_rel_junk == 0
-            and rel_junk == 0
-        )
-        cname_entries = sig.get("link_host_enrichment") or sig.get("link_host_cname_context") or ()
-        mismatch_hosts = {
-            str(h).strip().lower().rstrip(".")
-            for h in (sig.get("link_mismatch_hosts") or ())
-            if str(h or "").strip()
-        }
-        single_tracker_ok = len(mismatch_hosts) == 1
-        cname_esp_ok = bool(
-            cname_entries
-            and mismatch_hosts
-            and all(
-                isinstance(c, dict)
-                and c.get("esp_tracker") is True
-                and str(c.get("host") or "").strip()
-                for c in cname_entries
-            )
-            and mismatch_hosts.issubset({
-                str(c.get("host") or "").strip().lower().rstrip(".")
-                for c in cname_entries
-                if isinstance(c, dict)
-            })
-        )
-        sender_age_entry = _aged_domain_entry(ev, sender_reg)
-        sender_aged_ok = bool(sender_age_entry and _valid_aged_domain_proof(*sender_age_entry) is not None)
-        mismatch_hosts_aged_ok = bool(
-            mismatch_hosts
-            and all(
-                (bool(sender_reg) and features.registrable_domain(h) == sender_reg)
-                or (
-                    (_m_entry := _aged_domain_entry(ev, h)) is not None
-                    and _valid_aged_domain_proof(*_m_entry) is not None
-                )
-                for h in mismatch_hosts
-            )
-        )
-        from . import signals as _sig_mod
-        same_sld_hosts_ok = bool(
-            mismatch_hosts
-            and sender_reg
-            and all(
-                _sig_mod._same_sld_different_tld(features.registrable_domain(h), sender_reg)
-                or features.registrable_domain(h) == sender_reg
-                for h in mismatch_hosts
-            )
-        )
-        raw_bulk = sig.get("bulk")
-        is_bulk_esp_mail = bool(
-            sig.get("bulk_esp_header") is True
-            or (isinstance(raw_bulk, str) and raw_bulk.strip().lower() in ("list-unsubscribe", "list-id", "feedback-id"))
-        )
-        bulk_aged_ok = bool(is_bulk_esp_mail and single_tracker_ok and sender_aged_ok and mismatch_hosts_aged_ok)
-        same_sld_aged_ok = bool(same_sld_hosts_ok and sender_aged_ok and mismatch_hosts_aged_ok)
-        wrapper_clean = bool(
-            auth.get("dmarc") == "pass"
-            and bool(sender_reg)
-            and not is_freemail_or_shared
-            and not shared_compound_vetoes
-            and not bill_warning
-            and not unreadable_payment_att
-            and not iban_needs_verification()
-            and not any(asks.get(k) for k in ("credentials", "payment", "personal_data", "off_channel"))
-            and single_tracker_ok
-        )
-        corroborated = bool(
-            established_sender
-            or established_org
-            or (cname_esp_ok and sender_aged_ok)
-            or same_sld_aged_ok
-            or bulk_aged_ok
-        )
-        if not (wrapper_clean and tool_grounded and corroborated):
-            return decision_result(
-                "keep_human", keep_level, "no_deterministic_lowering_contract", evidence_refs,
-                blocked_reason="sender_auth_unverified" if auth.get("dmarc") != "pass" else None,
-                blocked_reasons=list(shared_compound_vetoes),
-            )
 
     # Contract 3: Existing deterministic Phase-2 AI lowering guardrail.
     decision = flag_investigation.evaluate_lowering(
@@ -3324,6 +3350,7 @@ def build_investigator_system_prompt(
         + "If `link_host_cname_context` is present in the Phase 1 dossier, treat it as informational DNS context ONLY: any attacker can point a CNAME to an ESP, so CNAME data alone CANNOT override a hard rule floor.\n"
         + "Treat BIMI (`has_bimi`/`bimi_has_vmc`), `dkim_selector`, and `dual_use_sender.local_part_role` strictly as advisory context: compromised mature domains still pass BIMI/selector checks, so never clear hard risks on those alone. When get_passive_domain_intel returns `shared_platform: true` (`age_not_tenant_specific: true`), do not treat the platform root domain's age as the tenant's age.\n"
         + "When personal_domain_lookalike or lookalike_domain_soft is present in phase1_signal_codes, call get_passive_domain_intel on the sender's registrable_domain before issuing a final verdict.\n"
+        + "When opaque_click_wrapper is present in phase1_signal_codes and sender/org history is not already established, call get_passive_domain_intel on both the sender's registrable_domain and the click-tracking host in link_mismatch_hosts before issuing a final verdict.\n"
         + "If get_passive_domain_intel returns quota_exhausted: true or budget_conserved: true (reason 'quota' or 'cache_only_budget_conserved'), domain age is unknown only because the daily lookup budget was reached or conserved — treat it as missing data, NEVER as evidence of a young or suspicious domain, and do not penalize verdict confidence solely for budget limits.\n"
         + "Similarly, if get_passive_domain_intel returns rdap.status 'unavailable' (including reason 'unsupported_tld' for ccTLDs absent from the IANA RDAP bootstrap such as .de, .at, .ch, or .be) or 'registered_no_age', registration age is simply not published via IANA RDAP — NEVER describe the domain as unregistered or suspicious on that basis; rely on Certificate Transparency (ct_age_days), DNS posture, and mailbox history instead.\n"
         + "MULTI-TURN GROOMING & PRETEXT CHECKS: Inspect `[THREAD_ORIGIN / TURN 1]`, `relationship_origin` (`cold_inbound` vs `user_initiated`), `origin_pretext_flags`, and `claimed_prior_encounter`. When the sender claims a prior fair/conference/event encounter or mutual introduction, use `search_mailbox_body` with non-PII event/topic keywords to check whether the mailbox actually corroborates attending that event or knowing that contact. Clear genuine corroborated acquaintances quietly as `safe`; escalate uncorroborated cold-inbound pretext -> rapport -> sudden referral/CV/coaching/paid-service/link/off-channel pivots as `review` or `suspicious` with `pivot_detected: true` and explain concisely what changed in the conversation without quoting raw email body text.\n"

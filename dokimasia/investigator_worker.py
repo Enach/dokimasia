@@ -275,6 +275,12 @@ def build_job_payload(
             for h in (signals.get("link_mismatch_hosts") or ())[:10]
             if h
         ],
+        **({"link_mismatch_reasons": [
+            str(r).strip().lower()[:64]
+            for r in (signals.get("link_mismatch_reasons") or ())[:12]
+            if r
+        ]} if signals.get("link_mismatch_reasons") else {}),
+        **({"link_occurrences_incomplete": True} if signals.get("link_occurrences_incomplete") else {}),
         **({"foreign_dkim_fail_domains": [
             str(d).strip().lower().rstrip(".")[:120]
             for d in (signals.get("foreign_dkim_fail_domains") or ())[:3]

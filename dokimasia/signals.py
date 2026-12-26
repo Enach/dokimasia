@@ -13,7 +13,8 @@ from urllib.parse import unquote, urlparse
 
 from . import attachment_channel, fp_domains
 from .features import (FREEMAIL_REPLY_DOMAINS, SHORTENERS, abused_saas_hosts, auth_summary, body_analysis, bulk_reason,
-                       clean_extracted_url, detect_display_script_obfuscation, dsn_report_info, extract_links,
+                       clean_extracted_url, detect_display_script_obfuscation, dsn_report_info,
+                       extract_link_occurrences, extract_links,
                        extract_ordered_content_links, independent_reply_redirect, is_multi_tenant_host,
                        is_neutral_dsn_help_link, is_shared_mailbox_domain, mentions_brand, message_soft_limits,
                        registrable_domain, reply_line, risky_attachments, rspamd_evidence, safe_url_hostname,
@@ -613,8 +614,26 @@ def _query_separators(href):
     return path + sep + re.sub(r'&amp;(?=[a-zA-Z0-9_.-]+=)', '&', query)
 
 
-def _tracker_coverage(msg, links, vt, intel, attachment, payment, hidden, caught):
-    """One bounded offline completeness check per message with a candidate."""
+def _tracker_coverage(
+    msg,
+    links,
+    vt,
+    intel,
+    attachment,
+    payment,
+    hidden,
+    caught,
+    *,
+    allow_benign_duplicates: bool = False,
+    link_occ: dict | None = None,
+):
+    """One bounded offline completeness check per message with a candidate.
+
+    Direct provider/approved-host suppression (`allow_benign_duplicates=False`) keeps v21's
+    strict duplicate-href rejection. Soft `opaque_click_wrapper` (`allow_benign_duplicates=True`)
+    allows repeated identical/non-URL HTML hrefs only when `extract_link_occurrences()` completed
+    cleanly with zero truncation, zero parser defects, and zero conflicting URL-shaped labels.
+    """
     if (caught or intel.get('openphish_hosts') or intel.get('disposable_sender')
             or hidden.get('prompt_injection') or attachment.get('active_content')
             or payment.get('changed') or any(v.get('malicious') or v.get('suspicious') for v in vt)):
@@ -627,8 +646,32 @@ def _tracker_coverage(msg, links, vt, intel, attachment, payment, hidden, caught
     coverage = shape_link_evidence(msg, vt, include_destinations=True)
     scanned = {_query_separators(link['href']) for link in links}
     html = coverage['html_hrefs']
-    # extract_links deduplicates URLs, so a second label could have been missed.
-    if (coverage['incomplete'] or message_soft_limits() or len(html) != len(set(html))
+    has_dup_html = len(html) != len(set(html))
+    if has_dup_html:
+        if not allow_benign_duplicates:
+            dup_incomplete = True
+        else:
+            from collections import Counter as _Counter
+            html_counts = _Counter(
+                _query_separators('https:' + h if h.startswith('//') else h)
+                for h in html
+            )
+            occ_counts = link_occ.get('href_counts') if isinstance(link_occ, dict) else None
+            counts_match = (
+                isinstance(occ_counts, dict)
+                and (len(html) <= SHAPE_LINK_LIMIT and occ_counts == dict(html_counts))
+            )
+            occ_clean = (
+                isinstance(link_occ, dict)
+                and not link_occ.get('truncated')
+                and not link_occ.get('incomplete')
+                and not link_occ.get('duplicate_conflicts')
+                and counts_match
+            )
+            dup_incomplete = not occ_clean
+    else:
+        dup_incomplete = False
+    if (coverage['incomplete'] or message_soft_limits() or dup_incomplete
             or {_query_separators(href) for href in coverage['hrefs']} != scanned
             or not {_query_separators(link['href']) for link in links if link['anchor']}.issubset(html)
             or any(part.defects for part in msg.walk())):
@@ -1048,8 +1091,10 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
 
     sender_owners = None
     tracker_decisions: set[str] = set()
-    tracker_coverage = None
+    tracker_coverage_strict = None
+    tracker_coverage_soft = None
     tracker_auth = {}
+    link_mismatch_reasons: set[str] = set()
     dsn_info = dsn_report_info(msg)
     is_dsn = bool(dsn_info["is_dsn"])
     userinfo_hit = ""
@@ -1073,12 +1118,14 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             ip_host_hit = str(ip_obj)
 
     links = extract_links(msg, max_links, include_plain=True)
+    link_occ = extract_link_occurrences(msg)
     if not links:
         trace.check("link_text_mismatch", "skipped", "no_links")
     # Pre-scan URL-shaped anchors for message-wide tracker consistency (§3.3).
-    # Any unwrapped destination conflict vetoes opaque softening across the message,
-    # and bulk third-party anchor wrapping requires a single consistent click-tracking host.
-    _msg_has_unwrapped_conflict = False
+    # Any unwrapped destination conflict or duplicate-href label conflict vetoes opaque
+    # softening across the message, and bulk third-party anchor wrapping requires a single
+    # consistent click-tracking host.
+    _msg_has_unwrapped_conflict = bool(link_occ["duplicate_conflicts"])
     _msg_opaque_mismatch_hosts: set[str] = set()
     for _lnk in links:
         _anc = str(_lnk.get("anchor") or "")
@@ -1103,6 +1150,32 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     _single_consistent_tracker = bool(
         not _msg_has_unwrapped_conflict and len(_msg_opaque_mismatch_hosts) == 1
     )
+    if link_occ["duplicate_conflicts"]:
+        for _dc in link_occ["duplicate_conflicts"]:
+            _dc_host = safe_url_hostname(_dc.get("href") or "").lower().rstrip(".")
+            _dc_lbl = str(_dc.get("conflict_anchor") or _dc.get("conflict_url_label") or "").strip()
+            _dc_lbl_tok = _dc_lbl.split()[0] if _dc_lbl else ""
+            _dc_ahost = safe_url_hostname(
+                _dc_lbl_tok if "//" in _dc_lbl_tok else ("http://" + _dc_lbl_tok if _dc_lbl_tok else "")
+            )
+            hits.append(
+                f"conflicterende dubbele linktekst {_dc_ahost or 'url'} voor {_dc_host or 'link'}"
+            )
+            signal_codes.add("link_text_mismatch")
+            mark_hard(f"conflicterende linktekst {_dc_ahost or 'url'} -> {_dc_host or 'link'}")
+            credible_link = True
+            raise_to("link_text_mismatch", "suspicious", hits[-1], hard=True)
+            link_mismatch_reasons.add("duplicate_label_conflict")
+            if _dc_host and _dc_host not in link_mismatch_hosts:
+                link_mismatch_hosts.append(_dc_host)
+            raw_link_mismatches.append({
+                "eligible": False,
+                "reason": "duplicate_label_conflict",
+                "sender_domain": facts["registrable_domain"],
+                "href_host": _dc_host,
+                "href_domain": registrable_domain(_dc_host) if _dc_host else "",
+                "anchor_domain": registrable_domain(_dc_ahost) if _dc_ahost else "",
+            })
     for link in links:
         parsed_href = safe_urlparse(link["href"])
         if parsed_href is not None and (parsed_href.username is not None or "@" in (parsed_href.netloc or "")):
@@ -1161,6 +1234,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 mark_hard(f"linktekst {ahost} -> {dest}")
                 credible_link = True
                 raise_to("link_text_mismatch", "suspicious", hits[-1], hard=True)
+                link_mismatch_reasons.add("unwrapped_conflict")
                 host_l = host.lower().rstrip(".")
                 raw_link_mismatches.append({
                     "eligible": False,
@@ -1187,8 +1261,8 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 hits.append(f"linktekst {ahost} loopt via eigen trackingdomein {host} (normaal)")
                 continue
             if candidate:
-                if tracker_coverage is None:
-                    tracker_coverage = _tracker_coverage(
+                if tracker_coverage_strict is None:
+                    tracker_coverage_strict = _tracker_coverage(
                         msg, links, virustotal or (), public_intel or {}, attachment_findings or {},
                         payment or {}, hidden_content or {}, caught)
                     tracker_claim = _contradictory_claim(facts, sets)
@@ -1199,7 +1273,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                     link=link, host=host_l, ahost=ahost, sender=facts['from_domain'], approved=approved,
                     auth_ok=tracker_auth[explicit], brand_claim=foreign_brand or tracker_claim,
                     ambiguous_sender=lk or verified_apple_relay or lookalike(host_l, brand_domains),
-                    coverage=tracker_coverage)
+                    coverage=tracker_coverage_strict)
                 tracker_decisions.add(decision)
                 if decision == 'approved_host':
                     trace.check("link_text_mismatch", "suppressed", "trusted_link_host")
@@ -1324,10 +1398,11 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             )
             soft_link_cand = bool(own_bulk_cand or bulk_third_party_cand or same_sld_tld_pair)
             if soft_link_cand and canonical_url_ok and not suspicious_tail:
-                if tracker_coverage is None:
-                    tracker_coverage = _tracker_coverage(
+                if tracker_coverage_soft is None:
+                    tracker_coverage_soft = _tracker_coverage(
                         msg, links, virustotal or (), public_intel or {}, attachment_findings or {},
-                        payment or {}, hidden_content or {}, caught)
+                        payment or {}, hidden_content or {}, caught,
+                        allow_benign_duplicates=True, link_occ=link_occ)
             opaque_wrapper_soft = bool(
                 soft_link_cand
                 and canonical_url_ok
@@ -1335,7 +1410,10 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 and not has_sensitive_link_term
                 and not cross_domain_reply
                 and _verified_comparison(msg, authserv, require_header_from=False)
-                and tracker_coverage == ""
+                and tracker_coverage_soft == ""
+                and not link_occ["truncated"]
+                and not link_occ["incomplete"]
+                and not link_occ["duplicate_conflicts"]
                 and not abused_saas_hosts([link], extra_domains=extra_saas_domains or ())
                 and not exact_parent_blocked
                 and not hard_hits
@@ -1356,6 +1434,32 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 mark_hard(f"linktekst {ahost} -> {host}")
                 credible_link = True
                 raise_to("link_text_mismatch", "suspicious", hits[-1], hard=True)
+                _lm_before = len(link_mismatch_reasons)
+                if foreign_brand:
+                    link_mismatch_reasons.add("foreign_brand")
+                if candidate and anchor_dom != sender_dom:
+                    link_mismatch_reasons.add("known_esp_third_party")
+                if len(_msg_opaque_mismatch_hosts) > 1:
+                    link_mismatch_reasons.add("multi_tracker")
+                if auth.get("dmarc") != "pass":
+                    link_mismatch_reasons.add("dmarc_unverified")
+                if has_sensitive_link_term:
+                    link_mismatch_reasons.add("sensitive_term")
+                if suspicious_tail:
+                    link_mismatch_reasons.add("suspicious_tail")
+                if cross_domain_reply:
+                    link_mismatch_reasons.add("cross_domain_reply")
+                if (
+                    link_occ["truncated"]
+                    or link_occ["incomplete"]
+                    or tracker_coverage_soft == "incomplete"
+                    or tracker_coverage_strict == "incomplete"
+                ):
+                    link_mismatch_reasons.add("coverage_incomplete")
+                if href_dom in SHORTENERS or is_multi_tenant_host(host_l):
+                    link_mismatch_reasons.add("shortener_or_multitenant")
+                if len(link_mismatch_reasons) == _lm_before:
+                    link_mismatch_reasons.add("other_mismatch")
             if host_l and host_l not in link_mismatch_hosts:
                 link_mismatch_hosts.append(host_l)
             raw_link_mismatches.append({
@@ -2440,6 +2544,9 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     if att_active: result['attachment_active_content'] = att_active
     if community_tactic_hits: result['community_tactic_hits'] = community_tactic_hits
     if link_mismatch_hosts: result['link_mismatch_hosts'] = link_mismatch_hosts[:5]
+    if link_mismatch_reasons: result['link_mismatch_reasons'] = sorted(link_mismatch_reasons)
+    if link_occ["truncated"] or link_occ["incomplete"]:
+        result['link_occurrences_incomplete'] = True
     if ocr_hosts_external: result['ocr_link_hosts'] = ocr_hosts_external
     if ocr_lookalike_domains: result['ocr_lookalike_domains'] = ocr_lookalike_domains
     if callback_hit_meta: result['callback_phishing'] = callback_hit_meta

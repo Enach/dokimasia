@@ -33,10 +33,11 @@ from . import rdap
 
 log = logging.getLogger(__name__)
 
-CT_URL_TEMPLATE = "https://crt.sh/?q={domain}&output=json"
+CT_URL_TEMPLATE = "https://crt.sh/?q={domain}&deduplicate=Y&output=json"
 DNS_TIMEOUT_S = 2.0
-CT_TIMEOUT_S = 2.5
-MAX_BYTES = 131_072
+CT_TIMEOUT_S = 5.0
+CT_RETRY_BACKOFF_S = 0.4
+MAX_BYTES = 262_144
 MAX_MX_HOSTS = 3
 CACHE_TTL_DAYS = 7
 NEG_CACHE_HOURS = 24
@@ -612,48 +613,48 @@ def _default_ct_transport(url: str, timeout: float) -> tuple[int, bytes]:
 
 
 def _extract_ct_dates(raw: bytes) -> tuple[str, list[datetime]]:
-    """Extract UTC `not_before` timestamps from a bounded crt.sh JSON response.
+    """Extract UTC `not_before` timestamps from a complete, bounded crt.sh JSON response.
 
-    Returns (kind, dates) where kind is 'ok', 'not_found', or 'unavailable'.
-    Handles oversized/truncated JSON arrays safely without buffering beyond MAX_BYTES.
+    Returns (kind, dates) where kind is 'ok', 'not_found', 'truncated', or 'unavailable'.
+    crt.sh returns rows newest-first, so a truncated response (> MAX_BYTES) omits older
+    certificates and can establish neither youth nor maturity; it must return 'truncated'
+    so both cold lookups and warm PostgreSQL cache reads stay `ct_status='unavailable'`.
     """
-    truncated = len(raw) > MAX_BYTES
-    bounded = raw[:MAX_BYTES] if truncated else raw
-    text = bounded.decode("utf-8", errors="replace")
-
-    if not truncated:
-        try:
-            payload = json.loads(text)
-        except ValueError:
-            payload = None
-        if payload is not None:
-            if not isinstance(payload, list):
-                return "unavailable", []
-            if not payload:
-                return "not_found", []
-            dates: list[datetime] = []
-            for item in payload:
-                if not isinstance(item, dict):
-                    continue
-                dt = _parse_iso_utc(item.get("not_before"))
-                if dt is not None:
-                    dates.append(dt)
-            return ("ok", dates) if dates else ("not_found", [])
-
-    # Bounded fallback for oversized or truncated JSON arrays from mature domains.
-    if not text.lstrip().startswith("["):
+    if len(raw) > MAX_BYTES:
+        return "truncated", []
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        if text.lstrip().startswith("["):
+            return "truncated", []
         return "unavailable", []
-    dates = []
-    for match in _CT_NOT_BEFORE_RE.finditer(text):
-        dt = _parse_iso_utc(match.group(1))
+    if not isinstance(payload, list):
+        return "unavailable", []
+    if not payload:
+        return "not_found", []
+    dates: list[datetime] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        dt = _parse_iso_utc(item.get("not_before"))
         if dt is not None:
             dates.append(dt)
-    return ("ok", dates) if dates else ("unavailable", [])
+    return ("ok", dates) if dates else ("not_found", [])
+
+
+_CT_RETRYABLE_STATUSES = frozenset({502, 503, 504})
 
 
 def fetch_ct_first_seen(domain: str, *, timeout: float = CT_TIMEOUT_S,
-                        transport=None, now: datetime | None = None) -> dict:
-    """Fetch earliest Certificate Transparency `not_before` age from crt.sh (fail-open)."""
+                        transport=None, now: datetime | None = None,
+                        _sleep=None) -> dict:
+    """Fetch earliest Certificate Transparency `not_before` age from crt.sh (fail-open).
+
+    Enforces a single total wall-clock deadline (`timeout`) across at most 1 bounded retry
+    on transient 502/503/504 responses, and represents truncated/partial payloads as
+    `ct_status='unavailable'` with `reason='truncated'` (`ct_young=False`).
+    """
     dom = _norm_domain(domain)
     empty = _empty_ct(dom)
     if not rdap.public_registration(dom):
@@ -664,11 +665,30 @@ def fetch_ct_first_seen(domain: str, *, timeout: float = CT_TIMEOUT_S,
         now_dt = datetime.now(timezone.utc)
 
     fetch_fn = transport if transport is not None else _default_ct_transport
+    sleep_fn = _sleep if _sleep is not None else time.sleep
     url = CT_URL_TEMPLATE.format(domain=dom)
-    try:
-        status_code, raw = fetch_fn(url, timeout)
-    except Exception:
-        return {**empty, "reason": "network_error"}
+    total_timeout = max(0.2, float(timeout))
+    deadline = time.monotonic() + total_timeout
+
+    status_code = 0
+    raw = b""
+    for attempt in range(2):
+        remaining = deadline - time.monotonic()
+        if attempt > 0 and remaining <= 0.1:
+            break
+        attempt_timeout = max(0.2, remaining)
+        try:
+            status_code, raw = fetch_fn(url, attempt_timeout)
+        except Exception:
+            return {**empty, "reason": "network_error"}
+        if status_code not in _CT_RETRYABLE_STATUSES:
+            break
+        if attempt == 0:
+            left = deadline - time.monotonic()
+            if left > CT_RETRY_BACKOFF_S + 0.25:
+                sleep_fn(CT_RETRY_BACKOFF_S)
+            else:
+                break
 
     if status_code == 404:
         return {**empty, "ct_status": "not_found", "reason": "ct_empty"}
@@ -680,6 +700,8 @@ def fetch_ct_first_seen(domain: str, *, timeout: float = CT_TIMEOUT_S,
         return {**empty, "reason": "http_error" if status_code != 200 else "invalid_response"}
 
     kind, dates = _extract_ct_dates(raw)
+    if kind == "truncated":
+        return {**empty, "ct_status": "unavailable", "reason": "truncated"}
     if kind == "not_found":
         return {**empty, "ct_status": "not_found", "reason": "ct_empty"}
     if kind != "ok" or not dates:

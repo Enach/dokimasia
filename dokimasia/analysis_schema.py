@@ -64,11 +64,16 @@ ENUMS = {
     '''),
     'incomplete_reasons': codes('''
         phase1_incomplete payload_incomplete legacy_snapshot snapshot_version_mismatch
-        links_truncated soft_limit attachment_gap model_invalid
+        links_truncated link_occurrences_truncated soft_limit attachment_gap model_invalid
         payment_incomplete payment_body_truncated unknown_accounts_clipped signal_codes_clipped
         payment_links_clipped payment_link_text_clipped link_history_invalid
         payment_context_mismatch signal_mismatch delivery_digest_mismatch
         auth_mismatch ocr_recheck_failed ocr_text_missing pdf_text_missing
+    '''),
+    'link_mismatch_reasons': codes('''
+        duplicate_label_conflict unwrapped_conflict foreign_brand known_esp_third_party
+        multi_tracker dmarc_unverified sensitive_term suspicious_tail cross_domain_reply
+        coverage_incomplete shortener_or_multitenant other_mismatch
     '''),
     'tracker_decisions': fp_domains.TRACKER_DECISIONS,
     'collision_decisions': fp_domains.COLLISION_DECISIONS,
@@ -112,7 +117,7 @@ def metrics(raw):
         elif key in ENUMS and value is not None:
             if key in ('signals', 'gates', 'att_statuses', 'tracker_decisions', 'collision_decisions',
                         'blocked_reasons', 'evidence_routes', 'mailbox_effects',
-                        'incomplete_reasons') and isinstance(value, (list, tuple)):
+                        'incomplete_reasons', 'link_mismatch_reasons') and isinstance(value, (list, tuple)):
                 clean[key] = [code(item, ENUMS[key]) for item in value[:32]]
             else:
                 clean[key] = code(value, ENUMS[key])
