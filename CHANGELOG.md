@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.22] — Newsletter Link Safety, Custom Pack Mounts & Auto-Cleared Portal UX
+
+[Release notes](docs/releases/v2026.12.22.md) · [Upgrade guide](docs/updating.md)
+
+Standard in-place upgrade from `v2026.12.20` / `v2026.12.21` / `v2026.12.21.1` (Docker Compose >= 2.24.0; no new SQL migrations or Compose schema changes). Includes 5 pull requests (linked in the release notes).
+
+### Detection, Link Safety & Passive Intel
+
+- **Duplicate-link scanning for newsletters without weakening link checks:** A separate HTML5-decoded link occurrence scanner now inspects every `<a>`, `<area>`, and `<base>` link (including unquoted `href`, entity-encoded schemes, protocol-relative URLs, and image/area `alt` text) while keeping `extract_links()` indexing stable. Benign repeated links (such as an image and headline sharing the same click-tracking URL) no longer force soft bulk-newsletter wrappers into hard mismatches, while direct provider/approved-host suppression stays strict and any conflicting second URL label, differing subdomain, open-redirect query parameter, or occurrence truncation remains a hard warning.
+- **Mandatory opaque click-wrapper clearance ordering & clearer blockers:** The Stage-2 evidence contract now enforces opaque click-wrapper checks before every early-return clearance route (including website/context IBAN proofs, sent-folder proofs, org baselines, and domain age), records explicit diagnostic blocker reasons across schemas and EN/NL/DE translations, and guides the Investigator to check passive domain intel for both the sender domain and click-tracking host. Sensitive link terms and `dmarc == "pass"` requirements remain unchanged, and an observation-only RFC 8058 one-click unsubscribe verifier is available for diagnostics with zero live enforcement impact.
+- **Fail-closed Certificate Transparency truncation & retry reliability:** Truncated newest-first `crt.sh` responses (>256 KB) and malformed short JSON reads now return `unavailable` (`truncated`) on both cold lookups and warm PostgreSQL cache reads, eliminating false `ct_young` flags on mature domains without granting unearned maturity credit. Lookups now query `deduplicate=Y` under a single `5.0s` wall-clock deadline with at most one bounded retry on transient `502`/`503`/`504` responses.
+
+### Configuration & Isolation
+
+- **Restored custom brand and detection pack mounts:** Operators configuring `[brands].custom_file` or `[detection_packs].custom_{saas,tactic,taxonomy}_file` no longer hit startup `FileNotFoundError` after the `v2026.12.20` mount tightening. `config/custom/` is mounted read-only on `dokimasia` and `admin` only, isolated per-mailbox workers mount only their own effective pack files (with exact `[detection_packs]` inheritance parity), non-`admin`/non-worker services never receive pack mounts, and path/schema validation rejects host-absolute paths, Compose/YAML delimiters, traversal, symlinks, hidden files, `mailboxes/`, reserved config files, and missing files with actionable guidance.
+
+### Portal UX & Replay Tooling
+
+- **Auto-cleared Stage-2 verdict alignment in the portal:** Messages automatically cleared by Stage 2 (`soft_clear`, `iban_verified_clear`, `iban_observed_clear`) now display their final safe verdict, floor transition (`review → safe`), past-tense `No alert sent (cleared)` chip, and `Why this was cleared` heading across the mail stream, detail view, filters, and 7-day counts (EN/NL/DE), while keeping `keep_human` warnings unchanged and preserving initial triggers inside the collapsed audit drawer.
+- **Offline privacy-safe replay manifest comparator:** Added `scripts/compare_replay_manifests.py` to compare two local JSON or CSV replay manifests per case (`(suite, case_id)`), failing nonzero on swapped move/flag outcomes, lost warnings, missing/duplicate case IDs, changed or dropped fingerprints, relabeled classes, deferred clearances, or unverified moves without touching raw mail, addresses, or domains.
+
 ## [2026.12.21.1] — Attested Auto-Update Reliability
 
 [Release notes](docs/releases/v2026.12.21.1.md) · [Upgrade guide](docs/updating.md) · [Attested Operator Flow](docs/deployment-integrity-operations.md#schema-2-socketless--imap-free-operator_integrity-v202612201)
