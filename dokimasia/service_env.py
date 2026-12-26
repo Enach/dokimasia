@@ -436,7 +436,8 @@ def custom_pack_mounts(config: Path, *, validate_schemas: bool = True) -> dict[s
     `admin` receives only the instance `[brands].custom_file` required by
     `deployed.instance_config_proof()`.
     """
-    from . import brand_domains, config as mb_config, detection_packs
+    from . import brand_domains, detection_packs
+    from .instance import InstanceDetectionPacksCfg, parse_detection_packs_table
 
     inst = load_instance(config / "instance.toml")
     validated_brands: set[tuple[tuple[str, ...], Path]] = set()
@@ -491,10 +492,10 @@ def custom_pack_mounts(config: Path, *, validate_schemas: bool = True) -> dict[s
         has_inline_brands = bool(brands_raw.get("names") or brands_raw.get("domains"))
         if not has_inline_brands and inst.brands.custom_file:
             _add(mb_mounts, mb_seen, inst.brands.custom_file, "brands", inst.brands.packs)
-        # Share exact inheritance semantics with config.effective_detection_packs():
-        # inherit instance [detection_packs] when mailbox detection_packs equals the default.
-        mb_dp = mb_config._detection_packs(mb_raw.get("detection_packs"))
-        if mb_dp == mb_config.DetectionPacksCfg():
+        # Share exact inheritance semantics with config.effective_detection_packs() without
+        # importing dokimasia.config into health/status component import closures.
+        mb_dp = parse_detection_packs_table(mb_raw.get("detection_packs"))
+        if mb_dp == InstanceDetectionPacksCfg():
             saas_packs = idp.saas_packs
             tactic_packs = idp.tactic_packs
             tax_packs = idp.taxonomy_packs

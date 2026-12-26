@@ -773,6 +773,26 @@ class InstanceDetectionPacksCfg:
         object.__setattr__(self, "taxonomy_packs", taxonomy)
 
 
+def parse_detection_packs_table(raw: object) -> InstanceDetectionPacksCfg:
+    """Parse an optional `[detection_packs]` TOML table with exact runtime defaults."""
+    if not raw:
+        return InstanceDetectionPacksCfg()
+    if not isinstance(raw, dict):
+        raise ValueError("[detection_packs] must be a TOML table")
+    _reject_unknown_keys(raw, _DETECTION_PACKS_KEYS, "detection_packs")
+    return InstanceDetectionPacksCfg(
+        saas_packs=_expect_str_list(raw, "saas_packs", "detection_packs", ("saas_abuse_global",)),
+        custom_saas_file=_expect_str(raw, "custom_saas_file", "detection_packs", "").strip(),
+        tactic_packs=_expect_str_list(raw, "tactic_packs", "detection_packs", ("tactics_community",)),
+        custom_tactic_file=_expect_str(raw, "custom_tactic_file", "detection_packs", "").strip(),
+        taxonomy_packs=_expect_str_list(
+            raw, "taxonomy_packs", "detection_packs",
+            ("taxonomy_global", "taxonomy_nl", "taxonomy_de"),
+        ),
+        custom_taxonomy_file=_expect_str(raw, "custom_taxonomy_file", "detection_packs", "").strip(),
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class AutoUpdateCfg:
     enabled: bool = False
