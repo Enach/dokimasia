@@ -124,7 +124,7 @@ class OnlyTheClassifierSpeaksHttpTest(unittest.TestCase):
             return 200, b"[]"
 
         passive_intel.fetch_ct_first_seen("example.org", transport=fake_transport)
-        self.assertEqual(seen, ["https://crt.sh/?q=example.org&output=json"])
+        self.assertEqual(seen, ["https://crt.sh/?q=example.org&deduplicate=Y&output=json"])
         seen.clear()
         passive_intel.fetch_ct_first_seen("http://evil.example/phish?x=1", transport=fake_transport)
         self.assertEqual(seen, [])

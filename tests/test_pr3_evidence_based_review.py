@@ -462,13 +462,14 @@ class TestPR3EvidenceBasedReview(unittest.TestCase):
                 dns_after_t0 = len(dns_calls)
 
                 # T+10m (< 20m retry TTL): returns cached without hitting CT or DNS!
+                # T=0 performed 1 initial call + 1 bounded 502 retry -> ["t0", "t0"].
                 b10 = passive_intel.lookup_domain_bundle(
                     store_stub, dom, dns_query=fake_dns,
                     ct_transport=lambda u, t: (ct_calls.append("t10") or (200, b"[]")),
                     now=t0 + timedelta(minutes=10),
                 )
                 self.assertTrue(b10["cached"])
-                self.assertEqual(len(ct_calls), 1)
+                self.assertEqual(ct_calls, ["t0", "t0"])
                 self.assertEqual(len(dns_calls), dns_after_t0)
 
                 # T+25m (> 20m retry TTL, < 24h DNS cache): retries CT (now 200 OK!) while preserving cached DNS!
@@ -481,7 +482,7 @@ class TestPR3EvidenceBasedReview(unittest.TestCase):
                 self.assertEqual(b25["ct"]["ct_status"], "ok")
                 self.assertGreater(b25["ct"]["ct_age_days"], 365)
                 self.assertTrue(b25["dns"]["has_dmarc"])
-                self.assertEqual(len(ct_calls), 2)
+                self.assertEqual(ct_calls, ["t0", "t0", "t25"])
                 self.assertEqual(len(dns_calls), dns_after_t0)  # DNS reused from cache!
 
                 with conn, conn.cursor() as cur:

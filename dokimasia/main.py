@@ -718,7 +718,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             step.finish("ok", floor=result["floor"], hard=bool(result.get("hard")),
                         hits=len(result["hits"]), signals=result.get("signal_codes") or [],
                         tracker_decisions=result.get("tracker_decisions"),
-                        collision_decisions=result.get("collision_decisions"))
+                        collision_decisions=result.get("collision_decisions"),
+                        link_mismatch_reasons=result.get("link_mismatch_reasons"))
             return result
 
     with trace.evaluation("initial"):
@@ -1210,6 +1211,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         p1_incomplete_reasons.append("model_invalid")
     if links_truncated:
         p1_incomplete_reasons.append("links_truncated")
+    if sig.get("link_occurrences_incomplete"):
+        p1_incomplete_reasons.append("link_occurrences_truncated")
     sig["inspection_incomplete"] = bool(p1_incomplete_reasons)
     if p1_incomplete_reasons:
         sig["inspection_incomplete_reasons"] = p1_incomplete_reasons
