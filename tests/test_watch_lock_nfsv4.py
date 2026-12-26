@@ -104,6 +104,7 @@ class TestWatchLockNfsv4(unittest.TestCase):
                 mock.patch.object(mod.d, "RUN", run_dir),
                 mock.patch.object(mod.d, "read_record", return_value={}),
                 mock.patch.object(mod.d, "observe", return_value={}),
+                mock.patch.object(mod.d, "observe_infra", return_value={}),
                 mock.patch.object(mod.d, "differences", return_value=[]),
                 mock.patch.object(mod, "verify_migrations_in_ops", return_value=[]),
                 mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": "2"}),
