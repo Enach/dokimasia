@@ -187,6 +187,7 @@ services:
     volumes:
       - ${DOKIMASIA_CONFIG_DIR:-./config}/instance.toml:/config/instance.toml:ro
       - ${DOKIMASIA_CONFIG_DIR:-./config}/mailboxes:/config/mailboxes:ro
+      - ${DOKIMASIA_CONFIG_DIR:-./config}/custom:/config/custom:ro
       - type: volume
         source: dokimasia_worker_state
         target: /state
@@ -465,6 +466,7 @@ services:
           nocopy: true
       - dokimasia_admin_backups:/admin-backups
       - ${DOKIMASIA_CONFIG_DIR:-./config}/instance.toml:/config/instance.toml:ro
+      - ${DOKIMASIA_CONFIG_DIR:-./config}/custom:/config/custom:ro
     depends_on:
       migrate:
         condition: service_completed_successfully

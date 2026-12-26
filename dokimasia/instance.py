@@ -773,6 +773,26 @@ class InstanceDetectionPacksCfg:
         object.__setattr__(self, "taxonomy_packs", taxonomy)
 
 
+def parse_detection_packs_table(raw: object) -> InstanceDetectionPacksCfg:
+    """Parse an optional `[detection_packs]` TOML table with exact runtime defaults."""
+    if not raw:
+        return InstanceDetectionPacksCfg()
+    if not isinstance(raw, dict):
+        raise ValueError("[detection_packs] must be a TOML table")
+    _reject_unknown_keys(raw, _DETECTION_PACKS_KEYS, "detection_packs")
+    return InstanceDetectionPacksCfg(
+        saas_packs=_expect_str_list(raw, "saas_packs", "detection_packs", ("saas_abuse_global",)),
+        custom_saas_file=_expect_str(raw, "custom_saas_file", "detection_packs", "").strip(),
+        tactic_packs=_expect_str_list(raw, "tactic_packs", "detection_packs", ("tactics_community",)),
+        custom_tactic_file=_expect_str(raw, "custom_tactic_file", "detection_packs", "").strip(),
+        taxonomy_packs=_expect_str_list(
+            raw, "taxonomy_packs", "detection_packs",
+            ("taxonomy_global", "taxonomy_nl", "taxonomy_de"),
+        ),
+        custom_taxonomy_file=_expect_str(raw, "custom_taxonomy_file", "detection_packs", "").strip(),
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class AutoUpdateCfg:
     enabled: bool = False
@@ -955,6 +975,29 @@ class InstanceConfig:
     def resolve_path(self, raw: str) -> pathlib.Path:
         p = pathlib.Path(os.path.expanduser(raw))
         return p if p.is_absolute() else (self.config_dir / p).resolve()
+
+    def resolve_config_path(self, raw: str) -> pathlib.Path:
+        """Resolve a config-relative or container `/config/...` path against `self.config_dir`.
+
+        When running on the host (`config_dir != /config`), container paths under `/config/`
+        such as `/config/custom/brands-custom.toml` or legacy `/config/brands-custom.toml`
+        map onto `self.config_dir` rather than trying to read host `/config`.
+        """
+        text = str(raw or "").strip()
+        if not text:
+            return pathlib.Path("")
+        p = pathlib.Path(os.path.expanduser(text))
+        if p.is_absolute():
+            cfg_root = self.config_dir.resolve()
+            container_root = pathlib.Path("/config")
+            if p.is_relative_to(container_root):
+                rel = p.relative_to(container_root)
+                if ".." in rel.parts:
+                    raise ValueError(f"config path must not traverse parent directories: {raw!r}")
+                if cfg_root != container_root:
+                    return (cfg_root / rel).resolve()
+            return p
+        return (self.config_dir / p).resolve()
 
 
 def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:

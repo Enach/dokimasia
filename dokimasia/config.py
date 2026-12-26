@@ -432,8 +432,17 @@ def load_config(path: str | pathlib.Path) -> Config:
         if _instance.has_explicit_instance():
             inst = _instance.current_instance()
             from .brand_domains import load_brand_packs
-            custom = str(inst.resolve_path(inst.brands.custom_file)) if inst.brands.custom_file else ""
-            pack_sets = load_brand_packs(inst.brands.packs, custom_file=custom)
+            custom = str(inst.resolve_config_path(inst.brands.custom_file)) if inst.brands.custom_file else ""
+            try:
+                pack_sets = load_brand_packs(inst.brands.packs, custom_file=custom)
+            except FileNotFoundError as exc:
+                if custom and not pathlib.Path(custom).is_file():
+                    raise FileNotFoundError(
+                        f"configured [brands].custom_file not found at {custom!r}; "
+                        "place custom pack files under config/custom/ (e.g. "
+                        'custom_file = "/config/custom/brands-custom.toml") or mount them read-only in Compose'
+                    ) from exc
+                raise
             brand_names = tuple(pack_sets.keys())
             brand_domains = pack_sets
     folders_raw = data.get("folders") or {}
@@ -592,7 +601,7 @@ def effective_detection_packs(cfg: Config) -> DetectionPacksCfg:
         inst = _instance.current_instance()
         idp = getattr(inst, "detection_packs", None)
         if idp is not None and dp == DetectionPacksCfg():
-            return DetectionPacksCfg(
+            dp = DetectionPacksCfg(
                 saas_packs=idp.saas_packs,
                 custom_saas_file=idp.custom_saas_file,
                 tactic_packs=idp.tactic_packs,
@@ -600,6 +609,14 @@ def effective_detection_packs(cfg: Config) -> DetectionPacksCfg:
                 taxonomy_packs=idp.taxonomy_packs,
                 custom_taxonomy_file=idp.custom_taxonomy_file,
             )
+        return DetectionPacksCfg(
+            saas_packs=dp.saas_packs,
+            custom_saas_file=str(inst.resolve_config_path(dp.custom_saas_file)) if dp.custom_saas_file else "",
+            tactic_packs=dp.tactic_packs,
+            custom_tactic_file=str(inst.resolve_config_path(dp.custom_tactic_file)) if dp.custom_tactic_file else "",
+            taxonomy_packs=dp.taxonomy_packs,
+            custom_taxonomy_file=str(inst.resolve_config_path(dp.custom_taxonomy_file)) if dp.custom_taxonomy_file else "",
+        )
     return dp
 
 

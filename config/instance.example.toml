@@ -88,7 +88,7 @@ operator_integrity = false
 # ---------------------------------------------------------------------------
 [brands]
 packs = ["global"]            # Add "nl" or "de" for regional banks/government/telecom: ["global", "nl", "de"]
-# custom_file = "/config/brands-custom.toml"
+# custom_file = "/config/custom/brands-custom.toml"
 
 # ---------------------------------------------------------------------------
 # Detection & Relation v2 Taxonomy Packs (optional overrides)
@@ -97,7 +97,7 @@ packs = ["global"]            # Add "nl" or "de" for regional banks/government/t
 # saas_packs = ["saas_abuse_global"]
 # tactic_packs = ["tactics_community"]
 # taxonomy_packs = ["taxonomy_global", "taxonomy_nl", "taxonomy_de"]
-# custom_taxonomy_file = "/config/taxonomy-custom.toml"
+# custom_taxonomy_file = "/config/custom/taxonomy-custom.toml"
 
 # ---------------------------------------------------------------------------
 # Automatic Updates (disabled by default; see docs/updating.md)
