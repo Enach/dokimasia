@@ -3,7 +3,7 @@
 Dokimasia stores deterministic rule hits, relation observations, and local investigation
 summaries in canonical Dutch tokens in PostgreSQL so replay suites, golden fixtures, and
 review_feedback matching remain language-independent. This module translates those strings
-on the fly into English (``en``) or German (``de``) whenever rendered in the portal,
+on the fly into English (``en``), German (``de``), or French (``fr``) whenever rendered in the portal,
 notices, or reports — covering both live and historical database rows seamlessly.
 
 All matching uses strictly linear O(n) string operations (``startswith``, ``endswith``,
@@ -16,328 +16,394 @@ import re
 
 from . import active_language, lookup
 
-# Exact canonical strings -> (en, de)
-_EXACT_SIGNALS: dict[str, tuple[str, str]] = {
+# Exact canonical strings -> (en, de, fr)
+_EXACT_SIGNALS: dict[str, tuple[str, str, str]] = {
     "dmarc=fail (rspamd liet het door)": (
         "dmarc=fail (allowed through by rspamd)",
         "dmarc=fail (von rspamd durchgelassen)",
+        'dmarc=fail (message laissé passer par Rspamd)',
     ),
     "merk-domein faalt eigen DMARC": (
         "brand domain failed its own DMARC",
         "Marken-Domain scheitert am eigenen DMARC",
+        'le domaine de marque a échoué son propre DMARC',
     ),
     "geen Authentication-Results (lokaal ingediend)": (
         "no Authentication-Results header (locally submitted)",
         "kein Authentication-Results-Header (lokal eingereicht)",
+        "pas d'en-tête Authentification-Résultats (présenté localement)",
     ),
     "geen Authentication-Results: door onze eigen mailserver zelf ingeleverd": (
         "no Authentication-Results header: injected directly by our own mail server",
         "kein Authentication-Results-Header: direkt vom eigenen Mailserver eingeliefert",
+        "pas d'en-tête Authentification-Résultats: injecté directement par notre propre serveur de messagerie",
     ),
     "eigen adres, lokaal ingeleverd door onze eigen mailserver (geen inkomende SMTP-sessie om te authenticeren)": (
         "own address, delivered locally by our own mail server (no inbound SMTP session to authenticate)",
         "eigene Adresse, lokal vom eigenen Mailserver zugestellt (keine eingehende SMTP-Sitzung zur Authentifizierung)",
+        "propre adresse, livrée localement par notre propre serveur de messagerie (pas de session SMTP entrante pour s'authentifier)",
     ),
     "claimt een eigen adres, maar is niet geauthenticeerd ingediend": (
         "claims one of your own addresses, but was not submitted via authenticated SMTP",
         "beansprucht eine eigene Adresse, wurde jedoch nicht authentifiziert eingereicht",
+        "prétend provenir de l’une de vos adresses, mais n’a pas été envoyé via une session SMTP authentifiée",
     ),
     "claimt een eigen adres": (
         "claims one of your own addresses",
         "beansprucht eine eigene Adresse",
+        'revendique une de vos propres adresses',
     ),
     "Reply-To op vrije mail, anders dan From": (
         "Reply-To uses a freemail address, different from From",
         "Reply-To verwendet eine Freemail-Adresse, abweichend von From",
+        'Répondre-To utilise une adresse de messagerie gratuite, différente de From',
     ),
     "Bijlage van een bestandstype dat extra controle vraagt": (
         "Attachment of a file type requiring extra inspection",
         "Anhang eines Dateityps, der zusätzliche Prüfung erfordert",
+        "Pièce jointe d'un type de fichier nécessitant une inspection supplémentaire",
     ),
     "MIME-afwijking: text/plain en text/html wijken sterk af (observatie)": (
         "MIME divergence: text/plain and text/html differ significantly (observation)",
         "MIME-Abweichung: text/plain und text/html weichen stark voneinander ab (Beobachtung)",
+        'divergence MIME: texte/plain et texte/html diffèrent considérablement (observation)',
     ),
     "eerdere mail in deze thread was al gemarkeerd": (
         "an earlier email in this thread was already flagged",
         "eine frühere E-Mail in diesem Thread wurde bereits markiert",
+        'un email antérieur dans ce fil était déjà signalé',
     ),
     "eerste keer deze vorm bij deze afzender": (
         "first time this message format was seen from this sender",
         "dieses Nachrichtenformat wurde erstmals bei diesem Absender gesehen",
+        'la première fois que ce format de message a été vu de cet expéditeur',
     ),
     "intentie nieuw voor deze afzender": (
         "message intent is new for this sender",
         "Nachrichtenabsicht ist neu für diesen Absender",
+        'message intention est nouveau pour cet expéditeur',
     ),
     "antwoordpatroon gebroken": (
         "reply pattern broken",
         "Antwortmuster unterbrochen",
+        'modèle de réponse cassé',
     ),
     "relatie was slapend geworden": (
         "relationship had gone dormant",
         "Kontaktbeziehung war inaktiv geworden",
+        'relation était devenue dormante',
     ),
     "eerste contact van deze afzender": (
         "first contact from this sender",
         "Erstkontakt dieses Absenders",
+        'premier contact de cet expéditeur',
     ),
     "Vormafwijking zonder nieuwe risicosignalen — alleen kleurmarkering": (
         "Format deviation without new risk signals — color flag only",
         "Formatabweichung ohne neue Risikosignale — nur Farbmarkierung",
+        'Écart de format sans nouveaux signaux de risque — drapeau de couleur seulement',
     ),
     "te weinig data: categorie onbekend of model onvoldoende zeker": (
         "insufficient data: category unknown or model confidence too low",
         "zu wenig Daten: Kategorie unbekannt oder Modell zu unsicher",
+        'données insuffisantes: catégorie inconnue ou confiance trop faible dans le modèle',
     ),
     "Gestempelde DMARC: fail": (
         "Stamped DMARC: fail",
         "Gestempeltes DMARC: fail",
+        'Le DMARC est estampillé : échec',
     ),
     "hard pad": (
         "hard signal path",
         "hartes Risikosignal",
+        'chemin du signal dur',
     ),
     "spf=fail, dkim!=pass": (
         "SPF fail without valid DKIM pass",
         "SPF fehlgeschlagen ohne gültigen DKIM-Pass",
+        'Échec SPF sans validation DKIM',
     ),
     "routinematige factuur/incasso van bekende afzender (betaalanker geverifieerd)": (
         "routine invoice/direct debit from known sender (payment anchor verified)",
         "routinemäßige Rechnung/Lastschrift eines bekannten Absenders (Zahlungsanker verifiziert)",
+        "facture de routine/débit direct de l'expéditeur connu (ancre de paiement vérifiée)",
     ),
     "routinematige factuur/incasso van bekende afzender (geen IBAN in bericht)": (
         "routine invoice/direct debit from known sender (no IBAN in message)",
         "routinemäßige Rechnung/Lastschrift eines bekannten Absenders (keine IBAN in der Nachricht)",
+        "facture de routine / débit direct de l'expéditeur connu (pas d'IBAN dans le message)",
     ),
     "prijst een betaalde dienst aan (geen betaalopdracht, geen rekeningnummer)": (
         "promotes a paid service (no payment instruction, no bank account)",
         "wirbt für eine kostenpflichtige Leistung (kein Zahlungsauftrag, keine Kontonummer)",
+        "favorise un service payant (pas d'instruction de paiement, pas de compte bancaire)",
     ),
     "verwijst door naar een externe dienst of specialist": (
         "refers to an external service or specialist",
         "verweist auf einen externen Dienst oder Spezialisten",
+        'désigne un service externe ou un spécialiste',
     ),
     "vraagt om overstap naar een ander communicatiekanaal": (
         "asks to switch to another communication channel",
         "bittet um Wechsel zu einem anderen Kommunikationskanal",
+        'demande à passer à un autre canal de communication',
     ),
     "eerste contact, geen verder signaal": (
         "first contact, no further warning signal",
         "Erstkontakt, kein weiteres Warnsignal",
+        "premier contact, aucun autre signal d'avertissement",
     ),
     "stelt een vraag": (
         "asks a question",
         "stellt eine Frage",
+        'pose une question',
     ),
     "bevat een invulformulier": (
         "contains an online form link",
         "enthält einen Link zu einem Eingabeformular",
+        'contient un lien de formulaire en ligne',
     ),
     "onbekende afzender verwijst naar externe dienst/specialist": (
         "unknown sender refers to an external service or specialist",
         "unbekannter Absender verweist auf externen Dienst oder Spezialisten",
+        'expéditeur inconnu se réfère à un service externe ou un spécialiste',
     ),
     "Geleerd spam-patroon (exact adres en patroon)": (
         "Learned spam pattern (exact address and message shape)",
         "Gelerntes Spam-Muster (exakte Adresse und Nachrichtenform)",
+        'Motif de spam appris (adresse exacte et forme du message)',
     ),
     "nieuw hard bewijs ondanks oudere conclusie": (
         "new hard evidence despite earlier conclusion",
         "neuer harter Beleg trotz früherem Ergebnis",
+        'nouvelles preuves solides malgré une conclusion antérieure',
     ),
     "identieke inhoud eerder beoordeeld; blijft staan": (
         "identical content previously reviewed; stays flagged",
         "identischer Inhalt zuvor geprüft; Markierung bleibt bestehen",
+        'contenu identique précédemment examiné; reste signalé',
     ),
     "beveiligings- of bankmelding tijdens actieve mailvloed": (
         "security or bank alert arriving during an active email flood",
         "Sicherheits- oder Bankmeldung während einer aktiven E-Mail-Flut",
+        "alerte bancaire ou de sécurité lors d'une inondation active de courriels",
     ),
     "thread-observatie: eerste link of bijlage in voorheen puur tekstuele thread": (
         "thread observation: first link or attachment in a previously text-only thread",
         "Thread-Beobachtung: erster Link oder Anhang in einem bisher rein textbasierten Thread",
+        'observation de thread : premier lien ou pièce jointe dans un thread précédemment text-seulement',
     ),
     "gewijzigd telefoonnummer in handtekening": (
         "changed phone number in signature",
         "geänderte Telefonnummer in der Signatur",
+        'changement de numéro de téléphone dans la signature',
     ),
     "CC-deelnemers weggevallen uit lopende thread": (
         "CC participants dropped from ongoing thread",
         "CC-Teilnehmer aus laufendem Thread entfernt",
+        'Les participants au CC sont tombés du fil en cours',
     ),
     "eigen infrastructuur": (
         "own mail infrastructure",
         "eigene Mail-Infrastruktur",
+        'infrastructure de courrier propre',
     ),
     "menselijke keuze: vertrouwd — afwijkingen stil vanaf nu": (
         "human choice: trusted — future deviations handled quietly",
         "menschliche Entscheidung: vertrauenswürdig — künftige Abweichungen stiller behandelt",
+        'choix humain: confiance — les déviations futures manipulées tranquillement',
     ),
     "geen persoonlijke benadering": (
         "no personal targeting",
         "keine persönliche Ansprache",
+        'aucun ciblage personnel',
     ),
     "vraagt niets en opent geen kanaal": (
         "makes no request and opens no conversation channel",
         "fragt nichts an und öffnet keinen Gesprächskanal",
+        "ne fait aucune demande et n'ouvre pas de canal de conversation",
     ),
     "correspondent time: unusual UTC hour (observation only)": (
         "correspondent time: unusual UTC hour (observation only)",
         "Korrespondenten-Zeit: ungewöhnliche UTC-Stunde (nur Beobachtung)",
+        'Temps correspondant: heure UTC inhabituelle (observation seulement)',
     ),
     "metadata campaign also observed in another mailbox (not a trust verdict)": (
         "metadata campaign also observed in another mailbox (not a trust verdict)",
         "Kampagnen-Metadaten auch in einem anderen Postfach beobachtet (keine Vertrauensfreigabe)",
+        'Campagne de métadonnées également observée dans une autre boîte aux lettres (pas un verdict de confiance)',
     ),
     "correspondent volume: >=20 in rolling hour and >=10x prior hourly rate": (
         "correspondent volume: >=20 in rolling hour and >=10x prior hourly rate",
         "Korrespondenten-Volumen: >=20 in gleitender Stunde und >=10× bisheriger Stundenrate",
+        'volume correspondant: >=20 en heure de roulement et >=10x taux horaire antérieur',
     ),
     "correspondent volume: unusual rolling day": (
         "correspondent volume: unusual rolling day",
         "Korrespondenten-Volumen: ungewöhnlicher gleitender Tageswert",
+        'Volume correspondant : journée de roulement inhabituelle',
     ),
     "correspondent volume: unusual rolling week": (
         "correspondent volume: unusual rolling week",
         "Korrespondenten-Volumen: ungewöhnlicher gleitender Wochenwert",
+        'volume correspondant: semaine de roulement inhabituelle',
     ),
 }
 
-_BLOCK_REASONS: dict[str, tuple[str, str]] = {
+_BLOCK_REASONS: dict[str, tuple[str, str, str]] = {
     "verhoogd risiconiveau (suspicious/phishing)": (
         "elevated risk level (suspicious/phishing)",
         "erhöhtes Risikoniveau (verdächtig/Phishing)",
+        'niveau de risque élevé (suspicious/phishing)',
     ),
     "hard risicosignaal aanwezig": (
         "hard risk signal present",
         "hartes Risikosignal vorhanden",
+        'signal de risque dur présent',
     ),
     "jong domein (<90 dagen)": (
         "young domain (<90 days)",
         "junge Domain (<90 Tage)",
+        'jeune domaine (<90 jours)',
     ),
     "IBAN-afwijking aanwezig": (
         "IBAN deviation present",
         "IBAN-Abweichung vorhanden",
+        'Écart IBAN présent',
     ),
     "factuurafwijking aanwezig": (
         "invoice deviation present",
         "Rechnungsabweichung vorhanden",
+        'écart de facture présent',
     ),
     "ongeankerd IBAN aanwezig": (
         "unanchored IBAN present",
         "nicht verankerte IBAN vorhanden",
+        'Présent IBAN non ancred',
     ),
     "Rspamd-drempel overschreden bij betaal-/factuurmail": (
         "Rspamd threshold exceeded on payment/invoice email",
         "Rspamd-Schwellenwert bei Zahlungs-/Rechnungs-E-Mail überschritten",
+        'Seuil Rspamd dépassé sur le paiement / facture email',
     ),
     "onleesbare bijlage bij betaal-/factuurmail": (
         "unreadable attachment on payment/invoice email",
         "unlesbarer Anhang bei Zahlungs-/Rechnungs-E-Mail",
+        "pièce jointe illisible sur l'email paiement/facture",
     ),
     "externe betaallink aanwezig": (
         "external payment link present",
         "externer Zahlungslink vorhanden",
+        'lien de paiement externe présent',
     ),
     "publieke dreigingslijst-treffer": (
         "public threat-list hit",
         "Treffer auf öffentlicher Bedrohungsliste",
+        'liste de menaces publique',
     ),
     "geen bevestigde DKIM/DMARC-authenticatie": (
         "no confirmed DKIM/DMARC authentication",
         "keine bestätigte DKIM/DMARC-Authentifizierung",
+        'aucune authentification DKIM/DMARC confirmée',
     ),
     "actief verzoek: payment (onbekende afzender)": (
         "active request: payment (unknown sender)",
         "aktive Anfrage: Zahlung (unbekannter Absender)",
+        'demande active: paiement (expéditeur inconnu)',
     ),
 }
 
-_TIER3_SUMMARIES: dict[str, tuple[str, str]] = {
+_TIER3_SUMMARIES: dict[str, tuple[str, str, str]] = {
     "Onvoldoende besluitbewijs": (
         "Insufficient decision evidence",
         "Unzureichende Entscheidungsbelege",
+        'Insuffisance des preuves de décision',
     ),
     "Betaalgegevens wijken af": (
         "Payment details differ",
         "Zahlungsdaten weichen ab",
+        'Les modalités de paiement sont différentes',
     ),
     "Verdacht": (
         "Suspicious",
         "Verdächtig",
+        'Suspicieux',
     ),
     "Legitimiteit niet bevestigd": (
         "Legitimacy not confirmed",
         "Legitimität nicht bestätigt",
+        'Légitimité non confirmée',
     ),
 }
 
-_PAYMENT_EXPLANATIONS: dict[str, tuple[str, str]] = {
+_PAYMENT_EXPLANATIONS: dict[str, tuple[str, str, str]] = {
     "onbekend IBAN tegenover geverifieerd betaalanker; rekeninghouder niet bewezen": (
         "unknown IBAN compared to verified payment anchor; account holder not proven",
         "unbekannte IBAN gegenüber verifiziertem Zahlungsanker; Kontoinhaber nicht nachgewiesen",
+        "IBAN inconnu par rapport à l'ancre de paiement vérifiée; titulaire de compte non prouvé",
     ),
     "onbekend IBAN tegenover geverifieerd betaalanker; rekeninghouder niet bewezen; meerdere/gequote accounts, context onzeker": (
         "unknown IBAN compared to verified payment anchor; account holder not proven; multiple/quoted accounts, context uncertain",
         "unbekannte IBAN gegenüber verifiziertem Zahlungsanker; Kontoinhaber nicht nachgewiesen; mehrere/zitierte Konten, Kontext unsicher",
+        "IBAN inconnu comparé à l'ancre de paiement vérifiée; titulaire de compte non prouvé; comptes multiples/quotas, contexte incertain",
     ),
     "geen geverifieerd betaalanker; wijziging niet vast te stellen": (
         "no verified payment anchor; change cannot be determined",
         "kein verifizierter Zahlungsanker; Änderung nicht feststellbar",
+        "pas d'ancre de paiement vérifiée; le changement ne peut être déterminé",
     ),
     "geen onbekend IBAN": (
         "no unknown IBAN",
         "keine unbekannte IBAN",
+        "pas d'IBAN inconnu",
     ),
 }
 
-_INTENT_LABELS: dict[str, tuple[str, str]] = {
-    "kennisgeving": ("notification", "Benachrichtigung"),
-    "nieuwsbrief/marketing": ("newsletter/marketing", "Newsletter/Marketing"),
-    "nieuwsbrief": ("newsletter", "Newsletter"),
-    "factuur": ("invoice", "Rechnung"),
-    "factuur/betaling": ("invoice/payment", "Rechnung/Zahlung"),
-    "betaling": ("payment", "Zahlung"),
-    "bevestiging": ("confirmation", "Bestätigung"),
-    "account/beveiliging": ("account/security", "Konto/Sicherheit"),
-    "beveiliging": ("security", "Sicherheit"),
-    "persoonlijk": ("personal", "persönlich"),
-    "overig": ("other", "sonstiges"),
-    "werk": ("work", "Arbeit"),
-    "bestelling": ("order", "Bestellung"),
-    "verzending": ("shipping", "Versand"),
-    "herinnering": ("reminder", "Erinnerung"),
-    "uitnodiging": ("invitation", "Einladung"),
+_INTENT_LABELS: dict[str, tuple[str, str, str]] = {
+    "kennisgeving": ("notification", "Benachrichtigung", 'notification'),
+    "nieuwsbrief/marketing": ("newsletter/marketing", "Newsletter/Marketing", 'bulletin/marketing'),
+    "nieuwsbrief": ("newsletter", "Newsletter", "lettre d'information"),
+    "factuur": ("invoice", "Rechnung", 'facture'),
+    "factuur/betaling": ("invoice/payment", "Rechnung/Zahlung", 'facture/paiement'),
+    "betaling": ("payment", "Zahlung", 'paiement'),
+    "bevestiging": ("confirmation", "Bestätigung", 'confirmation'),
+    "account/beveiliging": ("account/security", "Konto/Sicherheit", 'compte/sécurité'),
+    "beveiliging": ("security", "Sicherheit", 'sécurité'),
+    "persoonlijk": ("personal", "persönlich", 'personnel'),
+    "overig": ("other", "sonstiges", 'autres'),
+    "werk": ("work", "Arbeit", 'Travail'),
+    "bestelling": ("order", "Bestellung", 'ordre'),
+    "verzending": ("shipping", "Versand", 'Expédition'),
+    "herinnering": ("reminder", "Erinnerung", 'rappel'),
+    "uitnodiging": ("invitation", "Einladung", 'Invitation'),
 }
 
-_NL_ASKS: dict[str, tuple[str, str]] = {
-    "credentials": ("credentials", "Zugangsdaten"),
-    "inloggegevens": ("credentials", "Zugangsdaten"),
-    "payment": ("payment", "Zahlung"),
-    "betaling": ("payment", "Zahlung"),
-    "personal_data": ("personal data", "persönliche Daten"),
-    "persoonsgegevens": ("personal data", "persönliche Daten"),
-    "attachment_open": ("opening an attachment", "Anhang öffnen"),
-    "bijlage openen": ("opening an attachment", "Anhang öffnen"),
-    "paid_service": ("a paid service", "eine kostenpflichtige Leistung"),
-    "een betaalde dienst": ("a paid service", "eine kostenpflichtige Leistung"),
-    "third_party_referral": ("external service/specialist referral", "Verweis auf externen Dienst/Spezialisten"),
-    "doorverwijzing naar externe dienst/specialist": ("external service/specialist referral", "Verweis auf externen Dienst/Spezialisten"),
-    "off_channel": ("switching to another channel", "Wechsel auf einen anderen Kanal"),
-    "overstap naar ander kanaal": ("switching to another channel", "Wechsel auf einen anderen Kanal"),
+_NL_ASKS: dict[str, tuple[str, str, str]] = {
+    "credentials": ("credentials", "Zugangsdaten", 'les pouvoirs'),
+    "inloggegevens": ("credentials", "Zugangsdaten", 'les pouvoirs'),
+    "payment": ("payment", "Zahlung", 'paiement'),
+    "betaling": ("payment", "Zahlung", 'paiement'),
+    "personal_data": ("personal data", "persönliche Daten", 'données à caractère personnel'),
+    "persoonsgegevens": ("personal data", "persönliche Daten", 'données à caractère personnel'),
+    "attachment_open": ("opening an attachment", "Anhang öffnen", 'ouvrir une pièce jointe'),
+    "bijlage openen": ("opening an attachment", "Anhang öffnen", 'ouvrir une pièce jointe'),
+    "paid_service": ("a paid service", "eine kostenpflichtige Leistung", 'un service rémunéré'),
+    "een betaalde dienst": ("a paid service", "eine kostenpflichtige Leistung", 'un service rémunéré'),
+    "third_party_referral": ("external service/specialist referral", "Verweis auf externen Dienst/Spezialisten", 'service externe / aiguillage spécialisé'),
+    "doorverwijzing naar externe dienst/specialist": ("external service/specialist referral", "Verweis auf externen Dienst/Spezialisten", 'service externe / aiguillage spécialisé'),
+    "off_channel": ("switching to another channel", "Wechsel auf einen anderen Kanal", 'passage à un autre canal'),
+    "overstap naar ander kanaal": ("switching to another channel", "Wechsel auf einen anderen Kanal", 'passage à un autre canal'),
 }
 
-_ANOMALY_TOKENS: dict[str, tuple[str, str]] = {
-    "nieuwe_vorm": ("new message format", "neues Nachrichtenformat"),
-    "intentie_verschuiving": ("intent shift", "Absichtsverschiebung"),
-    "antwoordpatroon_gebroken": ("reply pattern broken", "Antwortmuster unterbrochen"),
-    "slapend": ("dormant relationship", "ruhender Kontakt"),
-    "eerste_contact": ("first contact", "Erstkontakt"),
-    "stijlafwijking": ("style drift", "Stilabweichung"),
-    "taalverschuiving": ("language shift", "Sprachwechsel"),
-    "herhaaladres": ("repeated address", "wiederholte Adresse"),
+_ANOMALY_TOKENS: dict[str, tuple[str, str, str]] = {
+    "nieuwe_vorm": ("new message format", "neues Nachrichtenformat", 'nouveau format de message'),
+    "intentie_verschuiving": ("intent shift", "Absichtsverschiebung", "changement d'intention"),
+    "antwoordpatroon_gebroken": ("reply pattern broken", "Antwortmuster unterbrochen", 'modèle de réponse cassé'),
+    "slapend": ("dormant relationship", "ruhender Kontakt", 'relation dormante'),
+    "eerste_contact": ("first contact", "Erstkontakt", 'premier contact'),
+    "stijlafwijking": ("style drift", "Stilabweichung", 'dérive de style'),
+    "taalverschuiving": ("language shift", "Sprachwechsel", 'changement de langue'),
+    "herhaaladres": ("repeated address", "wiederholte Adresse", 'adresse répétée'),
 }
 
 _REVIEW_IND_NL_TO_KEY: dict[str, str] = {
@@ -351,18 +417,18 @@ _REVIEW_IND_NL_TO_KEY: dict[str, str] = {
     "betaalsignaal": "payment",
 }
 
-_ATTACHMENT_REASON_LABELS: dict[str, tuple[str, str]] = {
-    "javascript": ("JavaScript", "JavaScript"),
-    "launch_action": ("launch action", "Startaktion"),
-    "openaction": ("OpenAction trigger", "OpenAction-Auslöser"),
-    "uri_annotation": ("external URI link", "externer URI-Link"),
-    "script": ("embedded script", "eingebettetes Skript"),
-    "external_link": ("external link", "externer Link"),
-    "remote_template": ("remote template", "entfernte Vorlage"),
-    "macro": ("macro", "Makro"),
-    "embedded_file": ("embedded file", "eingebettete Datei"),
-    "encrypted_archive": ("encrypted archive", "verschlüsseltes Archiv"),
-    "active_content": ("active content", "aktiver Inhalt"),
+_ATTACHMENT_REASON_LABELS: dict[str, tuple[str, str, str]] = {
+    "javascript": ("JavaScript", "JavaScript", 'JavaScript'),
+    "launch_action": ("launch action", "Startaktion", "lancement de l'action"),
+    "openaction": ("OpenAction trigger", "OpenAction-Auslöser", 'Déclencheur OpenAction'),
+    "uri_annotation": ("external URI link", "externer URI-Link", 'lien externe URI'),
+    "script": ("embedded script", "eingebettetes Skript", 'script intégré'),
+    "external_link": ("external link", "externer Link", 'lien externe'),
+    "remote_template": ("remote template", "entfernte Vorlage", 'modèle distant'),
+    "macro": ("macro", "Makro", 'macro'),
+    "embedded_file": ("embedded file", "eingebettete Datei", 'fichier intégré'),
+    "encrypted_archive": ("encrypted archive", "verschlüsseltes Archiv", 'archive chiffrée'),
+    "active_content": ("active content", "aktiver Inhalt", 'contenu actif'),
 }
 
 # Fixed-token linear regexes (no overlapping wildcards or nested quantifiers)
@@ -374,8 +440,8 @@ _YOUNG_DOMAIN_RE = re.compile(
 )
 
 
-def _pick(pair: tuple[str, str], lang: str) -> str:
-    return pair[1] if lang == "de" else pair[0]
+def _pick(pair: tuple[str, str, str], lang: str) -> str:
+    return pair[{"de": 1, "fr": 2}.get(lang, 0)]
 
 
 def _translate_ask_token(token: str, lang: str) -> str:
@@ -528,6 +594,10 @@ def _translate_shape_phrases(text: str, lang: str) -> str:
                     else "ohne Mailinglisten-Merkmal"
                 )
                 dir_s = "Antwort" if parts[3] == "antwoord" else "neue Nachricht"
+            elif lang == "fr":
+                att_s = "avec pièce jointe" if parts[1] == "met bijlage" else "sans pièce jointe"
+                ml_s = "avec en-tête de liste de diffusion" if parts[2] == "met mailinglijstkenmerk" else "sans en-tête de liste de diffusion"
+                dir_s = "réponse" if parts[3] == "antwoord" else "nouveau message"
             else:
                 att_s = "with attachment" if parts[1] == "met bijlage" else "without attachment"
                 ml_s = (
@@ -550,25 +620,26 @@ def _translate_delta_part(part: str, lang: str) -> str:
         return _pick((
             "prior threads were either always or never replied to; relationship history recorded a thread that broke this pattern",
             "frühere Unterhaltungen wurden entweder immer oder nie beantwortet; der Kontaktverlauf verzeichnete eine abweichende Unterhaltung",
+            "les fils antérieurs étaient toujours ou jamais répondus; l'historique des relations a enregistré un fil qui a brisé ce motif",
         ), lang)
     if part.startswith("nu: "):
         body = part[4:]
         rest = _translate_shape_phrases(body, lang)
         if rest == body:
             rest = _translate_intent(body, lang)
-        return f"jetzt: {rest}" if lang == "de" else f"now: {rest}"
+        return f"jetzt: {rest}" if lang == "de" else (f'maintenant: {rest}' if lang == "fr" else f"now: {rest}")
     if part.startswith("eerder onder meer: "):
         items = [_translate_intent(x, lang) for x in part[len("eerder onder meer: "):].split(",")]
         rest = ", ".join(items)
-        return f"zuvor u. a.: {rest}" if lang == "de" else f"previously including: {rest}"
+        return f"zuvor u. a.: {rest}" if lang == "de" else (f'précédemment inclus: {rest}' if lang == "fr" else f"previously including: {rest}")
     if part.startswith("eerder: "):
         rest = _translate_shape_phrases(part[8:], lang)
-        return f"zuvor: {rest}" if lang == "de" else f"previously: {rest}"
+        return f"zuvor: {rest}" if lang == "de" else (f'précédemment : {rest}' if lang == "fr" else f"previously: {rest}")
     if part.startswith("link in dit bericht naar "):
         hosts = part[len("link in dit bericht naar "):]
         return (
             f"Link in dieser Nachricht zu {hosts}" if lang == "de"
-            else f"link in this message to {hosts}"
+            else (f'lien dans ce message vers {hosts}' if lang == "fr" else f"link in this message to {hosts}")
         )
     if (count := _unwrap(
         part,
@@ -578,7 +649,7 @@ def _translate_delta_part(part: str, lang: str) -> str:
         return (
             f"diese Nachricht hat ein Mailinglisten-Merkmal; die {count} zuvor erfassten Nachrichten nicht"
             if lang == "de"
-            else f"this message has a mailing-list header; the {count} previously recorded messages did not"
+            else (f"Ce message a un en-tête de liste de diffusion, contrairement aux {count} messages précédemment enregistrés." if lang == "fr" else f"this message has a mailing-list header; the {count} previously recorded messages did not")
         )
     if (count := _unwrap(
         part,
@@ -588,7 +659,7 @@ def _translate_delta_part(part: str, lang: str) -> str:
         return (
             f"diese Nachricht hat kein Mailinglisten-Merkmal; die {count} zuvor erfassten Nachrichten schon"
             if lang == "de"
-            else f"this message has no mailing-list header; the {count} previously recorded messages did"
+            else (f"Ce message n’a pas d’en-tête de liste de diffusion, contrairement aux {count} messages précédemment enregistrés." if lang == "fr" else f"this message has no mailing-list header; the {count} previously recorded messages did")
         )
     if hosts := _unwrap(
         part,
@@ -598,7 +669,7 @@ def _translate_delta_part(part: str, lang: str) -> str:
         return (
             f"Link-Domain für diese Nachricht geprüft: {hosts} (frühere Link-Domains nicht erfasst)"
             if lang == "de"
-            else f"link domain checked for this message: {hosts} (prior link domains not recorded)"
+            else (f'domaine de lien vérifié pour ce message : {hosts} (domaines de lien antérieurs non enregistrés)' if lang == "fr" else f"link domain checked for this message: {hosts} (prior link domains not recorded)")
         )
     return _translate_shape_phrases(part, lang)
 
@@ -609,14 +680,14 @@ def _translate_reply_line(rest: str, lang: str) -> str:
         if a.isdigit() and b.isdigit():
             return (
                 f"{a} ein / {b} aus, noch keine Antwort" if lang == "de"
-                else f"{a} in / {b} out, no reply yet"
+                else (f'{a} reçus / {b} envoyés, aucune réponse pour le moment' if lang == "fr" else f"{a} in / {b} out, no reply yet")
             )
     if m := _split3(rest, "", " in / ", " uit, antwoordt ", "% van de tijd"):
         a, b, pct = m
         if a.isdigit() and b.isdigit() and pct.isdigit():
             return (
                 f"{a} ein / {b} aus, antwortet in {pct}% der Fälle" if lang == "de"
-                else f"{a} in / {b} out, replies {pct}% of the time"
+                else (f'{a} reçus / {b} envoyés, réponse dans {pct} % des cas' if lang == "fr" else f"{a} in / {b} out, replies {pct}% of the time")
             )
     if m := _split2(rest, "", " in / ", " beantwoord", from_right=False):
         a, tail = m
@@ -627,7 +698,7 @@ def _translate_reply_line(rest: str, lang: str) -> str:
                 if c.isdigit() and d.isdigit():
                     return (
                         f"{a} ein / {b} aus, {c} von {d} beantwortet" if lang == "de"
-                        else f"{a} in / {b} out, {c} of {d} replied"
+                        else (f'{a} reçus / {b} envoyés, {c} réponses sur {d}' if lang == "fr" else f"{a} in / {b} out, {c} of {d} replied")
                     )
     if m := _split3(rest, "", " in / ", " uit, ", " antwoorden"):
         a, b, c = m
@@ -635,6 +706,9 @@ def _translate_reply_line(rest: str, lang: str) -> str:
             if lang == "de":
                 word = "Antwort" if c == "1" else "Antworten"
                 return f"{a} ein / {b} aus, {c} {word}"
+            if lang == "fr":
+                word = "réponse" if c == "1" else "réponses"
+                return f"{a} reçus / {b} envoyés, {c} {word}"
             word = "reply" if c == "1" else "replies"
             return f"{a} in / {b} out, {c} {word}"
     if m := _split3(rest, "", " in / ", " uit, ", " antwoord"):
@@ -643,12 +717,15 @@ def _translate_reply_line(rest: str, lang: str) -> str:
             if lang == "de":
                 word = "Antwort" if c == "1" else "Antworten"
                 return f"{a} ein / {b} aus, {c} {word}"
+            if lang == "fr":
+                word = "réponse" if c == "1" else "réponses"
+                return f"{a} reçus / {b} envoyés, {c} {word}"
             word = "reply" if c == "1" else "replies"
             return f"{a} in / {b} out, {c} {word}"
     if m := _split2(rest, "", " in / ", " uit"):
         a, b = m
         if a.isdigit() and b.isdigit():
-            return f"{a} ein / {b} aus" if lang == "de" else f"{a} in / {b} out"
+            return f"{a} ein / {b} aus" if lang == "de" else (f'{a} reçus / {b} envoyés' if lang == "fr" else f"{a} in / {b} out")
     return rest
 
 
@@ -678,6 +755,10 @@ def _translate_counting_line(text: str, lang: str) -> str | None:
                 detail = f"{in_n} empfangen / {out_n} gesendet (inkl. Entwürfe)"
                 if last_seen:
                     detail += f"; zuletzt gesehen {last_seen}"
+            elif lang == "fr":
+                detail = f"{in_n} reçus / {out_n} envoyés (brouillons compris)"
+                if last_seen:
+                    detail += f" ; vu pour la dernière fois le {last_seen}"
             else:
                 detail = f"{in_n} received / {out_n} outbound (including drafts)"
                 if last_seen:
@@ -688,11 +769,13 @@ def _translate_counting_line(text: str, lang: str) -> str | None:
         detail = _pick((
             "no count — no current baseline count",
             "keine Zählung — keine aktuelle Basiszählung",
+            'pas de nombre — pas de nombre de référence actuel',
         ), lang)
     elif body == "telling_verouderd — geen actuele telling":
         detail = _pick((
             "count stale — no current baseline count",
             "Zählung veraltet — keine aktuelle Basiszählung",
+            'Décompte obsolète — aucun décompte de référence à jour',
         ), lang)
     else:
         detail = body
@@ -702,6 +785,13 @@ def _translate_counting_line(text: str, lang: str) -> str | None:
             out += f"; Stand {as_of}"
         if has_source:
             out += "; Quelle: Header-Erfassung"
+        return out
+    if lang == "fr":
+        out = f"Décompte de référence (contexte) : {detail}"
+        if as_of:
+            out += f" ; au {as_of}"
+        if has_source:
+            out += " ; source : collecte des en-têtes"
         return out
     out = f"Baseline count (context): {detail}"
     if as_of:
@@ -737,51 +827,51 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"Anzeigename stimmt mit bekanntem Kontakt auf {dom} überein, aber E-Mail kommt von {sender}"
             if active == "de"
-            else f"display name matches a known contact at {dom}, but email comes from {sender}"
+            else (f"le nom d'affichage correspond à un contact connu à {dom}, mais l'e-mail vient de {sender}" if active == "fr" else f"display name matches a known contact at {dom}, but email comes from {sender}")
         )
 
     if dom := _unwrap(text, "displaynaam-impersonatie van contact op "):
         return (
             f"Anzeigenamen-Imitation eines Kontakts auf {dom}"
             if active == "de"
-            else f"display-name impersonation of a contact at {dom}"
+            else (f"usurpation du nom d'affichage d'un contact à {dom}" if active == "fr" else f"display-name impersonation of a contact at {dom}")
         )
 
     if dom := _unwrap(text, "vrije mail (", ") in de displaynaam van een merk"):
         return (
             f"Freemail ({dom}) im Anzeigenamen einer Marke"
             if active == "de"
-            else f"freemail ({dom}) used with a brand display name"
+            else (f"freemail ({dom}) utilisé avec un nom d'affichage de marque" if active == "fr" else f"freemail ({dom}) used with a brand display name")
         )
 
     if dom := _unwrap(text, "displaynaam noemt een merk, domein ", " is niet van dat merk"):
         return (
             f"Anzeigename nennt eine Marke, aber Domain {dom} gehört nicht zu dieser Marke"
             if active == "de"
-            else f"display name mentions a brand, but domain {dom} does not belong to that brand"
+            else (f"le nom d'affichage mentionne une marque, mais le domaine {dom} n'appartient pas à cette marque" if active == "fr" else f"display name mentions a brand, but domain {dom} does not belong to that brand")
         )
 
     if m := _split2(text, "mogelijk lijken-op-domein (controle nodig) ", " ~ "):
         a, b = m
-        return (
-            f"Mögliche ähnliche Domain (Prüfung nötig) {a} ~ {b}"
-            if active == "de"
-            else f"possible lookalike domain (needs review) {a} ~ {b}"
-        )
+        return _pick((
+            f"possible lookalike domain (needs review) {a} ~ {b}",
+            f"Mögliche ähnliche Domain (Prüfung nötig) {a} ~ {b}",
+            f"domaines potentiellement similaires (à vérifier) : {a} ~ {b}",
+        ), active)
 
     if m := _split2(text, "lijken-op-domein ", " ~ "):
         a, b = m
         return (
             f"Ähnliche Domain (Lookalike) {a} ~ {b}"
             if active == "de"
-            else f"lookalike domain {a} ~ {b}"
+            else (f'domaine similaire {a} ~ {b}' if active == "fr" else f"lookalike domain {a} ~ {b}")
         )
 
     if a := _unwrap(text, "lijken-op-domein "):
         return (
             f"Ähnliche Domain (Lookalike) {a}"
             if active == "de"
-            else f"lookalike domain {a}"
+            else (f'domaine similaire {a}' if active == "fr" else f"lookalike domain {a}")
         )
 
     if m := _split2(text, "lookalike van bekend contactdomein (", " lijkt op ", ")"):
@@ -789,7 +879,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"Lookalike einer bekannten Kontakt-Domain ({a} ähnelt {b})"
             if active == "de"
-            else f"lookalike of known contact domain ({a} resembles {b})"
+            else (f'ressemble à un domaine de contact connu ({a} ressemble à {b})' if active == "fr" else f"lookalike of known contact domain ({a} resembles {b})")
         )
 
     # Auth / submission / rspamd
@@ -803,7 +893,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"authentifizierte Einreichung als {sub}, aber From ist {dom} — nicht unsere eigene Domain"
             if active == "de"
-            else f"authenticated submission as {sub}, but From is {dom} — not our own domain"
+            else (f'soumission authentifiée comme {sub}, mais From is {dom} — pas notre propre domaine' if active == "fr" else f"authenticated submission as {sub}, but From is {dom} — not our own domain")
         )
 
     if m := _split2(text, "rspamd-score ", " haalt de eigen actiedrempel "):
@@ -811,15 +901,15 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"rspamd-Score {sc} erreicht den konfigurierten Schwellenwert {th}"
             if active == "de"
-            else f"rspamd score {sc} reached the action threshold {th}"
+            else (f"score rspamd {sc} atteint le seuil d'action {th}" if active == "fr" else f"rspamd score {sc} reached the action threshold {th}")
         )
 
     # Links & trackers (strictly linear O(n) via rpartition from the right)
     if host := _unwrap(text, "punycode-host "):
-        return f"Punycode-Host {host}" if active == "de" else f"punycode host {host}"
+        return f"Punycode-Host {host}" if active == "de" else (f'host punycode {host}' if active == "fr" else f"punycode host {host}")
 
     if host := _unwrap(text, "verkorte link "):
-        return f"verkürzter Link {host}" if active == "de" else f"shortened link {host}"
+        return f"verkürzter Link {host}" if active == "de" else (f'lien raccourci {host}' if active == "fr" else f"shortened link {host}")
 
     if text.startswith("linktekst "):
         if m := _split3(text, "linktekst ", " loopt via clicktracker ", " naar ", " (zelfde domein, normaal)"):
@@ -827,67 +917,67 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
             return (
                 f"Linktext {a} läuft über Clicktracker {h} zu {d} (gleiche Domain, normal)"
                 if active == "de"
-                else f"link text {a} goes via click tracker {h} to {d} (same domain, normal)"
+                else (f'texte du lien {a} va via le tracker de clic {h} vers {d} (même domaine, normal)' if active == "fr" else f"link text {a} goes via click tracker {h} to {d} (same domain, normal)")
             )
         if m := _split2(text, "linktekst ", " loopt naar eigen merkdomein ", " (normaal)"):
             a, d = m
             return (
                 f"Linktext {a} verweist auf eigene Marken-Domain {d} (normal)"
                 if active == "de"
-                else f"link text {a} points to own brand domain {d} (normal)"
+                else (f'texte du lien {a} pointe vers son propre domaine de marque {d} (normal)' if active == "fr" else f"link text {a} points to own brand domain {d} (normal)")
             )
         if m := _split3(text, "linktekst ", " wijst via ", " naar "):
             a, h, d = m
             return (
                 f"Linktext {a} verweist über {h} auf {d}"
                 if active == "de"
-                else f"link text {a} points via {h} to {d}"
+                else (f'texte du lien {a} points via {h} vers {d}' if active == "fr" else f"link text {a} points via {h} to {d}")
             )
         if m := _split2(text, "linktekst ", " loopt via eigen trackingdomein ", " (normaal)"):
             a, h = m
             return (
                 f"Linktext {a} läuft über eigene Tracking-Domain {h} (normal)"
                 if active == "de"
-                else f"link text {a} goes via own tracking domain {h} (normal)"
+                else (f'texte du lien {a} va via son propre domaine de suivi {h} (normal)' if active == "fr" else f"link text {a} goes via own tracking domain {h} (normal)")
             )
         if m := _split2(text, "linktekst ", " loopt via ESP-clickdomein ", " naar de eigen site (normaal)"):
             a, h = m
             return (
                 f"Linktext {a} läuft über ESP-Click-Domain {h} zur eigenen Website (normal)"
                 if active == "de"
-                else f"link text {a} goes via ESP click domain {h} to own site (normal)"
+                else (f"le lien « {a} » passe par le domaine de suivi {h} du prestataire de messagerie avant d’atteindre le site de l’expéditeur (normal)" if active == "fr" else f"link text {a} goes via ESP click domain {h} to own site (normal)")
             )
         if m := _split2(text, "linktekst ", " loopt via goedgekeurde linkhost ", " (normaal)"):
             a, h = m
             return (
                 f"Linktext {a} läuft über genehmigten Link-Host {h} (normal)"
                 if active == "de"
-                else f"link text {a} goes via approved link host {h} (normal)"
+                else (f"lien texte {a} passe par l'hôte de lien approuvé {h} (normal)" if active == "fr" else f"link text {a} goes via approved link host {h} (normal)")
             )
         if m := _split2(text, "linktekst ", " loopt via zusterdomein ", " (normaal)"):
             a, h = m
             return (
                 f"Linktext {a} läuft über Schwesterdomain {h} (normal)"
                 if active == "de"
-                else f"link text {a} goes via sister domain {h} (normal)"
+                else (f'texte du lien {a} va via le domaine soeur {h} (normal)' if active == "fr" else f"link text {a} goes via sister domain {h} (normal)")
             )
         if m := _split2(text, "linktekst ", " loopt via ondoorzichtige clickhost ", " (controle nodig)"):
             a, h = m
-            return (
-                f"Linktext {a} läuft über undurchsichtigen Click-Host {h} (Prüfung nötig)"
-                if active == "de"
-                else f"link text {a} goes via opaque click host {h} (needs review)"
-            )
+            return _pick((
+                f"link text {a} goes via opaque click host {h} (needs review)",
+                f"Linktext {a} läuft über undurchsichtigen Click-Host {h} (Prüfung nötig)",
+                f"le lien « {a} » passe par le domaine de suivi opaque {h} (à vérifier)",
+            ), active)
         if m := _split2(text, "linktekst ", " wijst naar "):
             a, h = m
             return (
                 f"Linktext {a} verweist auf {h}"
                 if active == "de"
-                else f"link text {a} points to {h}"
+                else (f'texte du lien {a} points vers {h}' if active == "fr" else f"link text {a} points to {h}")
             )
         if m := _split2(text, "linktekst ", " -> "):
             a, h = m
-            return f"Linktext {a} -> {h}" if active == "de" else f"link text {a} -> {h}"
+            return f"Linktext {a} -> {h}" if active == "de" else (f'texte du lien {a} -> {h}' if active == "fr" else f"link text {a} -> {h}")
 
     # VirusTotal verdicts & context notes
     if text.startswith("virustotal: "):
@@ -895,6 +985,8 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         head = vt_parts[0]
         if active == "de":
             head = head.replace(" malicious", " bösartig").replace(" suspicious", " verdächtig")
+        if active == "fr":
+            head = head.replace(" malicious", " malveillant").replace(" suspicious", " suspect")
         out_parts = [head]
         for p in vt_parts[1:]:
             if ratio := _unwrap(p, "VT-telling onder drempel (", "), geen bewijs"):
@@ -903,18 +995,20 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
                     out_parts.append(
                         f"VT-Zahl unter Schwellenwert ({ratio}), kein Beweis"
                         if active == "de"
-                        else f"VT count below threshold ({ratio}), not proof"
+                        else (f'Nombre de VT inférieur au seuil ({ratio}), sans preuve' if active == "fr" else f"VT count below threshold ({ratio}), not proof")
                     )
                     continue
             if p == "eigen merk-/infradomein, geen bewijs":
                 out_parts.append(_pick((
                     "own brand/infrastructure domain, not proof",
                     "eigene Marken-/Infrastruktur-Domain, kein Beweis",
+                    'domaine propre marque/infrastructure, pas de preuve',
                 ), active))
             elif p == "expliciet vertrouwde relatie, alleen context":
                 out_parts.append(_pick((
                     "explicitly trusted contact, context only",
                     "ausdrücklich vertrauter Kontakt, nur Kontext",
+                    'explicitement confiance contact, contexte seulement',
                 ), active))
             else:
                 out_parts.append(p)
@@ -923,12 +1017,12 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
     # Risky attachment raw token
     if text.startswith("risicobijlage "):
         exts = text[len("risicobijlage "):]
-        return f"Riskanter Anhang ({exts})" if active == "de" else f"Risky attachment ({exts})"
+        return f"Riskanter Anhang ({exts})" if active == "de" else (f'Pièce jointe à risque ({exts})' if active == "fr" else f"Risky attachment ({exts})")
 
     # Relation observations
     if text.startswith("bekend: "):
         rest = _translate_reply_line(text[len("bekend: "):], active)
-        return f"bekannt: {rest}" if active == "de" else f"known: {rest}"
+        return f"bekannt: {rest}" if active == "de" else (f'connu: {rest}' if active == "fr" else f"known: {rest}")
 
     if m := _split2(text, "bekend sinds ", " (", ")", from_right=False):
         ym, kind = m
@@ -937,7 +1031,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
             return (
                 f"bekannt seit {ym} ({kind_loc})"
                 if active == "de"
-                else f"known since {ym} ({kind_loc})"
+                else (f'connue depuis {ym} ({kind_loc})' if active == "fr" else f"known since {ym} ({kind_loc})")
             )
 
     if h := _unwrap(text, "antwoordde eerder binnen ", " uur"):
@@ -945,7 +1039,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
             return (
                 f"antwortete zuvor innerhalb von {h} Stunden"
                 if active == "de"
-                else f"previously replied within {h} hours"
+                else (f'précédemment répondu dans les heures {h}' if active == "fr" else f"previously replied within {h} hours")
             )
 
     if mins := _unwrap(text, "antwoordde eerder binnen ", " minuten"):
@@ -953,7 +1047,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
             return (
                 f"antwortete zuvor innerhalb von {mins} Minuten"
                 if active == "de"
-                else f"previously replied within {mins} minutes"
+                else (f'réponse antérieure dans les minutes {mins}' if active == "fr" else f"previously replied within {mins} minutes")
             )
 
     if days := _unwrap(text, "", " dagen stil (relatie slapend)"):
@@ -961,7 +1055,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
             return (
                 f"{days} Tage inaktiv (Kontakt ruhend)"
                 if active == "de"
-                else f"{days} days silent (dormant relationship)"
+                else (f'{days} jours silencieux (rapport dormant)' if active == "fr" else f"{days} days silent (dormant relationship)")
             )
 
     if text.startswith("vormen eerder van deze afzender: "):
@@ -977,7 +1071,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"frühere Formate dieses Absenders: {rendered}"
             if active == "de"
-            else f"prior formats from this sender: {rendered}"
+            else (f'formats antérieurs de cet expéditeur: {rendered}' if active == "fr" else f"prior formats from this sender: {rendered}")
         )
 
     if m := _split2(text, "lijkt het meest op eerder contact van ", " (cosinus ", ")"):
@@ -986,7 +1080,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
             return (
                 f"ähnelt am ehesten früherem Kontakt von {addr} (Kosinus {cos})"
                 if active == "de"
-                else f"most similar to prior contact from {addr} (cosine {cos})"
+                else (f'plus similaire au contact antérieur de {addr} (cosine {cos})' if active == "fr" else f"most similar to prior contact from {addr} (cosine {cos})")
             )
 
     # Blocked sender notice
@@ -997,13 +1091,13 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         "Ongedaan: zet contact.kind terug (approved_by=card).",
     ):
         if who == "deze afzender":
-            who = "dieser Absender" if active == "de" else "this sender"
+            who = "dieser Absender" if active == "de" else ('cet expéditeur' if active == "fr" else "this sender")
         return (
             f"Absender {who} blockiert (Karte) — Untergrenze suspicious, kein automatischer Junk, kein rspamd-Training. "
             "Rückgängig: diesen Absender im Dokimasia-Portal prüfen oder wiederherstellen."
             if active == "de"
-            else f"sender {who} blocked (card) — floor suspicious, not automatic junk, no rspamd training. "
-                 "Undo: review or restore this sender in the Dokimasia portal."
+            else (f"expéditeur {who} bloqué (carte) — plancher suspect, pas de pourriel automatique, pas d'entraînement rspamd. Annuler: revoir ou restaurer cet expéditeur dans le portail Dokimasia." if active == "fr" else f"sender {who} blocked (card) — floor suspicious, not automatic junk, no rspamd training. "
+                 "Undo: review or restore this sender in the Dokimasia portal.")
         )
 
     # Deviation texts with " — delta" suffix
@@ -1031,21 +1125,21 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         raw_items = [p.strip() for p in text[len("afwijkend gedrag: "):].split(",") if p.strip()]
         loc_items = [_translate_anomaly_token(item, active) for item in raw_items]
         joined = ", ".join(loc_items)
-        return f"abweichendes Verhalten: {joined}" if active == "de" else f"anomalous behavior: {joined}"
+        return f"abweichendes Verhalten: {joined}" if active == "de" else (f'comportement anormal: {joined}' if active == "fr" else f"anomalous behavior: {joined}")
 
     # Payment & bill warnings
     if text.startswith("IBAN-afwijking: "):
         expl = text[len("IBAN-afwijking: "):]
         expl_pair = _PAYMENT_EXPLANATIONS.get(expl)
         expl_loc = _pick(expl_pair, active) if expl_pair else expl
-        return f"IBAN-Abweichung: {expl_loc}" if active == "de" else f"IBAN deviation: {expl_loc}"
+        return f"IBAN-Abweichung: {expl_loc}" if active == "de" else (f'Écart IBAN: {expl_loc}' if active == "fr" else f"IBAN deviation: {expl_loc}")
 
     if m := _split2(text, "IBAN gewijzigd — ", " nu ", "."):
         payee, iban = m
         return (
             f"IBAN geändert — {payee} jetzt {iban}."
             if active == "de"
-            else f"IBAN changed — {payee} now {iban}."
+            else (f'IBAN a changé — {payee} maintenant {iban}.' if active == "fr" else f"IBAN changed — {payee} now {iban}.")
         )
 
     if m := _split2(text, "Afwijkend bedrag — ", " € ", ", eerder veel anders."):
@@ -1054,25 +1148,25 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
             return (
                 f"Ungewöhnlicher Betrag — {payee} € {amt}, zuvor deutlich anders."
                 if active == "de"
-                else f"Unusual amount — {payee} € {amt}, significantly different from prior bills."
+                else (f'Montant inhabituel — {payee} € {amt}, sensiblement différent des factures antérieures.' if active == "fr" else f"Unusual amount — {payee} € {amt}, significantly different from prior bills.")
             )
 
     # Public intel, infra drift, QR, hidden content, thread pivot, style drift, attachments, SaaS, packs
     if dom := _unwrap(text, "wegwerp-e-maildomein (", ")"):
-        return f"Wegwerf-E-Mail-Domain ({dom})" if active == "de" else f"disposable email domain ({dom})"
+        return f"Wegwerf-E-Mail-Domain ({dom})" if active == "de" else (f'domaine de messagerie jetable ({dom})' if active == "fr" else f"disposable email domain ({dom})")
 
     if host := _unwrap(text, "bekend phishing-adres op gedeeld platform (OpenPhish: ", ")"):
         return (
             f"bekannte Phishing-Adresse auf geteilter Plattform (OpenPhish: {host})"
             if active == "de"
-            else f"known phishing host on shared platform (OpenPhish: {host})"
+            else (f'hôte de phishing connu sur la plate-forme partagée (OpenPhish: {host})' if active == "fr" else f"known phishing host on shared platform (OpenPhish: {host})")
         )
 
     if host := _unwrap(text, "bekend phishing-adres (OpenPhish: ", ")"):
         return (
             f"bekannte Phishing-Adresse (OpenPhish: {host})"
             if active == "de"
-            else f"known phishing host (OpenPhish: {host})"
+            else (f"hôte d'hameçonnage connu (OpenPhish: {host})" if active == "fr" else f"known phishing host (OpenPhish: {host})")
         )
 
     if text.startswith("infrastructuur-/taalafwijking: "):
@@ -1083,6 +1177,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
                 loc_parts.append(_pick((
                     "unknown sending infrastructure or language shift",
                     "unbekannte Versand-Infrastruktur oder Sprachwechsel",
+                    "Une infrastructure d'envoi inconnue ou un changement de langue",
                 ), active))
             else:
                 loc_parts.append(localize_signal_text(sub, active, _depth=_depth + 1))
@@ -1090,7 +1185,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"Infrastruktur-/Sprachabweichung: {rendered}"
             if active == "de"
-            else f"infrastructure/language drift: {rendered}"
+            else (f'dérision infrastructure/langue: {rendered}' if active == "fr" else f"infrastructure/language drift: {rendered}")
         )
 
     if m := _split2(text, "QR-code lookalike-domein (", " lijkt op ", ")"):
@@ -1098,25 +1193,25 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"QR-Code Lookalike-Domain ({a} ähnelt {b})"
             if active == "de"
-            else f"QR code lookalike domain ({a} resembles {b})"
+            else (f'QR code lookalike domain ({a} ressemble à {b})' if active == "fr" else f"QR code lookalike domain ({a} resembles {b})")
         )
 
     if dom := _unwrap(text, "QR-code punycode-domein (", ")"):
-        return f"QR-Code Punycode-Domain ({dom})" if active == "de" else f"QR code punycode domain ({dom})"
+        return f"QR-Code Punycode-Domain ({dom})" if active == "de" else (f'QR code domaine punycode ({dom})' if active == "fr" else f"QR code punycode domain ({dom})")
 
     if text.startswith("QR-code met externe link in bijlage/afbeelding: "):
         hosts = text[len("QR-code met externe link in bijlage/afbeelding: "):]
         return (
             f"QR-Code mit externem Link in Anhang/Bild: {hosts}"
             if active == "de"
-            else f"QR code with external link in attachment/image: {hosts}"
+            else (f'Code QR avec lien externe dans la pièce jointe/image: {hosts}' if active == "fr" else f"QR code with external link in attachment/image: {hosts}")
         )
 
     if hosts := _unwrap(text, "QR-code naar eigen domein in bijlage/afbeelding: ", " (normaal)"):
         return (
             f"QR-Code zur eigenen Domain in Anhang/Bild: {hosts} (normal)"
             if active == "de"
-            else f"QR code to own domain in attachment/image: {hosts} (normal)"
+            else (f'Code QR à son propre domaine dans la pièce jointe/image: {hosts} (normal)' if active == "fr" else f"QR code to own domain in attachment/image: {hosts} (normal)")
         )
 
     if m := _split2(text, "OCR lookalike-domein in afbeelding/bijlage (", " lijkt op ", ")"):
@@ -1124,14 +1219,14 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"OCR Lookalike-Domain in Bild/Anhang ({a} ähnelt {b})"
             if active == "de"
-            else f"OCR lookalike domain in image/attachment ({a} resembles {b})"
+            else (f'Domaine similaire à OCR dans image/attachement ({a} ressemble à {b})' if active == "fr" else f"OCR lookalike domain in image/attachment ({a} resembles {b})")
         )
 
     if dom := _unwrap(text, "OCR punycode-domein in afbeelding/bijlage (", ")"):
         return (
             f"OCR Punycode-Domain in Bild/Anhang ({dom})"
             if active == "de"
-            else f"OCR punycode domain in image/attachment ({dom})"
+            else (f'Domaine de punycode OCR dans image/attachement ({dom})' if active == "fr" else f"OCR punycode domain in image/attachment ({dom})")
         )
 
     if text.startswith("externe link in afbeelding/gescande bijlage (OCR): "):
@@ -1139,20 +1234,21 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"externer Link in Bild/gescanntem Anhang (OCR): {hosts}"
             if active == "de"
-            else f"external link in image/scanned attachment (OCR): {hosts}"
+            else (f"lien externe dans l'image / pièce jointe scannée (OCR): {hosts}" if active == "fr" else f"external link in image/scanned attachment (OCR): {hosts}")
         )
 
     if text == "vermoedelijke terugbel-phishing zonder externe links":
         return _pick((
             "suspected callback phishing without external links",
             "vermutetes Rückruf-Phishing ohne externe Links",
+            "suspicion d'hameçonnage callback sans liens externes",
         ), active)
 
     if cues := _unwrap(text, "vermoedelijke terugbel-phishing zonder externe links (", ")"):
         return (
             f"vermutetes Rückruf-Phishing ohne externe Links ({cues})"
             if active == "de"
-            else f"suspected callback phishing without external links ({cues})"
+            else (f'phishing callback suspecté sans liens externes ({cues})' if active == "fr" else f"suspected callback phishing without external links ({cues})")
         )
 
     if text.startswith("gecombineerde gedragsafwijking (observatie): "):
@@ -1160,7 +1256,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"kombinierte Verhaltensabweichung (Beobachtung): {cues}"
             if active == "de"
-            else f"composite behavioral drift (observation): {cues}"
+            else (f'dérive comportementale composite (observation): {cues}' if active == "fr" else f"composite behavioral drift (observation): {cues}")
         )
 
     if detail := _unwrap(text, "vermoedelijke prompt-injectie in mailinhoud (", ")"):
@@ -1168,22 +1264,23 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
             detail = _pick((
                 "instruction override or delimiter smuggling",
                 "Anweisungs-Override oder Delimiter-Schmuggel",
+                "l'instruction ou la contrebande délimiteur",
             ), active)
         return (
             f"vermutete Prompt-Injection im E-Mail-Inhalt ({detail})"
             if active == "de"
-            else f"suspected prompt injection in email content ({detail})"
+            else (f"injection rapide suspectée dans le contenu de l'email ({detail})" if active == "fr" else f"suspected prompt injection in email content ({detail})")
         )
 
     if text.startswith("verborgen inhoud gedetecteerd: "):
         rest = text[len("verborgen inhoud gedetecteerd: "):]
-        rest = rest.replace("verborgen HTML-tekst", "verborgener HTML-Text" if active == "de" else "hidden HTML text")
-        rest = rest.replace("onzichtbare/BiDi-tekens", "unsichtbare/BiDi-Zeichen" if active == "de" else "invisible/BiDi characters")
-        rest = rest.replace(" en ", " und " if active == "de" else " and ")
+        rest = rest.replace("verborgen HTML-tekst", "verborgener HTML-Text" if active == "de" else ('texte HTML caché' if active == "fr" else "hidden HTML text"))
+        rest = rest.replace("onzichtbare/BiDi-tekens", "unsichtbare/BiDi-Zeichen" if active == "de" else ('caractères invisibles/BiDi' if active == "fr" else "invisible/BiDi characters"))
+        rest = rest.replace(" en ", " und " if active == "de" else (' et ' if active == "fr" else " and "))
         return (
             f"verborgener Inhalt erkannt: {rest}"
             if active == "de"
-            else f"hidden content detected: {rest}"
+            else (f'contenu caché détecté : {rest}' if active == "fr" else f"hidden content detected: {rest}")
         )
 
     if text.startswith("thread-afwijking: "):
@@ -1194,24 +1291,26 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
                 loc_parts.append(_pick((
                     "CC participants dropped from ongoing thread",
                     "CC-Teilnehmer aus laufendem Thread entfernt",
+                    'Les participants au CC sont tombés du fil en cours',
                 ), active))
             elif sub == "onbekende afzender of domeinwissel in bestaande thread":
                 loc_parts.append(_pick((
                     "unknown sender or domain shift in existing thread",
                     "unbekannter Absender oder Domainwechsel in bestehendem Thread",
+                    'expéditeur inconnu ou changement de domaine dans le thread existant',
                 ), active))
             elif dropped := _unwrap(sub, "CC-deelnemers weggevallen (", ")"):
                 loc_parts.append(
                     f"CC-Teilnehmer weggefallen ({dropped})"
                     if active == "de"
-                    else f"CC participants dropped ({dropped})"
+                    else (f'Les participants au CC ont abandonné ({dropped})' if active == "fr" else f"CC participants dropped ({dropped})")
                 )
             elif days := _unwrap(sub, "slapende thread heropend na ", " dagen met link, bijlage of gevoelige vraag"):
                 if days.isdigit():
                     loc_parts.append(
                         f"ruhender Thread nach {days} Tagen mit Link, Anhang oder heikler Anfrage wiedereröffnet"
                         if active == "de"
-                        else f"dormant thread reopened after {days} days with link, attachment, or sensitive ask"
+                        else (f'fil dormant rouvert après les jours {days} avec lien, pièce jointe ou demande sensible' if active == "fr" else f"dormant thread reopened after {days} days with link, attachment, or sensitive ask")
                     )
                 else:
                     loc_parts.append(sub)
@@ -1220,12 +1319,12 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
                 loc_parts.append(
                     f"CC-Teilnehmer teilweise entfernt ({dropped_cc}) bei heikler Anfrage"
                     if active == "de"
-                    else f"CC participants partially dropped ({dropped_cc}) alongside sensitive request"
+                    else (f'Les participants CC ont partiellement abandonné ({dropped_cc}) en même temps que les demandes sensibles' if active == "fr" else f"CC participants partially dropped ({dropped_cc}) alongside sensitive request")
                 )
             else:
                 loc_parts.append(localize_signal_text(sub, active, _depth=_depth + 1))
         rendered = "; ".join(loc_parts)
-        return f"Thread-Abweichung: {rendered}" if active == "de" else f"thread anomaly: {rendered}"
+        return f"Thread-Abweichung: {rendered}" if active == "de" else (f'anomalie du fil: {rendered}' if active == "fr" else f"thread anomaly: {rendered}")
 
     if text.startswith("stijlafwijking afzender: "):
         detail = text[len("stijlafwijking afzender: "):]
@@ -1235,11 +1334,12 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
                 loc_parts.append(_pick((
                     "style or formatting shift compared to prior emails from this sender",
                     "Stil- oder Formatabweichung gegenüber früheren E-Mails dieses Absenders",
+                    'changement de style ou de formatage par rapport aux courriels précédents de cet expéditeur',
                 ), active))
             else:
                 loc_parts.append(localize_signal_text(sub, active, _depth=_depth + 1))
         rendered = "; ".join(loc_parts)
-        return f"Absender-Stilabweichung: {rendered}" if active == "de" else f"sender style drift: {rendered}"
+        return f"Absender-Stilabweichung: {rendered}" if active == "de" else (f"dérive du style de l'expéditeur: {rendered}" if active == "fr" else f"sender style drift: {rendered}")
 
     if text.startswith("actieve of schadelijke inhoud in bijlage: "):
         kinds_raw = text[len("actieve of schadelijke inhoud in bijlage: "):]
@@ -1247,23 +1347,23 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"aktiver oder schädlicher Inhalt im Anhang: {kinds}"
             if active == "de"
-            else f"active or malicious content in attachment: {kinds}"
+            else (f'contenu actif ou malveillant en pièce jointe : {kinds}' if active == "fr" else f"active or malicious content in attachment: {kinds}")
         )
 
     if text.startswith("externe link in bijlage: "):
         hosts = text[len("externe link in bijlage: "):]
-        return f"externer Link im Anhang: {hosts}" if active == "de" else f"external link in attachment: {hosts}"
+        return f"externer Link im Anhang: {hosts}" if active == "de" else (f'lien externe en pièce jointe : {hosts}' if active == "fr" else f"external link in attachment: {hosts}")
 
     if text.startswith("verkorte link in bijlage: "):
         hosts = text[len("verkorte link in bijlage: "):]
-        return f"verkürzter Link im Anhang: {hosts}" if active == "de" else f"shortened link in attachment: {hosts}"
+        return f"verkürzter Link im Anhang: {hosts}" if active == "de" else (f'lien raccourci en pièce jointe : {hosts}' if active == "fr" else f"shortened link in attachment: {hosts}")
 
     if text.startswith("nieuw gedeeld SaaS-/bestandsplatform in link: "):
         hosts = text[len("nieuw gedeeld SaaS-/bestandsplatform in link: "):]
         return (
             f"neue geteilte SaaS-/Datei-Plattform im Link: {hosts}"
             if active == "de"
-            else f"novel shared SaaS/file-hosting platform in link: {hosts}"
+            else (f'nouvelle plateforme partagée SaaS/accueil de fichiers en lien: {hosts}' if active == "fr" else f"novel shared SaaS/file-hosting platform in link: {hosts}")
         )
 
     if m := _split2(text, "bekend aanvalspatroon (", "): ", "", from_right=False):
@@ -1272,7 +1372,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
             return (
                 f"bekanntes Angriffsmuster ({rid}): {desc}"
                 if active == "de"
-                else f"known attack pattern ({rid}): {desc}"
+                else (f"Modèle d'attaque connu ({rid}): {desc}" if active == "fr" else f"known attack pattern ({rid}): {desc}")
             )
 
     # Dutch tone & conversation drift templates (used when persisted before language change or NL-generated)
@@ -1282,7 +1382,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
             return (
                 f"Sprachwechsel: zuvor {prev_lang} ({cnt}x), jetzt {curr_lang}"
                 if active == "de"
-                else f"language shift: previously {prev_lang} ({cnt}x), now {curr_lang}"
+                else (f'changement de langue: précédemment {prev_lang} ({cnt}x), maintenant {curr_lang}' if active == "fr" else f"language shift: previously {prev_lang} ({cnt}x), now {curr_lang}")
             )
 
     if m := _split2(text, "taalverschuiving: eerder ", ", nu "):
@@ -1290,7 +1390,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"Sprachwechsel: zuvor {prev_lang}, jetzt {curr_lang}"
             if active == "de"
-            else f"language shift: previously {prev_lang}, now {curr_lang}"
+            else (f'changement de langue: précédemment {prev_lang}, maintenant {curr_lang}' if active == "fr" else f"language shift: previously {prev_lang}, now {curr_lang}")
         )
 
     if m := _split2(text, "toonverschuiving: eerder ", ", nu "):
@@ -1299,8 +1399,8 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
             f"Tonwechsel: zuvor {lookup('FORMALITY_LABELS', prev_tone, prev_tone, lang='de')}, "
             f"jetzt {lookup('FORMALITY_LABELS', curr_tone, curr_tone, lang='de')}"
             if active == "de"
-            else f"tone shift: previously {lookup('FORMALITY_LABELS', prev_tone, prev_tone, lang='en')}, "
-                 f"now {lookup('FORMALITY_LABELS', curr_tone, curr_tone, lang='en')}"
+            else (f"changement de tonalité : précédemment {lookup('FORMALITY_LABELS', prev_tone, prev_tone, lang='fr')}, maintenant {lookup('FORMALITY_LABELS', curr_tone, curr_tone, lang='fr')}" if active == "fr" else f"tone shift: previously {lookup('FORMALITY_LABELS', prev_tone, prev_tone, lang='en')}, "
+                 f"now {lookup('FORMALITY_LABELS', curr_tone, curr_tone, lang='en')}")
         )
 
     if m := _split2(text, "onbekende verzendinfrastructuur (DKIM-selector ", ", relay ", ")"):
@@ -1308,7 +1408,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"unbekannte Versand-Infrastruktur (DKIM-Selektor {sel}, Relay {relay})"
             if active == "de"
-            else f"unfamiliar sending infrastructure (DKIM selector {sel}, relay {relay})"
+            else (f"Infrastructure d'envoi inconnue (Sélecteur DKIM {sel}, relais {relay})" if active == "fr" else f"unfamiliar sending infrastructure (DKIM selector {sel}, relay {relay})")
         )
 
     if m := _split2(text, "onbekende verzendinfrastructuur (DKIM ", ", relay ", ")"):
@@ -1316,24 +1416,24 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"unbekannte Versand-Infrastruktur (DKIM {dkim}, Relay {relay})"
             if active == "de"
-            else f"unfamiliar sending infrastructure (DKIM {dkim}, relay {relay})"
+            else (f"infrastructure d'envoi inconnue (DKIM {dkim}, relais {relay})" if active == "fr" else f"unfamiliar sending infrastructure (DKIM {dkim}, relay {relay})")
         )
 
     if preview := _unwrap(text, "CC-deelnemers weggevallen (", ")"):
-        return f"CC-Teilnehmer entfernt ({preview})" if active == "de" else f"Cc participants dropped ({preview})"
+        return f"CC-Teilnehmer entfernt ({preview})" if active == "de" else (f'Les participants au Cc ont abandonné ({preview})' if active == "fr" else f"Cc participants dropped ({preview})")
 
     if preview := _unwrap(text, "CC-deelnemers deels verwijderd (", ") bij gevoelige vraag"):
         return (
             f"CC-Teilnehmer teilweise entfernt ({preview}) bei heikler Anfrage"
             if active == "de"
-            else f"Cc participants partially removed ({preview}) alongside a sensitive request"
+            else (f"Participants Cc partiellement retirés ({preview}) à côté d'une demande sensible" if active == "fr" else f"Cc participants partially removed ({preview}) alongside a sensitive request")
         )
 
     if preview := _unwrap(text, "CC-deelnemers deels weggevallen (", ") bij gevoelige vraag"):
         return (
             f"CC-Teilnehmer teilweise entfernt ({preview}) bei heikler Anfrage"
             if active == "de"
-            else f"Cc participants partially dropped ({preview}) alongside a sensitive request"
+            else (f"Les participants Cc ont partiellement abandonné ({preview}) en même temps qu'une demande sensible" if active == "fr" else f"Cc participants partially dropped ({preview}) alongside a sensitive request")
         )
 
     if days := _unwrap(text, "slapende thread heropend na ", "d met nieuwe link, bijlage of gevoelige vraag"):
@@ -1341,7 +1441,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
             return (
                 f"ruhender Thread nach {days}T mit neuem Link, Anhang oder heikler Anfrage wiedereröffnet"
                 if active == "de"
-                else f"dormant thread revived after {days}d with new link, attachment, or sensitive request"
+                else (f'thread dormant relancé après {days}d avec nouvelle requête liée, jointe ou sensible' if active == "fr" else f"dormant thread revived after {days}d with new link, attachment, or sensitive request")
             )
 
     if m := _split2(text, "nieuw Reply-To domein ", " (afzender ", ")"):
@@ -1349,14 +1449,14 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"neue Reply-To-Domain {rt} (Absender {sender})"
             if active == "de"
-            else f"new Reply-To domain {rt} (sender {sender})"
+            else (f'nouveau domaine Reply-To {rt} (sender {sender})' if active == "fr" else f"new Reply-To domain {rt} (sender {sender})")
         )
 
     if dom := _unwrap(text, "nieuw afzenderdomein ", " in bestaande thread"):
         return (
             f"neue Absender-Domain {dom} in bestehendem Thread"
             if active == "de"
-            else f"new sender domain {dom} in existing thread"
+            else (f"nouveau domaine de l'expéditeur {dom} dans le thread existant" if active == "fr" else f"new sender domain {dom} in existing thread")
         )
 
     if asks := _unwrap(text, "nieuwe risicovraag in bestaande thread (", ")"):
@@ -1364,48 +1464,48 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"neue heikle Anfrage in bestehendem Thread ({loc_asks})"
             if active == "de"
-            else f"new sensitive ask in existing thread ({loc_asks})"
+            else (f'nouvelle requête sensible dans le thread existant ({loc_asks})' if active == "fr" else f"new sensitive ask in existing thread ({loc_asks})")
         )
 
     if cues := _unwrap(text, "meerdere zwakke gedragsafwijkingen (", ")"):
         return (
             f"mehrere schwache Verhaltensabweichungen ({cues})"
             if active == "de"
-            else f"multiple weak behavioral anomalies ({cues})"
+            else (f'plusieurs anomalies comportementales faibles ({cues})' if active == "fr" else f"multiple weak behavioral anomalies ({cues})")
         )
 
     # Escalation, policy, and main pipeline strings
     if text.startswith("vraagt om: "):
         asks_raw = [x.strip() for x in text[len("vraagt om: "):].split(",") if x.strip()]
         loc_asks = ", ".join(_translate_ask_token(x, active) for x in asks_raw)
-        return f"fragt nach: {loc_asks}" if active == "de" else f"asks for: {loc_asks}"
+        return f"fragt nach: {loc_asks}" if active == "de" else (f'demande: {loc_asks}' if active == "fr" else f"asks for: {loc_asks}")
 
     if org := _unwrap(text, "claimt organisatie '", "' vanaf vrije mail"):
         return (
             f"beansprucht Organisation '{org}' über Freemail"
             if active == "de"
-            else f"claims organization '{org}' from freemail"
+            else (f"organisme de réclamation '{org}' de freemail" if active == "fr" else f"claims organization '{org}' from freemail")
         )
 
     if org := _unwrap(text, "afzenderdomein past niet bij geclaimd merk '", "'"):
         return (
             f"Absenderdomain passt nicht zur beanspruchten Marke '{org}'"
             if active == "de"
-            else f"sender domain does not match claimed brand '{org}'"
+            else (f"le domaine expéditeur ne correspond pas à la marque revendiquée '{org}'" if active == "fr" else f"sender domain does not match claimed brand '{org}'")
         )
 
     if text == "afzenderdomein past niet bij geclaimd merk":
         return (
             "Absenderdomain passt nicht zur beanspruchten Marke"
             if active == "de"
-            else "sender domain does not match claimed brand"
+            else ('le domaine expéditeur ne correspond pas à la marque revendiquée' if active == "fr" else "sender domain does not match claimed brand")
         )
 
     if org := _unwrap(text, "onbekende vrije-mail-afzender claimt organisatie '", "'"):
         return (
             f"unbekannter Freemail-Absender beansprucht Organisation '{org}'"
             if active == "de"
-            else f"unknown freemail sender claims organization '{org}'"
+            else (f"expéditeur freemail inconnu organisation de réclamations '{org}'" if active == "fr" else f"unknown freemail sender claims organization '{org}'")
         )
 
     if n := _unwrap(
@@ -1417,14 +1517,14 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
             return (
                 f"wiederholte Recruiting-Kampagne: {n} frühere E-Mail(s) mit derselben Kampagnenreferenz und Funktionsadresse"
                 if active == "de"
-                else f"repeated recruiting campaign: {n} prior email(s) with the same campaign reference and role address"
+                else (f'campagne de recrutement répétée: {n} email(s) précédent(s) avec la même référence de campagne et adresse de rôle' if active == "fr" else f"repeated recruiting campaign: {n} prior email(s) with the same campaign reference and role address")
             )
 
     if name := _unwrap(text, "noemt je bij je voornaam (", ")"):
         return (
             f"spricht Sie mit Vornamen an ({name})"
             if active == "de"
-            else f"addresses you by first name ({name})"
+            else (f'vous adresse par prénom ({name})' if active == "fr" else f"addresses you by first name ({name})")
         )
 
     if text.startswith("noemt je werkgever of loopbaan: "):
@@ -1432,25 +1532,25 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"nennt Ihren Arbeitgeber oder Werdegang: {names}"
             if active == "de"
-            else f"mentions your employer or career: {names}"
+            else (f'mentionne votre employeur ou votre carrière: {names}' if active == "fr" else f"mentions your employer or career: {names}")
         )
 
     if cls := _unwrap(text, "adrespatroon `", "` — zelfde constructie als de bekende funnels"):
         return (
             f"Adressmuster `{cls}` — gleiches Muster wie bekannte Kampagnen"
             if active == "de"
-            else f"address pattern `{cls}` — same construction as known outreach funnels"
+            else (f"patron d'adresse `{cls}` — la même construction que les entonnoirs de sensibilisation connus" if active == "fr" else f"address pattern `{cls}` — same construction as known outreach funnels")
         )
 
     if phrase := _unwrap(text, 'opent een kanaal ("', '")'):
         return (
             f'öffnet einen Gesprächskanal ("{phrase}")'
             if active == "de"
-            else f'opens a reply channel ("{phrase}")'
+            else (f'ouvre un canal de réponse ("{phrase}")' if active == "fr" else f'opens a reply channel ("{phrase}")')
         )
 
     if att_name := _unwrap(text, "bijlage: "):
-        return f"Anhang: {att_name}" if active == "de" else f"attachment: {att_name}"
+        return f"Anhang: {att_name}" if active == "de" else (f'pièce jointe: {att_name}' if active == "fr" else f"attachment: {att_name}")
 
     if m := _split2(text, "gevestigde relatie (", "), maar de mail wijkt af: ", "", from_right=False):
         counts_raw, devs_raw = m
@@ -1459,7 +1559,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"etablierter Kontakt ({loc_counts}), aber die E-Mail weicht ab: {loc_devs}"
             if active == "de"
-            else f"established relationship ({loc_counts}), but the email deviates: {loc_devs}"
+            else (f"relation établie ({loc_counts}), mais le courriel s'écarte: {loc_devs}" if active == "fr" else f"established relationship ({loc_counts}), but the email deviates: {loc_devs}")
         )
 
     if counts_raw := _unwrap(text, "relatie te dun voor de afwijkingstoets (", ") — pas bij een tweede mail"):
@@ -1467,7 +1567,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"Kontakt noch zu dünn für Abweichungsprüfung ({loc_counts}) — erst ab der zweiten E-Mail"
             if active == "de"
-            else f"relationship too thin for deviation check ({loc_counts}) — applies from second email onward"
+            else (f"relation trop mince pour la vérification des écarts ({loc_counts}) — s'applique à partir du deuxième email vers l'avant" if active == "fr" else f"relationship too thin for deviation check ({loc_counts}) — applies from second email onward")
         )
 
     if counts_raw := _unwrap(text, "bekende actieve relatie: ", ", geen afwijking"):
@@ -1475,15 +1575,15 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"bekannter aktiver Kontakt: {loc_counts}, keine Abweichung"
             if active == "de"
-            else f"known active relationship: {loc_counts}, no deviation"
+            else (f'relation active connue: {loc_counts}, aucune déviation' if active == "fr" else f"known active relationship: {loc_counts}, no deviation")
         )
 
     if bulk := _unwrap(text, "bulkmail (", ")"):
-        return f"Massenmail ({bulk})" if active == "de" else f"bulk mail ({bulk})"
+        return f"Massenmail ({bulk})" if active == "de" else (f'courrier en vrac ({bulk})' if active == "fr" else f"bulk mail ({bulk})")
 
     if cat := _unwrap(text, "categorie "):
         cat_loc = lookup("CATEGORIES", cat, cat, lang=active)
-        return f"Kategorie {cat_loc}" if active == "de" else f"category {cat_loc}"
+        return f"Kategorie {cat_loc}" if active == "de" else (f'Catégorie {cat_loc}' if active == "fr" else f"category {cat_loc}")
 
     if text.startswith("Nieuw signaal sinds menselijk oordeel: "):
         ind_raw = [x.strip() for x in text[len("Nieuw signaal sinds menselijk oordeel: "):].split(",") if x.strip()]
@@ -1491,7 +1591,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"Neues Signal seit menschlicher Entscheidung: {loc_inds}"
             if active == "de"
-            else f"New signal since human review: {loc_inds}"
+            else (f'Nouveau signal depuis la revue humaine: {loc_inds}' if active == "fr" else f"New signal since human review: {loc_inds}")
         )
 
     if text.startswith("bekende campagne: "):
@@ -1499,14 +1599,14 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"bekannte Kampagne: {rest}"
             if active == "de"
-            else f"known campaign: {rest}"
+            else (f'campagne connue: {rest}' if active == "fr" else f"known campaign: {rest}")
         )
 
     if addr := _unwrap(text, "eigen inzending van ", ", geauthenticeerd bij onze eigen edge"):
         return (
             f"eigene Einreichung von {addr}, am eigenen Mail-Edge authentifiziert"
             if active == "de"
-            else f"own submission from {addr}, authenticated at own mail edge"
+            else (f'propre soumission de {addr}, authentifiée au bord du courrier' if active == "fr" else f"own submission from {addr}, authenticated at own mail edge")
         )
 
     if m := _split2(text, "Ongebruikelijk veel berichten van deze afzender in één ", " (", ")"):
@@ -1516,7 +1616,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"Ungewöhnlich viele E-Mails dieses Absenders innerhalb von 1 {w_str} ({cnt})"
             if active == "de"
-            else f"Unusually high message volume from this sender in one {w_str} ({cnt})"
+            else (f'Volume de message exceptionnellement élevé de cet expéditeur dans un {w_str} ({cnt})' if active == "fr" else f"Unusually high message volume from this sender in one {w_str} ({cnt})")
         )
 
     if cnt := _unwrap(text, "zelfde campagnereferentie al ", "x eerder gezien (zelfde afzenderdomein en vorm)"):
@@ -1524,7 +1624,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
             return (
                 f"dieselbe Kampagnenreferenz bereits {cnt}x zuvor gesehen (gleiche Absender-Domain und gleiches Format)"
                 if active == "de"
-                else f"same campaign reference seen {cnt}x before (same sender domain and format)"
+                else (f'la même référence de campagne vu {cnt}x avant (même domaine expéditeur et même format)' if active == "fr" else f"same campaign reference seen {cnt}x before (same sender domain and format)")
             )
 
     if m := _split2(text, "domein pas geregistreerd (<90 dagen: ", ", ", "d)"):
@@ -1532,17 +1632,17 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
         return (
             f"Domain erst kürzlich registriert (<90 Tage: {dom}, {days}T)"
             if active == "de"
-            else f"domain recently registered (<90 days: {dom}, {days}d)"
+            else (f'domaine récemment enregistré (<90 jours: {dom}, {days}d)' if active == "fr" else f"domain recently registered (<90 days: {dom}, {days}d)")
         )
 
     if text.startswith("AI second-opinion verhoogde risico: "):
         summary = text[len("AI second-opinion verhoogde risico: "):]
         if summary == "verdacht":
-            summary = "verdächtig" if active == "de" else "suspicious"
+            summary = "verdächtig" if active == "de" else ('suspect' if active == "fr" else "suspicious")
         return (
             f"KI-Zweitbewertung erhöhte das Risiko: {summary}"
             if active == "de"
-            else f"AI second opinion raised risk: {summary}"
+            else (f"Le deuxième avis de l’IA a relevé le niveau de risque : {summary}" if active == "fr" else f"AI second opinion raised risk: {summary}")
         )
 
     # RDAP domain age hit (if present in hits)
@@ -1553,7 +1653,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
             return (
                 f"Domain {dom} wurde erst vor {days} Tagen registriert (<{lim} Tage)."
                 if active == "de"
-                else f"Domain {dom} was registered only {days} days ago (<{lim} days)."
+                else (f'Le domaine {dom} était enregistré il y a seulement {days} il y a quelques jours (<{lim} days).' if active == "fr" else f"Domain {dom} was registered only {days} days ago (<{lim} days).")
             )
 
     return text
@@ -1569,12 +1669,12 @@ def _translate_block_reason(reason: str, lang: str) -> str:
         unknown_suffix = " (onbekende afzender)"
         if rest.endswith(unknown_suffix):
             rest = rest[:-len(unknown_suffix)]
-            tail = " (unbekannter Absender)" if lang == "de" else " (unknown sender)"
+            tail = " (unbekannter Absender)" if lang == "de" else (' (expéditeur inconnu)' if lang == "fr" else " (unknown sender)")
         asks_loc = ", ".join(_translate_ask_token(a.strip(), lang) for a in rest.split(",") if a.strip())
         return (
             f"aktive Anfrage: {asks_loc}{tail}"
             if lang == "de"
-            else f"active request: {asks_loc}{tail}"
+            else (f'demande active: {asks_loc}{tail}' if lang == "fr" else f"active request: {asks_loc}{tail}")
         )
     return reason
 
@@ -1631,6 +1731,7 @@ def _translate_composite_clauses(text: str, active: str) -> str:
         _pick((
             "No positive evidence explaining away the warning.",
             "Kein positiver Nachweis, der die Warnung entkräftet.",
+            "Aucun élément probant ne permet d’écarter l’alerte.",
         ), active),
     )
     out = out.replace(
@@ -1638,6 +1739,7 @@ def _translate_composite_clauses(text: str, active: str) -> str:
         _pick((
             "Daily external lookup budget reached (10/10); your decision.",
             "Tägliches externes Abfragebudget erreicht (10/10); Sie entscheiden.",
+            'Budget de recherche externe quotidien atteint (10/10); votre décision.',
         ), active),
     )
     out = out.replace(
@@ -1645,6 +1747,7 @@ def _translate_composite_clauses(text: str, active: str) -> str:
         _pick((
             "This does not prove ownership or safety.",
             "Dies beweist weder Eigentümerschaft noch Sicherheit.",
+            'Cela ne prouve ni la propriété ni la sécurité.',
         ), active),
     )
     out = out.replace(
@@ -1652,19 +1755,24 @@ def _translate_composite_clauses(text: str, active: str) -> str:
         _pick((
             "No new external lookup performed; your decision.",
             "Keine neue externe Prüfung durchgeführt; Sie entscheiden.",
+            "Aucune nouvelle recherche externe n'a été effectuée; votre décision.",
         ), active),
     )
     if "DNS voor " in out:
         out = _DNS_FOUND_RE.sub(
-            r"DNS für \1: Adresse gefunden." if active == "de" else r"DNS for \1: address found.",
+            r"DNS für \1: Adresse gefunden." if active == "de" else ('DNS pour \\1: adresse trouvée.' if active == "fr" else r"DNS for \1: address found."),
             out,
         )
         out = _DNS_NO_A_RE.sub(
-            r"DNS für \1: kein A-Eintrag." if active == "de" else r"DNS for \1: no A record.",
+            _pick((
+                r"DNS for \1: no A record.",
+                r"DNS für \1: kein A-Eintrag.",
+                r"DNS pour \1 : aucun enregistrement A.",
+            ), active),
             out,
         )
         out = _DNS_NONE_RE.sub(
-            r"DNS für \1: keine brauchbare Antwort." if active == "de" else r"DNS for \1: no usable answer.",
+            r"DNS für \1: keine brauchbare Antwort." if active == "de" else ('DNS pour \\1: aucune réponse utilisable.' if active == "fr" else r"DNS for \1: no usable answer."),
             out,
         )
     if "Domein " in out and " dagen geleden geregistreerd (<" in out:
@@ -1672,7 +1780,7 @@ def _translate_composite_clauses(text: str, active: str) -> str:
             (
                 r"Domain \1 wurde erst vor \2 Tagen registriert (<\3 Tage)."
                 if active == "de"
-                else r"Domain \1 was registered only \2 days ago (<\3 days)."
+                else (r"Le domaine \1 a été enregistré il y a seulement \2 jours (< \3 jours)." if active == "fr" else r"Domain \1 was registered only \2 days ago (<\3 days).")
             ),
             out,
         )
@@ -1705,31 +1813,34 @@ def localize_research_text(text: str, lang: str | None = None) -> str:
             "Lokale Prüfung gespeicherter Entscheidungsbelege und des Kontaktverlaufs. "
             "Keine externe Verifizierung oder erneute Prüfung von Anhängen. "
             "Prüfen Sie Bestellung, Zahlung oder Sendung über einen bekannten Kanal.",
+            'Examen local des preuves de décision enregistrées et des antécédents relationnels. Aucune vérification ou réinspection externe des pièces jointes. Vérifier toute commande, paiement ou expédition via un canal connu.',
         ), active)
 
     if text.startswith("Aanleiding: "):
         reason = text[len("Aanleiding: "):]
         if reason == "handmatig aangevraagd":
-            reason = "manuell angefordert" if active == "de" else "manually requested"
+            reason = "manuell angefordert" if active == "de" else ('enquête demandée manuellement' if active == "fr" else "manually requested")
         else:
             reason = localize_signal_text(reason, active)
-        return f"Auslöser: {reason}" if active == "de" else f"Trigger: {reason}"
+        return f"Auslöser: {reason}" if active == "de" else (f'Déclencheur : {reason}' if active == "fr" else f"Trigger: {reason}")
 
     if text.startswith("Vastgelegd signaal: "):
         hit = localize_signal_text(text[len("Vastgelegd signaal: "):], active)
-        return f"Erfasstes Signal: {hit}" if active == "de" else f"Recorded signal: {hit}"
+        return f"Erfasstes Signal: {hit}" if active == "de" else (f'Signal enregistré : {hit}' if active == "fr" else f"Recorded signal: {hit}")
 
     # Phase 2 local investigation exact/prefixed summaries
     if text == "Alleen een vormmarkering; geen verhoogd risiconiveau.":
         return _pick((
             "Format highlight only; no elevated risk level.",
             "Nur eine Formatmarkierung; kein erhöhtes Risikoniveau.",
+            'Le format met en évidence seulement; aucun niveau de risque élevé.',
         ), active)
 
     if text == "Verhoogd risico; controleer de oorspronkelijke signalen.":
         return _pick((
             "Elevated risk; review the original signals.",
             "Erhöhtes Risiko; prüfen Sie die ursprünglichen Signale.",
+            'Risque élevé; examiner les signaux originaux.',
         ), active)
 
     if text.startswith("Verhoogd risico; "):
@@ -1740,6 +1851,7 @@ def localize_research_text(text: str, lang: str | None = None) -> str:
             base_loc = _pick((
                 "Elevated risk; review the original signals.",
                 "Erhöhtes Risiko; prüfen Sie die ursprünglichen Signale.",
+                'Risque élevé; examiner les signaux originaux.',
             ), active)
             return base_loc + tail
 
@@ -1747,12 +1859,14 @@ def localize_research_text(text: str, lang: str | None = None) -> str:
         return _pick((
             "Investigation did not complete; your decision.",
             "Untersuchung nicht abgeschlossen; Sie entscheiden.",
+            "L'enquête n'a pas été terminée; votre décision.",
         ), active)
 
     if text == "Bewijs gevonden, maar audit niet opgeslagen; jij beslist.":
         return _pick((
             "Evidence found, but audit record was not saved; your decision.",
             "Belege gefunden, aber Prüfprotokoll nicht gespeichert; Sie entscheiden.",
+            "Preuve trouvée, mais le dossier de vérification n'a pas été sauvegardé; votre décision.",
         ), active)
 
     if text == (
@@ -1764,6 +1878,7 @@ def localize_research_text(text: str, lang: str | None = None) -> str:
             "no sensitive asks or risk signals.",
             "Aktiver zweiseitiger Kontakt mit gültiger Authentifizierung und negativem Spam-Score; "
             "keine Anfragen oder Risikosignale.",
+            'Relation bidirectionnelle active avec authentification valide et score de spam négatif; pas de demandes sensibles ou de signaux de risque.',
         ), active)
 
     if text == (
@@ -1775,6 +1890,7 @@ def localize_research_text(text: str, lang: str | None = None) -> str:
             "That explains the changed format.",
             "Der Absender verwendet ein Mailinglisten-Merkmal und Links zur eigenen Domain. "
             "Das erklärt das veränderte Format.",
+            "L'expéditeur utilise un en-tête de liste de diffusion et des liens vers son propre domaine. Cela explique le format modifié.",
         ), active)
 
     if text.startswith("Hard signaal blijft staan: "):
@@ -1783,7 +1899,7 @@ def localize_research_text(text: str, lang: str | None = None) -> str:
         tail = _translate_composite_clauses(raw_tail, active) if raw_tail else ""
         raw_items = head.split("; ")
         loc_items = "; ".join(localize_signal_text(item, active) for item in raw_items)
-        prefix = "Hartes Signal bleibt bestehen: " if active == "de" else "Hard signal remains in place: "
+        prefix = "Hartes Signal bleibt bestehen: " if active == "de" else ('Le signal de risque fort est maintenu : ' if active == "fr" else "Hard signal remains in place: ")
         return f"{prefix}{loc_items}{tail}"
 
     if m := _split2(text, "VirusTotal: ", " scanners melden misbruik bij ", ".", from_right=False):
@@ -1792,7 +1908,7 @@ def localize_research_text(text: str, lang: str | None = None) -> str:
             return (
                 f"VirusTotal: {n} Scanner melden Missbrauch bei {host}."
                 if active == "de"
-                else f"VirusTotal: {n} scanners report abuse for {host}."
+                else (f'VirusTotal: Les scanners {n} signalent un abus pour {host}.' if active == "fr" else f"VirusTotal: {n} scanners report abuse for {host}.")
             )
 
     # AI second-opinion wrapper templates (strictly O(n) string partitioning)
@@ -1808,7 +1924,7 @@ def localize_research_text(text: str, lang: str | None = None) -> str:
                     return (
                         f"KI-Zweitbewertung ({pct}% legitim): {summary} Nicht automatisch herabgestuft ({br}); Sie entscheiden."
                         if active == "de"
-                        else f"AI second opinion ({pct}% legitimate): {summary} Not automatically lowered ({br}); your decision."
+                        else (f"Deuxième avis de l’IA ({pct} % légitime) : {summary} L’alerte reste active ({br}). À vous de décider." if active == "fr" else f"AI second opinion ({pct}% legitimate): {summary} Not automatically lowered ({br}); your decision.")
                     )
         pct, found_leg_plain, summary_plain = body.partition("% legitiem): ")
         if found_leg_plain and pct.isdigit():
@@ -1816,25 +1932,26 @@ def localize_research_text(text: str, lang: str | None = None) -> str:
                 summary_plain = _pick((
                     "no concrete risk found.",
                     "kein konkretes Risiko gefunden.",
+                    "Aucun risque concret n'a été trouvé.",
                 ), active)
             return (
                 f"KI-Zweitbewertung ({pct}% legitim): {summary_plain}"
                 if active == "de"
-                else f"AI second opinion ({pct}% legitimate): {summary_plain}"
+                else (f"Deuxième avis de l’IA ({pct} % légitime) : {summary_plain}" if active == "fr" else f"AI second opinion ({pct}% legitimate): {summary_plain}")
             )
         pct, found_susp, summary = body.partition("% verdacht): ")
         if found_susp and pct.isdigit():
             return (
                 f"KI-Zweitbewertung ({pct}% verdächtig): {summary}"
                 if active == "de"
-                else f"AI second opinion ({pct}% suspicious): {summary}"
+                else (f"Deuxième avis de l’IA ({pct} % suspect) : {summary}" if active == "fr" else f"AI second opinion ({pct}% suspicious): {summary}")
             )
         if body.startswith("onbeslist): "):
             summary = body[len("onbeslist): "):]
             return (
                 f"KI-Zweitbewertung (unentschieden): {summary}"
                 if active == "de"
-                else f"AI second opinion (undecided): {summary}"
+                else (f"Deuxième avis de l’IA (incertain) : {summary}" if active == "fr" else f"AI second opinion (undecided): {summary}")
             )
 
     if err := _unwrap(text, "AI second-opinion tijdelijk niet beschikbaar (", "); jij beslist."):
@@ -1842,7 +1959,7 @@ def localize_research_text(text: str, lang: str | None = None) -> str:
             return (
                 f"KI-Zweitbewertung vorübergehend nicht verfügbar ({err}); Sie entscheiden."
                 if active == "de"
-                else f"AI second opinion temporarily unavailable ({err}); your decision."
+                else (f"Deuxième avis de l’IA temporairement indisponible ({err}). À vous de décider." if active == "fr" else f"AI second opinion temporarily unavailable ({err}); your decision.")
             )
 
     # Composite deterministic summary (base sentence + optional DNS/RDAP/budget clauses)

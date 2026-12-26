@@ -100,8 +100,8 @@ On startup, Dokimasia anchors at the inbox tip so new mail is screened in under 
    - **Observations triggering quiet investigation (`hold_phase1`):** Subtle style/infra shifts, thread participant/topic pivots, buried flood alerts, ambiguous first-time invoices.
    - **Advisory context:** Ordinary hidden formatting, non-lookalike OCR/PDF links from established contacts, `registered_no_age` / `unsupported_tld` vs `not_found`, advisory BIMI TXT posture, local-part role context.
 3. **Behavioral baselines & `[mailbox_profile]`:** Tracks per-mailbox contact maturity (180-day `Sent` reciprocity), 90-day decaying sender/org norms, thread state, email-bombing floods, and optional presets (`strict_personal`, `balanced`, `business_ap`, `inbound_support`). Baselines stay read-only until a message finishes cleanly or is human-approved.
-4. **Optional offline attachment/OCR sandbox:** Inspects PDFs, QR codes, images via offline Tesseract OCR (`eng`/`nld`/`deu`), SVGs, `.ics`, and Office XML without storing raw PDF/OCR text or bytes. Visible native PDF text excerpts are shared transiently with `[llm]`/`[investigator_llm]` by default (`[llm].share_pdf_text = true`, opt-out supported; Office raw text is never shared).
-5. **Fast AI triage (`[llm]`):** Runs one schema-validated call (localized in `en`, `nl`, or `de`). Clear threats receive immediate protection; uncertain cases hold quietly for Stage 2.
+4. **Optional offline attachment/OCR sandbox:** Inspects PDFs, QR codes, images via offline Tesseract OCR (`eng`/`nld`/`deu`/`fra`), SVGs, `.ics`, and Office XML without storing raw PDF/OCR text or bytes. Visible native PDF text excerpts are shared transiently with `[llm]`/`[investigator_llm]` by default (`[llm].share_pdf_text = true`, opt-out supported; Office raw text is never shared).
+5. **Fast AI triage (`[llm]`):** Runs one schema-validated call (localized in `en`, `nl`, `de`, or `fr`). Clear threats receive immediate protection; uncertain cases hold quietly for Stage 2.
 
 ### Stage 2: Unified Background Investigator
 
@@ -135,4 +135,4 @@ Scans `Sent` read-only (seeding 7 days / 200 messages on startup) to fire urgent
 
 - **Web Portal (`dokimasia_cards`):** Verdict-first UI across **Overview** (with flood banner, catch-up controls, and signed recovery review for paused mailboxes), **Mail Stream**, **Investigations** (reasoning traces, quiet clears, `Sent` Watch, IBAN verify/revoke), **Senders & Learning**, **Statistics**, and optional **Status**.
 - **Auth modes:** `tailscale`, `basic_session`, `forward_auth`, `local_single_user`, or `disabled` (fail-closed, Origin + signed CSRF).
-- **Notifications & Localization:** `ntfy`, `webhook`, `telegram`, `matrix`, or `none` with per-mailbox privacy routing (`dokimasia/lane_source.py`), quiet hours ([`docs/decision-quiet-hours.md`](decision-quiet-hours.md)), aggregate-only PII filtering, and full `en`/`nl`/`de` localization.
+- **Notifications & Localization:** `ntfy`, `webhook`, `telegram`, `matrix`, or `none` with per-mailbox privacy routing (`dokimasia/lane_source.py`), quiet hours ([`docs/decision-quiet-hours.md`](decision-quiet-hours.md)), aggregate-only PII filtering, and full `en`/`nl`/`de`/`fr` localization.

@@ -24,7 +24,7 @@ from .baseline import (RAISING_DEVS, blocked_notice, human_blocked,
                        is_shared_sender_domain, own_domain_status, raising_devs,
                        human_trusted, live_shape)
 from .decision_explanation import add_raise, deviation_delta, link_hosts
-from .brand_domains import VERIFIED, domain_sets, flatten, claimed
+from .brand_domains import VERIFIED, domain_sets, flatten, claimed, owner_identity
 from .public_suffix import ascii_host, registrable_domain as tenant_domain
 
 ORDER = {"safe": 0, "review": 1, "suspicious": 2, "phishing": 3}
@@ -48,7 +48,7 @@ def brand_owners(host, sets):
     if host is None:
         return set()
     tenant = tenant_domain(host)
-    return {brand.casefold()
+    return {owner_identity(brand, domains, source)
             for source in (VERIFIED, sets)
             for brand, domains in source.items()
             if any((source is VERIFIED and d.startswith('.') and host.endswith(d)) or
@@ -311,6 +311,8 @@ _LURE_DOMAIN_TOKENS = frozenset({
     "factuur", "rekening", "bezorging", "klantenservice",
     "anmelden", "anmeldung", "sicherheit", "zahlung", "rechnung", "konto",
     "paket", "lieferung", "kundenservice",
+    "paiement", "facture", "virement", "remboursement", "banque", "compte",
+    "connexion", "securite", "securise", "confirmer", "colis", "livraison", "suivi",
 })
 
 
@@ -578,7 +580,8 @@ def _verified_comparison(msg, authserv, *, require_header_from=True):
 
 def _contradictory_claim(facts, sets):
     text = f"{facts['display_name']} {facts['subject']}"
-    claims = {name.casefold() for name in claimed(text, VERIFIED | sets)}
+    registry = VERIFIED | sets
+    claims = {owner_identity(name, registry[name], registry) for name in claimed(text, registry)}
     return bool(claims and claims - brand_owners(facts['from_domain'], sets))
 
 
@@ -683,7 +686,8 @@ def _tracker_decision(*, link, host, ahost, sender, approved, auth_ok, brand_cla
     return 'unverified'
 
 
-def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com",
+def rule_signals(msg, *, brands=(), brand_domains=(), contextual_lookalike_domains=(),
+                 authserv="mail.example.com",
                  history_hits=0, sent_to=0, trusted=(), max_links=25,
                  thread_level: int = 0, own_senders=(), own_domain: str = "",
                  rspamd_threshold: float = 8.0,
@@ -710,6 +714,43 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     ownership_sets = brand_domains if isinstance(brand_domains, Mapping) else sets
     brand_domains = tuple(sorted(set(flatten(sets)) | set(flatten(brand_domains))))
     facts = sender_facts(msg, tuple(sets))
+    # Regional targets are additive. An incidental similarity with a newly
+    # enabled brand must never displace a match against an existing target.
+    contextual_domains = frozenset(contextual_lookalike_domains)
+    prior_domains = tuple(d for d in brand_domains if d not in contextual_domains)
+    regional_domains = tuple(d for d in brand_domains if d in contextual_domains)
+    claimed_domains: set[str] = set()
+    ocr_claimed_domains: set[str] = set()
+    if regional_domains:
+        context = f"{facts['display_name']} {facts['subject']}"
+        claimed_domains.update(d for name in claimed(context, sets) for d in sets[name])
+        findings = attachment_findings if isinstance(attachment_findings, Mapping) else {}
+        ocr = str(findings.get("ocr_text_excerpt") or "")[:2000]
+        if ocr:
+            ocr_claimed_domains.update(d for name in claimed(ocr, sets) for d in sets[name])
+
+    def destination_lookalike(host, *, attachment=False):
+        if not regional_domains:
+            return lookalike(host, brand_domains)
+        if registrable_domain(host) in brand_domains:
+            return None
+        prior = lookalike(host, prior_domains)
+        if prior:
+            return prior
+        # A weak regional collision alone need not veto an approved host or
+        # harden an external QR/OCR link. Keep claims and spoof cues hard.
+        match = lookalike_detail(host, regional_domains)
+        if not match:
+            return None
+        target, kind = match
+        if (target in claimed_domains or (attachment and target in ocr_claimed_domains)
+                or _is_visual_confusable_lookalike(host, target)
+                or (kind == "exact_sld" and len(target.split(".")[0]) > 3)
+                or (kind == "dist2" and _is_confusable_dist2_spoof(host, target))
+                or (kind == "token" and _has_lure_domain_token(host, target))):
+            return target
+        return None
+
     auth = auth_summary(msg, authserv, own_domain)
     trusted_lh_set = {
         (str(s).strip().lower(), str(h).strip().lower().rstrip("."))
@@ -942,11 +983,11 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     # and AI checks remain 100% active. Typosquats of providers (posteo.org, poste0.de),
     # subdomains (mail.posteo.de), unauthenticated mail, and multi-From stay hard.
     auth_shared_mailbox = _is_authenticated_shared_mailbox(msg, facts, auth, authserv)
-    lk = (
-        None
-        if (verified_apple_relay or auth_shared_mailbox)
-        else lookalike(facts["from_domain"], tuple(brand_domains))
-    )
+    lk = None
+    if not (verified_apple_relay or auth_shared_mailbox) and facts["registrable_domain"] not in brand_domains:
+        lk = lookalike(facts["from_domain"], prior_domains)
+        if not lk and regional_domains:
+            lk = lookalike(facts["from_domain"], regional_domains)
     collision_decisions: set[str] = set()
     lookalike_soft_detail: dict | None = None
     sender_lk = _sender_comparison(lk, facts, sets, brand_domains, msg, authserv, collision_decisions)
@@ -965,8 +1006,15 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             and sender_dom_l != sender_reg_l
             and (sender_reg_l, sender_lk) in fp_domains.REVIEWED_COLLISIONS
         )
+        # Short acronyms can coincide across TLDs. Route only an authenticated,
+        # unclaimed regional collision to the same review path as distance-1.
+        regional_acronym = (
+            sender_lk in contextual_domains and lk_kind == "exact_sld"
+            and len(sender_lk.split(".")[0]) <= 3
+            and _same_sld_different_tld(sender_reg_l, sender_lk)
+        )
         body_claim = False
-        if (lk_kind in ("dist1", "dist2", "token") or reviewed_sub_pair) and sets:
+        if (lk_kind in ("dist1", "dist2", "token") or reviewed_sub_pair or regional_acronym) and sets:
             body_preview = body_analysis(msg, max_chars=2000)["text"]
             body_claim = any(
                 facts["registrable_domain"] not in sets[b]
@@ -1012,11 +1060,13 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             soft_base_ok
             and reviewed_sub_pair
         )
-        if soft_dist1_eligible or soft_dist2_eligible or soft_token_eligible or reviewed_subdomain_eligible:
+        soft_acronym_eligible = soft_base_ok and regional_acronym
+        if (soft_dist1_eligible or soft_dist2_eligible or soft_token_eligible
+                or reviewed_subdomain_eligible or soft_acronym_eligible):
             hits.append(f"mogelijk lijken-op-domein (controle nodig) {facts['registrable_domain']} ~ {sender_lk}")
             signal_codes.add("lookalike_domain_soft")
             raise_to("lookalike_domain_soft", "review", hits[-1])
-            if soft_dist1_eligible or soft_token_eligible:
+            if soft_dist1_eligible or soft_token_eligible or soft_acronym_eligible:
                 lookalike_soft_detail = {
                     "sender_domain": sender_reg_l,
                     "target": sender_lk,
@@ -1174,6 +1224,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             host_l = host.lower().rstrip(".")
             sender_dom = facts["registrable_domain"]
             sender_is_shared = is_shared_sender_domain(sender_dom)
+            href_lookalike = destination_lookalike(host_l)
             approved = (sender_dom, host_l) in trusted_lh_set
             reviewed_provider = (
                 href_dom in fp_domains.CLICK_PATHS
@@ -1198,7 +1249,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 decision = _tracker_decision(
                     link=link, host=host_l, ahost=ahost, sender=facts['from_domain'], approved=approved,
                     auth_ok=tracker_auth[explicit], brand_claim=foreign_brand or tracker_claim,
-                    ambiguous_sender=lk or verified_apple_relay or lookalike(host_l, brand_domains),
+                    ambiguous_sender=lk or verified_apple_relay or href_lookalike,
                     coverage=tracker_coverage)
                 tracker_decisions.add(decision)
                 if decision == 'approved_host':
@@ -1226,6 +1277,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                     and not facts["freemail"]
                     and not sender_is_shared
                     and anchor_dom == sender_dom
+                    and href_lookalike not in contextual_domains
                     and (sender_dom, href_dom) in trusted_sister_set):
                 trace.check("link_text_mismatch", "suppressed", "trusted_sister_domain")
                 hits.append(f"linktekst {ahost} loopt via zusterdomein {host_l} (normaal)")
@@ -1248,7 +1300,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 and href_dom not in FREEMAIL
                 and not is_multi_tenant_host(host_l)
                 and _is_public_registrable_domain(href_dom)
-                and not lookalike(host_l, tuple(brand_domains))
+                and not href_lookalike
             )
             is_elig = bool(not candidate and base_soft_elig and anchor_dom == sender_dom)
             from email.utils import getaddresses as _getaddresses
@@ -1621,7 +1673,9 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             }
             for qh in unique_qr:
                 qh_ascii = ascii_host(qh) or qh
-                lk_hit = lookalike(qh_ascii, brand_domains) or lookalike(qh, brand_domains)
+                lk_hit = destination_lookalike(qh_ascii, attachment=True)
+                if not lk_hit and qh_ascii != qh:
+                    lk_hit = destination_lookalike(qh, attachment=True)
                 if lk_hit:
                     signal_codes.add("qr_lookalike_domain")
                     hard_msg = f"QR-code lookalike-domein ({qh_ascii} lijkt op {lk_hit})"
@@ -2050,7 +2104,9 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         if not h_raw:
             continue
         h_ascii = ascii_host(h_raw) or h_raw
-        lk_ocr = lookalike(h_ascii, brand_domains) or lookalike(h_raw, brand_domains)
+        lk_ocr = destination_lookalike(h_ascii, attachment=True)
+        if not lk_ocr and h_ascii != h_raw:
+            lk_ocr = destination_lookalike(h_raw, attachment=True)
         if lk_ocr:
             if h_ascii not in ocr_lookalike_domains:
                 ocr_lookalike_domains.append(h_ascii)

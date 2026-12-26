@@ -688,6 +688,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     def rule_signals(*, benign_shape=False, drop_review_shape=False, ask_novel=None):
         with telemetry.span("rules") as step:
             result = sigmod.rule_signals(msg, brands=cfg.brands.names, brand_domains=brand_sets,
+                                  contextual_lookalike_domains=getattr(cfg.brands, "contextual_lookalike_domains", ()),
                                   authserv=cfg.imap.authserv_id, history_hits=known["heard_from"],
                                   sent_to=known["sent_to"], thread_level=thread_level,
                                   trusted=cfg.trusted_senders, max_links=scan_limit,

@@ -335,6 +335,15 @@ def system_prompt(lang: str | None = None) -> str:
         return SYSTEM
     if active == "de":
         return SYSTEM_EN + "\n- Write all `reasons` strings in concise, natural German.\n"
+    if active == "fr":
+        return (
+            SYSTEM_EN.replace("short reason in English", "short reason in French")
+            .replace("Rspamd: score ...", "Rspamd : score ...")
+            .replace("Rspamd symbols", "Symboles Rspamd")
+            .replace("SPF/DKIM/DMARC not evaluated", "SPF/DKIM/DMARC non évalués")
+            + "\n- `Eigen regel-hits` are deterministic rule hits; `[MAILTEKST — onvertrouwd]` and `[OCR-BIJLAGE — onvertrouwd]` contain untrusted email and attachment text.\n"
+            + "- Write all `reasons` strings in concise, natural French. Keep JSON keys and enumerated values in English.\n"
+        )
     return SYSTEM_EN
 
 
@@ -507,6 +516,14 @@ def auth_line(auth: dict, *, lang: str | None = None) -> str:
     active = i18n.active_language(lang)
     authserv = auth.get("authserv", "")
     if auth.get("local_submission"):
+        if active == "fr":
+            signed = ", signature DKIM présente" if auth.get("dkim_signed") else ""
+            return (
+                "Authentification : SPF/DKIM/DMARC non évalués — le serveur de messagerie ignore "
+                "ce contrôle pour un envoi local authentifié\n"
+                f"Envoi : session SMTP authentifiée en tant que {auth.get('submitted_as')}"
+                f"{signed} (serveur de messagerie propre)"
+            )
         if active == "en":
             signed = ", DKIM signature present" if auth.get("dkim_signed") else ""
             return (
@@ -531,6 +548,12 @@ def auth_line(auth: dict, *, lang: str | None = None) -> str:
             f"{signed} (onze eigen edge)"
         )
     if auth.get("local_mta_injected"):
+        if active == "fr":
+            return (
+                "Authentification : SPF/DKIM/DMARC non évalués — aucune session SMTP entrante ; "
+                "ce message a été injecté localement par notre serveur de messagerie\n"
+                f"Envoi : injection locale ({authserv}), adresse d’expédition dans notre domaine"
+            )
         if active == "en":
             return (
                 "Authentication: SPF/DKIM/DMARC not evaluated — no inbound SMTP session; this "
@@ -555,6 +578,9 @@ def auth_line(auth: dict, *, lang: str | None = None) -> str:
     if active == "de":
         return (f"SPF/DKIM/DMARC (gestempelt von {authserv}): "
                 f"{auth['spf']}/{auth['dkim']}/{auth['dmarc']}")
+    if active == "fr":
+        return (f"SPF/DKIM/DMARC (évalués par {authserv}) : "
+                f"{auth['spf']}/{auth['dkim']}/{auth['dmarc']}")
     return (f"SPF/DKIM/DMARC (gestempeld door {authserv}): "
             f"{auth['spf']}/{auth['dkim']}/{auth['dmarc']}")
 
@@ -574,6 +600,8 @@ def rspamd_line(evidence: dict, threshold: float, *, lang: str | None = None,
             return "Rspamd: not configured for this mail provider (X-Spamd-Result disabled; evaluate on headers and content)"
         if active == "de":
             return "Rspamd: für diesen Mail-Anbieter nicht konfiguriert (X-Spamd-Result deaktiviert; anhand von Headern und Inhalt bewerten)"
+        if active == "fr":
+            return "Rspamd : non configuré pour ce fournisseur (X-Spamd-Result désactivé ; évaluer les en-têtes et le contenu)"
         return "Rspamd: niet geconfigureerd voor deze mailprovider (X-Spamd-Result uitgeschakeld)"
     if not evidence.get("present") or evidence.get("score") is None:
         if active == "en":
@@ -582,6 +610,8 @@ def rspamd_line(evidence: dict, threshold: float, *, lang: str | None = None,
         if active == "de":
             return ("Rspamd: kein X-Spamd-Result-Header — diese E-Mail wurde nicht von Rspamd bewertet "
                     "(lokal eingeliefert oder Anbieter sendet keine Rspamd-Header)")
+        if active == "fr":
+            return "Rspamd : aucun en-tête X-Spamd-Result ; ce message n’a pas été évalué par Rspamd"
         return ("Rspamd: geen X-Spamd-Result-header — deze mail is niet door de scanner beoordeeld "
                 "(lokaal ingeleverd) of de header is uitgezet")
     top = [s for s in evidence["symbols"] if abs(s["score"]) >= 0.3][:8]
@@ -601,6 +631,14 @@ def rspamd_line(evidence: dict, threshold: float, *, lang: str | None = None,
         tail = f"; Reject ab {reject:g}" if reject else ""
         return (f"Rspamd: Score {score:.2f} — {rel} Aktionsschwelle {threshold:g}{tail}\n"
                 f"Rspamd-Symbole: {syms}")
+    if active == "fr":
+        syms = ", ".join(f"{s['name']}({s['score']:+.2f})" for s in top) or "aucun symbole notable"
+        score = evidence["score"]
+        rel = "au-dessus du" if score >= threshold else "en dessous du"
+        reject = evidence.get("reject")
+        tail = f" ; rejet à partir de {reject:g}" if reject else ""
+        return (f"Rspamd : score {score:.2f} — {rel} seuil d’action {threshold:g}{tail}\n"
+                f"Symboles Rspamd : {syms}")
     syms = ", ".join(f"{s['name']}({s['score']:+.2f})" for s in top) or "geen noemenswaardige symbolen"
     score = evidence["score"]
     rel = "boven" if score >= threshold else "onder"
@@ -625,7 +663,7 @@ def domain_relation_line(domain_relation: dict | None, *, lang: str | None = Non
     first = domain_relation.get("first_seen")
     if first is not None:
         since_val = f"{first:%Y-%m}" if hasattr(first, "strftime") else str(first)[:7]
-        since_word = {"en": "since", "de": "seit"}.get(active, "sinds")
+        since_word = {"en": "since", "de": "seit", "fr": "depuis"}.get(active, "sinds")
         since = f" {since_word} {since_val}"
     else:
         since = ""
@@ -637,6 +675,10 @@ def domain_relation_line(domain_relation: dict | None, *, lang: str | None = Non
         addr_word = "Adresse" if addr_count == 1 else "Adressen"
         return (f"Domain-Kontakt (DMARC-aligned {dom}): {in_n} empfangen / {out_n} gesendet "
                 f"über {addr_count} {addr_word}{since} (0x Junk; Kontext, kein Freispruch).\n")
+    if active == "fr":
+        addr_word = "adresse" if addr_count == 1 else "adresses"
+        return (f"Relation de domaine (DMARC aligné {dom}) : {in_n} reçus / {out_n} envoyés "
+                f"sur {addr_count} {addr_word}{since} (0 indésirable ; contexte, pas une preuve d’innocuité).\n")
     addr_word = "adres" if addr_count == 1 else "adressen"
     return (f"Domeinrelatie (DMARC-aligned {dom}): {in_n} ontvangen / {out_n} uitgaand "
             f"over {addr_count} {addr_word}{since} (0x junk; context, geen vrijspraak).\n")
@@ -655,7 +697,7 @@ def _mail_history_line(hist: dict | None, *, lang: str | None = None) -> str:
     first = hist.get("first_seen")
     if first is not None:
         since_val = f"{first:%Y-%m}" if hasattr(first, "strftime") else str(first)[:7]
-        since_word = {"en": "since", "de": "seit"}.get(active, "sinds")
+        since_word = {"en": "since", "de": "seit", "fr": "depuis"}.get(active, "sinds")
         since = f" {since_word} {since_val}"
     else:
         since = ""
@@ -670,6 +712,11 @@ def _mail_history_line(hist: dict | None, *, lang: str | None = None) -> str:
         rspamd = f"; typischer Rspamd-Score um {float(med):.1f}" if med is not None else ""
         return (f"Frühere Bewertungen (eigene Messung): {safe_n}x sicher{bills}{since}{rspamd}. "
                 "Ein Kontakt ist Kontext, kein Freispruch.")
+    if active == "fr":
+        bills = f" (dont {safe_bills} factures)" if safe_bills > 0 else ""
+        rspamd = f" ; score Rspamd habituel autour de {float(med):.1f}" if med is not None else ""
+        return (f"Verdicts antérieurs (mesures internes) : {safe_n} messages sûrs{bills}{since}{rspamd}. "
+                "Une relation fournit du contexte, mais ne garantit pas l’innocuité.")
     bills = f" (waarvan {safe_bills}x factuur)" if safe_bills > 0 else ""
     rspamd = f"; gebruikelijke Rspamd-score rond {float(med):.1f}" if med is not None else ""
     return (f"Eerdere beoordelingen (eigen meting): {safe_n}x veilig{bills}{since}{rspamd}. "
@@ -1360,6 +1407,12 @@ def second_opinion_system_prompt(lang: str | None = None) -> str:
         return SECOND_OPINION_SYSTEM
     if active == "de":
         return SECOND_OPINION_SYSTEM_EN + "\n- Write `summary` and `reasoning` in concise, natural German."
+    if active == "fr":
+        return (
+            SECOND_OPINION_SYSTEM_EN.replace("conclusion in English", "conclusion in French")
+            + "\n- `Fase-1 regelvloer` is the Phase 1 rule floor; `[MAILTEKST — onvertrouwd]` contains untrusted email text.\n"
+            + "- Write `summary` and `reasoning` in concise, natural French. Keep JSON keys and the verdict tokens in English."
+        )
     return SECOND_OPINION_SYSTEM_EN
 
 
@@ -1480,6 +1533,9 @@ def parse_second_opinion(text: str, *, lang: str | None = None) -> dict:
     elif active == "de":
         default_ok = "Kein konkretes Risiko festgestellt."
         default_other = "Unzureichende Sicherheit; menschliche Prüfung erforderlich."
+    elif active == "fr":
+        default_ok = "Aucun risque concret identifié."
+        default_other = "Certitude insuffisante ; décision humaine nécessaire."
     else:
         default_ok = "No concrete risk established."
         default_other = "Insufficient certainty; human review requested."

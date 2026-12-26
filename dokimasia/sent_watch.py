@@ -562,6 +562,8 @@ def _format_phishing_reply_alert(
         lang=lang,
     )
     safe_verdict = _sanitize_alert_field(verdict or "phishing", max_len=32).lower()
+    if i18n.active_language(lang) == "fr":
+        safe_verdict = i18n.lookup("VERDICT_META", safe_verdict, (safe_verdict, "info"), lang="fr")[0]
     summary = _tr(
         "sent_watch.replied_to_phishing.summary",
         en_default="Reply detected to flagged {verdict} email from {sender}.",

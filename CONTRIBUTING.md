@@ -57,7 +57,7 @@ For scoring, baseline, or triage changes, also run `python3 scripts/replay_false
 
 - **Community detection packs:** `dokimasia/packs/` (validate with `validate_detection_packs.py --json` and `replay_gap_suite.py --benchmark`).
 - **Brand packs:** `dokimasia/brands/`.
-- **Translations:** `dokimasia/i18n/` (`en`, `nl`, `de`).
+- **Translations:** `dokimasia/i18n/` (`en`, `nl`, `de`, `fr`).
 
 ---
 

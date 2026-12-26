@@ -1,7 +1,9 @@
-"""Comprehensive trilingual (EN / NL / DE) localization tests for portal pages and research results."""
+"""Localization tests for portal pages and research results."""
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timezone
+from string import Formatter
 import unittest
 
 from dokimasia import (
@@ -13,7 +15,7 @@ from dokimasia import (
     investigator,
     portal_pages,
 )
-from dokimasia.i18n import de, en, nl
+from dokimasia.i18n import de, en, fr, nl
 from dokimasia.i18n.localize import localize_research_text, localize_signal_text
 
 # Dutch phrases that must NEVER leak into English or German rendered portal pages.
@@ -154,7 +156,7 @@ def _sample_decision_dict() -> dict:
     }
 
 
-class PortalTrilingualLocalizationTests(unittest.TestCase):
+class PortalLocalizationTests(unittest.TestCase):
     def test_catalog_key_parity_across_en_nl_de(self):
         self.assertEqual(set(en.STRINGS), set(nl.STRINGS))
         self.assertEqual(set(en.STRINGS), set(de.STRINGS))
@@ -162,6 +164,120 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
             if isinstance(value, dict):
                 self.assertEqual(set(value), set(nl.STRINGS[key]), f"NL nested mismatch on {key}")
                 self.assertEqual(set(value), set(de.STRINGS[key]), f"DE nested mismatch on {key}")
+
+    def test_french_catalog_has_all_keys_and_format_fields(self):
+        def fields(template):
+            return Counter(
+                (key, spec, conversion)
+                for _, key, spec, conversion in Formatter().parse(template)
+                if key is not None
+            )
+
+        def compare(english, french):
+            self.assertIs(type(french), type(english))
+            if isinstance(english, dict):
+                self.assertEqual(set(english), set(french))
+                for key in english:
+                    with self.subTest(key=key):
+                        compare(english[key], french[key])
+            elif isinstance(english, tuple):
+                self.assertEqual(len(english), len(french))
+                for left, right in zip(english, french):
+                    compare(left, right)
+            elif isinstance(english, str):
+                self.assertEqual(fields(english), fields(french))
+
+        compare(en.STRINGS, fr.STRINGS)
+        self.assertEqual(i18n.normalize_language("fr-FR"), "fr")
+        self.assertEqual(i18n.t("nav.overview", lang="fr"), "Vue d’ensemble")
+
+    def test_french_decision_detail_localizes_historical_signals(self):
+        with i18n.use_language("fr"):
+            html = decision_pages.detail(_sample_decision_dict(), may_answer=False)
+        self.assertIn('<html lang="fr">', html)
+        self.assertIn('/language?lang=fr', html)
+        self.assertIn('Décompte de référence (contexte)', html)
+        for leak in DUTCH_LEAK_MARKERS:
+            self.assertNotIn(leak, html)
+
+    def test_french_mail_diagnostics_localize_runtime_and_verdict_reasons(self):
+        row = {
+            "mailbox": "alice@example.com",
+            "analysis": {
+                "ref": "M-123",
+                "report": "Diagnostic report",
+                "runs": [{
+                    "kind": "initial",
+                    "outcome": "review",
+                    "events": [{
+                        "stage": "ocr_page",
+                        "outcome": "timeout",
+                        "metrics": {"page_no": 2},
+                        "duration_ms": 15,
+                    }],
+                }],
+                "summary": {
+                    "first_warning": {"after": 1, "reason": "dmarc_fail"},
+                },
+            },
+        }
+        with i18n.use_language("fr-FR"):
+            html = portal_pages.mail_detail(row, ["alice"], "")
+        self.assertIn("Chronologie de l’analyse du message", html)
+        self.assertIn("Analyse initiale", html)
+        self.assertIn("Délai dépassé", html)
+        self.assertIn("Page 2", html)
+        self.assertIn("Durée de 15 ms", html)
+        self.assertIn("Échec DMARC", html)
+        self.assertIn("Rapport détaillé du dossier (en anglais)", html)
+
+    def test_french_statistics_groups_feed_counts_with_narrow_no_break_space(self):
+        data = {"feeds": [{"feed": "openphish_host", "status": "ok", "item_count": 12345}]}
+        with i18n.use_language("fr"):
+            html = portal_pages.statistics(data, ["alice"], "")
+        self.assertIn("<td>12\u202f345</td>", html)
+
+    def test_french_mailbox_recovery_localizes_guidance(self):
+        with i18n.use_language("fr"):
+            html = decision_pages.mailbox_recovery_page(
+                {
+                    "mailbox": "alice@example.com",
+                    "policy_id": 2,
+                    "paused": True,
+                    "uncertain_count": 1,
+                    "actions": [{"action_id": 33, "effective_action": "spam_to_junk"}],
+                },
+                mb_label="alice",
+                csrf_token="fixture-csrf-token",
+                review_token="fixture-review-token",
+            )
+        self.assertIn("Reprise des écritures IMAP : Alice", html)
+        self.assertIn("Actions incertaines : 1", html)
+        self.assertIn("déplacement manuel a abouti ou a créé un doublon", html)
+        self.assertIn("Confirmer la vérification et reprendre les écritures", html)
+
+    def test_french_localizes_upstream_historical_signal_templates(self):
+        self.assertEqual(
+            localize_signal_text(
+                "mogelijk lijken-op-domein (controle nodig) first.example ~ second.example",
+                "fr",
+            ),
+            "domaines potentiellement similaires (à vérifier) : first.example ~ second.example",
+        )
+        self.assertEqual(
+            localize_signal_text(
+                "linktekst example.org loopt via ondoorzichtige clickhost tracker.example (controle nodig)",
+                "fr",
+            ),
+            "le lien « example.org » passe par le domaine de suivi opaque tracker.example (à vérifier)",
+        )
+        evidence = localize_research_text(
+            "DNS voor example.org: geen A-record. "
+            "Domein example.org is pas 2 dagen geleden geregistreerd (<30 dagen).",
+            "fr",
+        )
+        self.assertIn("DNS pour example.org : aucun enregistrement A.", evidence)
+        self.assertIn("Le domaine example.org a été enregistré il y a seulement 2 jours (< 30 jours).", evidence)
 
     def test_decision_detail_page_has_zero_dutch_leaks_in_en_and_de(self):
         d = _sample_decision_dict()
@@ -313,13 +429,17 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
             self.assertNotEqual(localize_signal_text(s, "de"), s, f"DE untranslated: {s}")
 
     def test_llm_prompts_respect_explicit_en_nl_de_language(self):
-        for lang, expected_word in (("en", "English"), ("nl", "Dutch"), ("de", "German")):
+        for lang, expected_word in (("en", "English"), ("nl", "Dutch"), ("de", "German"), ("fr", "French")):
             prompt = investigator.build_investigator_system_prompt("nonce123", lang=lang)
             self.assertIn(f"concise {expected_word}", prompt)
         self.assertIn("English", classify.second_opinion_system_prompt("en"))
         self.assertIn("Nederlands", classify.second_opinion_system_prompt("nl"))
         self.assertIn("German", classify.second_opinion_system_prompt("de"))
         self.assertIn("German", classify.system_prompt("de"))
+        self.assertIn("French", classify.system_prompt("fr"))
+        self.assertIn("French", classify.second_opinion_system_prompt("fr"))
+        self.assertNotIn("short reason in English", classify.system_prompt("fr"))
+        self.assertNotIn("conclusion in English", classify.second_opinion_system_prompt("fr"))
 
     def test_portal_learning_and_investigated_localize_contact_kind_and_research(self):
         row = {
@@ -368,6 +488,15 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
         self.assertIn("AI investigation — Payment details differ", en_msg)
         self.assertIn("KI-Untersuchung — Zahlungsdaten weichen ab", de_msg)
         self.assertIn("AI-onderzoek — Betaalgegevens wijken af", nl_msg)
+
+    def test_french_night_summary_shares_one_localized_inbox_link(self):
+        rows = [dict(kind="mail", mailbox="robin@example.com", notice_sender="Sender", subject=subject)
+                for subject in ("Premier message", "Deuxième message")]
+        summary = decision_notices.render_night(rows, lang="fr")
+        self.assertEqual(summary.count("Ouvrir : "), 1)
+        self.assertNotIn("Open: ", summary)
+        self.assertIn("Premier message", summary)
+        self.assertIn("Deuxième message", summary)
 
     def test_decision_notices_explicit_lang_applies_to_mail_explanation(self):
         row = {

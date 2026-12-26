@@ -3353,7 +3353,7 @@ def build_investigator_system_prompt(
 def _investigator_language_instruction(lang: str | None = None) -> str:
     from . import i18n
     active = i18n.active_language(lang)
-    name = {"en": "English", "nl": "Dutch", "de": "German"}.get(active, "English")
+    name = {"en": "English", "nl": "Dutch", "de": "German", "fr": "French"}.get(active, "English")
     return f"Write `summary` and `reasoning` in concise {name}; keep JSON keys and `verdict` tokens in English.\n"
 
 
@@ -3876,14 +3876,16 @@ def _parse_step_json(text: str) -> dict[str, Any]:
     }
 
 
-def _fail_closed_result(reason: str) -> dict[str, Any]:
+def _fail_closed_result(reason: str, *, lang: str | None = None) -> dict[str, Any]:
+    from . import i18n
+
     return {
         "verdict": "error",
         "confidence": 0.0,
         "pivot_detected": False,
         "solicitation_verified": False,
         "iban_context_logical": False,
-        "summary": f"Investigation failed closed ({reason}).",
+        "summary": i18n.t("investigator.failed_closed", lang=lang, reason=reason),
         "reasoning": [],
         "evidence_refs": [],
         "error": reason,
@@ -4299,7 +4301,7 @@ def run_investigation(
             error_reason = "wall_clock_timeout"
 
     if final_result is None:
-        final_result = _fail_closed_result(error_reason or "unknown")
+        final_result = _fail_closed_result(error_reason or "unknown", lang=lang)
 
     # Only this job's observations may be cited as audit evidence. The model
     # cannot mint contract:* or verified payment references.

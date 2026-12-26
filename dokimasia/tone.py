@@ -51,6 +51,9 @@ CONSUMER_DOMAINS = frozenset({
     "bluewin.ch", "orange.fr", "laposte.net",
     "ziggo.nl", "kpnmail.nl", "xs4all.nl", "hetnet.nl", "planet.nl", "upcmail.nl",
     "chello.nl", "home.nl", "casema.nl", "telfort.nl", "caiway.nl", "zeelandnet.nl",
+    "orange.fr", "wanadoo.fr", "free.fr", "laposte.net", "sfr.fr", "neuf.fr",
+    "bbox.fr", "numericable.fr", "aliceadsl.fr", "voila.fr", "libertysurf.fr",
+    "outlook.fr", "live.fr", "hotmail.fr", "yahoo.fr",
 })
 
 SENSITIVE_SURPRISE_ASKS: tuple[str, ...] = (

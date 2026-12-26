@@ -2,7 +2,7 @@
 
 This guide gets a self-hosted [Dokimasia](https://dokimasia.dev) stack running with Docker Compose in about 5 minutes.
 
-Dokimasia uses **PostgreSQL 17 + pgvector** (bundled in [`compose.yaml`](../compose.yaml)), pulls multi-arch (`linux/amd64` + `linux/arm64`) GHCR images by default, applies migrations automatically at startup, and supports **English** (`en`), **Dutch** (`nl`), and **German** (`de`).
+Dokimasia uses **PostgreSQL 17 + pgvector** (bundled in [`compose.yaml`](../compose.yaml)), pulls multi-arch (`linux/amd64` + `linux/arm64`) GHCR images by default, applies migrations automatically at startup, and supports **English** (`en`), **Dutch** (`nl`), **German** (`de`), and **French** (`fr`).
 
 ---
 
@@ -62,7 +62,7 @@ Update all three files before starting:
    ```bash
    python3 -m dokimasia.decision_access --hash-password
    ```
-2. **`config/instance.toml`**: set `[mailboxes.primary].address`, `[instance].timezone`, `[instance].language` (`en`, `nl`, or `de`), and `[portal].auth_mode`.
+2. **`config/instance.toml`**: set `[mailboxes.primary].address`, `[instance].timezone`, `[instance].language` (`en`, `nl`, `de`, or `fr`), and `[portal].auth_mode`. Add `"fr"` to `[brands].packs` to enable the regional French brand pack.
 3. **`config/mailboxes/primary.toml`**: set `[imap].host`, `[imap].mailbox`, **`[imap].authserv_id`** (exact hostname before `;` in your provider's topmost `Authentication-Results` header), `[folders].spam` (`"auto"`, `"Spam"`, or `"Junk"`), and `[llm]`.
 
 Then generate and verify the scoped service environment lists and egress allowlist (repeat this after any TOML `*_env` or provider URL change):
@@ -174,7 +174,7 @@ docker compose -f compose.yaml -f compose.isolated.yaml up -d
 
 ### Offline Attachment Sandbox (`--profile attachments`)
 
-Inspect PDFs, QR codes, images via offline Tesseract OCR (`eng`/`nld`/`deu`), `.svg`, `.ics`, and Office XML inside a `network_mode: none` + `bubblewrap` container:
+Inspect PDFs, QR codes, images via offline Tesseract OCR (`eng`/`nld`/`deu`/`fra`), `.svg`, `.ics`, and Office XML inside a `network_mode: none` + `bubblewrap` container:
 
 ```bash
 # Set [features].attachment_extractor = true in config/instance.toml, then:
@@ -216,8 +216,10 @@ docker compose up -d egress-proxy dokimasia
 
 With `DOKIMASIA_RELATION_LIVE_KEY` (or `DEEPINFRA_API_KEY`) set in `.env` and `egress-proxy` updated via `service_env`:
 
+List all packs you want to keep active in one command. For example, to enable the global, Dutch, and French playbooks together, run:
+
 ```bash
-docker compose exec ops python scripts/seed_tactic_memory.py --packs global-en,nl
+docker compose exec ops python scripts/seed_tactic_memory.py --packs global-en,nl,fr
 ```
 
 ### Push Notifications & A2A Agents

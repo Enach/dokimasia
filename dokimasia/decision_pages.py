@@ -1527,18 +1527,13 @@ def _receipt(d, context, *, confirm=None, token=None):
         if button and i18n.active_language() != 'nl':
             from .review_feedback import NO_MAIL_EFFECT
             nl_cat = i18n.catalog('nl')
-            no_mail_loc = (
-                'Diese E-Mail und vorhandene Markierungen bleiben unverändert. Keine Sperre, kein Junk-Verschieben und kein rspamd-Training.'
-                if i18n.active_language() == 'de'
-                else 'This email and existing flags remain unchanged. No sender block, no Junk move, and no rspamd training.'
-            )
             effect_txt = (
                 effect_txt
                 .replace(str(nl_cat.get('review.self_text', '')), i18n.t('review.self_text'))
                 .replace(str(nl_cat.get('review.spam_move', '')), i18n.t('review.spam_move'))
                 .replace(str(nl_cat.get('review.valid_effect', '')), i18n.t('review.valid_effect'))
                 .replace(str(nl_cat.get('review.restore_text', '')), i18n.t('review.restore_text'))
-                .replace(NO_MAIL_EFFECT, no_mail_loc)
+                .replace(NO_MAIL_EFFECT, i18n.t('review.no_mail_effect'))
             )
             effect_txt = localize_research_text(effect_txt)
         body = _render_decision_sections(d, is_receipt=True)
@@ -1906,6 +1901,10 @@ def _rule_floor_label(evidence, *, cleared=False):
         return ''
     from . import i18n
     first_fl = evidence.get('first_floor')
+    if i18n.active_language() == 'fr':
+        fl = i18n.lookup('VERDICT_META', fl, (fl, 'info'))[0]
+        if first_fl:
+            first_fl = i18n.lookup('VERDICT_META', first_fl, (first_fl, 'info'))[0]
     if first_fl and first_fl != fl:
         return i18n.t('portal.measured.rule_floor_transition', first_fl=first_fl, fl=fl)
     if cleared and str(fl).strip().lower() != 'safe':
@@ -2131,7 +2130,7 @@ def _render_decision_sections(d, *, is_receipt=False):
         if mv or fl:
             bits = []
             if mv:
-                bits.append(i18n.t('portal.measured.ai_verdict', mv=mv))
+                bits.append(i18n.t('portal.measured.ai_verdict', mv=i18n.lookup('VERDICT_META', mv, (mv, 'info'))[0] if i18n.active_language() == 'fr' else mv))
             fl_lbl = _rule_floor_label(evidence)
             if fl_lbl:
                 bits.append(fl_lbl)
@@ -2349,7 +2348,7 @@ def _measured_summary(d, *, include_verdict=True, include_gate=True):
                 'warn' if (mv == 'review' or fl == 'review') else 'ok')
             bits = []
             if mv:
-                bits.append(i18n.t('portal.measured.ai_verdict', mv=mv))
+                bits.append(i18n.t('portal.measured.ai_verdict', mv=i18n.lookup('VERDICT_META', mv, (mv, 'info'))[0] if i18n.active_language() == 'fr' else mv))
             fl_lbl = _rule_floor_label(evidence)
             if fl_lbl:
                 bits.append(fl_lbl)

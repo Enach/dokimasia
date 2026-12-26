@@ -1,0 +1,94 @@
+{
+  "ANTAI": [
+    "antai.gouv.fr"
+  ],
+  "Ameli": [
+    "ameli.fr",
+    "assurance-maladie.fr"
+  ],
+  "Assurance Maladie": [
+    "ameli.fr",
+    "assurance-maladie.fr"
+  ],
+  "BNP Paribas": [
+    "bnpparibas.com",
+    "mabanque.bnpparibas"
+  ],
+  "BoursoBank": [
+    "boursobank.com"
+  ],
+  "Bouygues Telecom": [
+    "bouyguestelecom.fr"
+  ],
+  "CAF": [
+    "caf.fr"
+  ],
+  "Caisse d'Épargne": [
+    "caisse-epargne.fr"
+  ],
+  "Carrefour": [
+    "carrefour.fr"
+  ],
+  "Cdiscount": [
+    "cdiscount.com"
+  ],
+  "Chronopost": [
+    "chronopost.fr"
+  ],
+  "Colissimo": [
+    "laposte.fr"
+  ],
+  "Crit'Air": [
+    "certificat-air.gouv.fr"
+  ],
+  "Crédit Agricole": [
+    "credit-agricole.fr"
+  ],
+  "Crédit Mutuel": [
+    "creditmutuel.fr"
+  ],
+  "DGFiP": [
+    "impots.gouv.fr"
+  ],
+  "Darty": [
+    "darty.com"
+  ],
+  "Doctolib": [
+    "doctolib.fr"
+  ],
+  "EDF": [
+    "edf.fr"
+  ],
+  "Engie": [
+    "engie.fr",
+    "engie.com"
+  ],
+  "Fnac": [
+    "fnac.com"
+  ],
+  "France Travail": [
+    "francetravail.fr"
+  ],
+  "FranceConnect": [
+    "franceconnect.gouv.fr"
+  ],
+  "LCL": [
+    "lcl.fr"
+  ],
+  "La Banque Postale": [
+    "labanquepostale.fr"
+  ],
+  "La Poste": [
+    "laposte.fr"
+  ],
+  "Leboncoin": [
+    "leboncoin.fr"
+  ],
+  "SNCF": [
+    "sncf.com",
+    "sncf-connect.com"
+  ],
+  "impots.gouv.fr": [
+    "impots.gouv.fr"
+  ]
+}

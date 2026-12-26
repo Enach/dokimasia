@@ -18,11 +18,16 @@ from email.utils import getaddresses, parsedate_to_datetime
 from html.parser import HTMLParser
 from urllib.parse import unquote, urlparse, urlsplit
 
+FRENCH_FREEMAIL = frozenset({
+    "orange.fr", "wanadoo.fr", "free.fr", "laposte.net", "sfr.fr", "neuf.fr",
+    "bbox.fr", "numericable.fr", "aliceadsl.fr", "voila.fr", "libertysurf.fr",
+    "outlook.fr", "live.fr", "hotmail.fr", "yahoo.fr",
+})
+
 FREEMAIL = {"gmail.com", "googlemail.com", "hotmail.com", "outlook.com", "live.com", "yahoo.com",
             "icloud.com", "me.com", "proton.me", "protonmail.com", "gmx.de", "web.de",
             "ziggo.nl", "kpnmail.nl", "home.nl", "telenet.be", "mail.ru", "yandex.com",
-            "t-online.de", "online.de", "freenet.de", "arcor.de", "bluewin.ch",
-            "orange.fr", "laposte.net"}
+            "t-online.de", "online.de", "freenet.de", "arcor.de", "bluewin.ch"} | FRENCH_FREEMAIL
 
 # Multi-tenant / shared sender domains where thousands of unrelated senders or services share
 # one sender domain. Domain-level relation aggregation is strictly forbidden for these domains
@@ -48,14 +53,14 @@ SHARED_MAILBOX_DOMAINS = frozenset({
     "mailbox.org", "posteo.de", "posteo.net", "migadu.com",
     "tuta.com", "tuta.io", "tutanota.com", "tutanota.de",
     "pm.me", "hey.com", "gmx.com", "gmx.net", "aol.com",
-    "yahoo.co.uk", "yahoo.nl", "yahoo.de", "yahoo.fr",
-    "hotmail.nl", "hotmail.co.uk", "hotmail.de", "hotmail.fr",
+    "yahoo.co.uk", "yahoo.nl", "yahoo.de",
+    "hotmail.nl", "hotmail.co.uk", "hotmail.de",
     "live.nl", "live.co.uk", "outlook.nl", "outlook.de",
     "xs4all.nl", "planet.nl", "hetnet.nl", "casema.nl", "chello.nl", "upcmail.nl",
 })
 
 
-FREEMAIL_REPLY_DOMAINS = frozenset({'gmail.com', 'hotmail.com', 'outlook.com', 'yahoo.com'})
+FREEMAIL_REPLY_DOMAINS = frozenset({'gmail.com', 'hotmail.com', 'outlook.com', 'yahoo.com'}) | FRENCH_FREEMAIL
 
 _SERVICE_ROLE_LOCALS = frozenset({
     "noreply", "no-reply", "donotreply", "do-not-reply", "info", "support", "service",
@@ -1093,7 +1098,7 @@ def reply_line(in_n: int, out_n: int, relation: dict | None) -> str:
 RISKY_EXT = {".html", ".htm", ".js", ".mjs", ".iso", ".img", ".hta", ".scr", ".lnk",
              ".vbs", ".exe", ".jar"}
 
-MULTI_SUFFIX = {"co.uk", "org.uk", "com.au", "co.nz", "co.za", "com.br", "co.jp"}
+MULTI_SUFFIX = {"co.uk", "org.uk", "com.au", "co.nz", "co.za", "com.br", "co.jp", "gouv.fr"}
 
 
 # Hard ceilings on local work. No extra IMAP round trip or cloud request.
@@ -1242,7 +1247,8 @@ def _normalize_brand_text(text: str) -> str:
     cleaned = _ZERO_WIDTH_RE.sub("", str(text or "")).replace("\u00ad", "")
     nfkc = unicodedata.normalize("NFKC", cleaned)
     folded = nfkc.translate(_HOMOGLYPH_FOLD_MAP).casefold()
-    return unicodedata.normalize("NFKD", folded)
+    decomposed = unicodedata.normalize("NFKD", folded)
+    return "".join(c for c in decomposed if not unicodedata.combining(c))
 
 
 def _words(text: str) -> list[str]:
@@ -2467,8 +2473,8 @@ def payment_body_parts(msg: EmailMessage, max_chars: int = PAYMENT_BODY_SCAN_CHA
 
 
 _MSGID = re.compile(r"<[^<>\s@]+@[^<>\s]+>")
-_REPLY_PREFIX = re.compile(r"^\s*(?:(?:re|fw|fwd|aw|antw|sv)\s*(?:\[\d+\])?\s*:\s*)+", re.I)
-_REPLY_ONLY_PREFIX = re.compile(r"^\s*(?:re|aw|antw|sv)\s*(?:\[\d+\])?\s*:", re.I)
+_REPLY_PREFIX = re.compile(r"^\s*(?:(?:re|fw|fwd|aw|antw|sv|tr|rép|réf)\s*(?:\[\d+\])?\s*:\s*)+", re.I)
+_REPLY_ONLY_PREFIX = re.compile(r"^\s*(?:re|aw|antw|sv|rép|réf)\s*(?:\[\d+\])?\s*:", re.I)
 
 
 def thread_refs(msg: EmailMessage, limit: int = 10) -> list[str]:
@@ -3897,11 +3903,20 @@ _CALLBACK_LURE_PHRASES: tuple[str, ...] = (
     "gebührenfreie hotline",
     "rückerstattung telefonisch",
     "um diese abbuchung zu stornieren",
+    # French
+    "appelez pour annuler",
+    "appelez-nous immédiatement",
+    "renouvellement automatique",
+    "prélevé automatiquement",
+    "annuler dans les 24 heures",
+    "contester ce prélèvement",
+    "service de remboursement",
+    "pour obtenir un remboursement",
 )
 
 _CALLBACK_ACTION_RE = re.compile(
     r"\b(?:call|dial|phone|reach\s+us|contact\s+support|helpline|hotline|"
-    r"bel|bellen|telefonisch|rufen\s+sie|anrufen)\b",
+    r"bel|bellen|telefonisch|rufen\s+sie|anrufen|appelez|appeler|contactez|téléphonez|téléphoner)\b",
     re.I,
 )
 
@@ -3978,7 +3993,10 @@ _FLOOD_SECURITY_RE = re.compile(
     r"new\s+device\s+login|beveiligingswaarschuwing|wachtwoord\s+resetten|"
     r"verificatiecode|verdachte\s+aanmelding|nieuwe\s+inlogpoging|overboeking|"
     r"sicherheitswarnung|passwort\s+zurücksetzen|bestätigungscode|"
-    r"ungewöhnliche\s+anmeldung|überweisung)\b",
+    r"ungewöhnliche\s+anmeldung|überweisung|code\s+de\s+vérification|"
+    r"alerte\s+de\s+sécurité|connexion\s+suspecte|nouvelle\s+connexion|"
+    r"réinitialisation\s+du\s+mot\s+de\s+passe|virement\s+bancaire|"
+    r"confirmation\s+de\s+paiement|authentification\s+à\s+deux\s+facteurs)\b",
     re.I,
 )
 
@@ -4001,7 +4019,7 @@ def is_security_or_financial_alert(
         else:
             all_doms = {registrable_domain(d) for d in brand_domains if d}
         if dom in all_doms and re.search(
-            r"\b(?:alert|security|login|password|code|iban|payment|transfer|rekening|betaling|sicherheit|zahlung)\b",
+            r"\b(?:alert|security|login|password|code|iban|payment|transfer|rekening|betaling|sicherheit|zahlung|sécurité|connexion|paiement|virement)\b",
             hay,
             re.I,
         ):

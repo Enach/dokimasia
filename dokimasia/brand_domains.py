@@ -128,6 +128,26 @@ def domain_sets(names, domains):
     return result
 
 
+# Multiple display names for a single verified French organization. The domain
+# sets must agree before these aliases can be treated as one owner.
+_OWNER_ALIASES = {
+    "assurance maladie": "ameli",
+    "impots.gouv.fr": "dgfip",
+    "colissimo": "la poste",
+}
+
+
+def owner_identity(name, domains, source):
+    owner = name.casefold()
+    canonical = _OWNER_ALIASES.get(owner)
+    if canonical:
+        canonical_domains = next((values for other, values in source.items()
+                                  if other.casefold() == canonical), ())
+        if set(domains) == set(canonical_domains):
+            return canonical
+    return owner
+
+
 def flatten(domains):
     values = (d for group in domains.values() for d in group) if isinstance(domains, Mapping) else domains
     return tuple(sorted(set(values)))
