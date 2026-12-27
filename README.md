@@ -170,4 +170,18 @@ python3 scripts/replay_false_positives.py
 python3 scripts/replay_gap_suite.py --benchmark
 ```
 
+---
+
+## Thanks
+
+I want to thank Dokimasia’s first two contributors.
+
+Bernd Ziegenhagen, thank you for testing Dokimasia so thoroughly and telling me what it caught and what it got wrong. I couldn’t have brought Dokimasia’s detection and precision to where they are today without your feedback.
+
+[@Enach](https://github.com/Enach), thank you for opening the [first pull request for French support](https://github.com/rvleij/dokimasia/pull/226). I especially appreciate that you went beyond translation and included phishing tactics specific to France.
+
+— Robin Vleij
+
+---
+
 Licensed under **GNU AGPL-3.0-or-later** ([`LICENSE`](LICENSE)).
