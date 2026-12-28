@@ -40,16 +40,16 @@ git fetch origin dev
 git worktree add -b feat/my-change .worktrees/my-change origin/dev
 cd .worktrees/my-change
 
-# Local verification checks
+# Local verification checks (`test_disposable_pg.py` runs all unit + PG tests in parallel;
+# add `--no-pg` for fast non-PG unit runs without Docker)
 ruff check dokimasia scripts tests
-python3 -m unittest discover -s tests -t .
 python3 scripts/test_disposable_pg.py
 python3 scripts/oss_privacy_audit.py --strict-export
 python3 scripts/validate_detection_packs.py --json
-python3 scripts/replay_gap_suite.py --benchmark
+python3 scripts/eval_precision_recall.py --baseline tests/fixtures/eval_baseline_manifest.json
 ```
 
-For scoring, baseline, or triage changes, also run `python3 scripts/replay_false_positives.py` and include paired synthetic multi-turn sequences.
+For scoring, baseline, or triage changes, include paired synthetic multi-turn sequences and update `tests/fixtures/eval_baseline_manifest.json` intentionally when precision improves (`--update-baseline`).
 
 ---
 

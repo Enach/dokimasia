@@ -1,0 +1,116 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main, dev]
+  schedule:
+    # Weekly Monday 05:30 UTC full multi-language security scan.
+    - cron: "30 5 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: codeql-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Detect CodeQL Languages to Analyze
+    runs-on: ubuntu-24.04
+    outputs:
+      python: ${{ steps.filter.outputs.python }}
+      javascript-typescript: ${{ steps.filter.outputs.javascript-typescript }}
+      actions: ${{ steps.filter.outputs.actions }}
+    steps:
+      - name: Checkout repository history for language diff classification
+        if: github.event_name == 'pull_request' && github.base_ref == 'dev'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify changed languages
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import subprocess
+
+          # Always run all 3 languages on main pushes, dev -> main PRs, schedule, and workflow_dispatch.
+          if os.environ.get("EVENT_NAME") != "pull_request" or os.environ.get("BASE_REF") != "dev":
+              print("python=true")
+              print("javascript-typescript=true")
+              print("actions=true")
+              raise SystemExit(0)
+
+          base = os.environ.get("PR_BASE", "").strip()
+          head = os.environ.get("PR_HEAD", "").strip()
+          proc = subprocess.run(
+              ["git", "diff", "--name-only", "--no-renames", f"{base}...{head}"],
+              capture_output=True,
+              text=True,
+              check=False,
+          ) if (base and head) else None
+
+          if proc is None or proc.returncode != 0:
+              print("python=true")
+              print("javascript-typescript=true")
+              print("actions=true")
+              raise SystemExit(0)
+
+          files = [line.strip().removeprefix("./") for line in proc.stdout.splitlines() if line.strip()]
+          has_py = any(f.endswith(".py") or f.startswith("requirements/") for f in files)
+          has_js = any(f.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx")) for f in files)
+          has_actions = any(f.startswith(".github/workflows/") or f.endswith("/action.yml") or f.endswith("/action.yaml") for f in files)
+          print(f"python={'true' if has_py else 'false'}")
+          print(f"javascript-typescript={'true' if has_js else 'false'}")
+          print(f"actions={'true' if has_actions else 'false'}")
+          PY
+
+  analyze:
+    # Keep all 3 matrix jobs active on every PR so required status checks
+    # (`Analyze (python)`, `Analyze (javascript-typescript)`, `Analyze (actions)`)
+    # report success immediately when a language had no changed files on a `dev` PR.
+    name: Analyze (${{ matrix.language }})
+    needs: [changes]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, javascript-typescript, actions]
+    steps:
+      - name: Skip unchanged language on dev PR
+        if: needs.changes.outputs[matrix.language] != 'true'
+        run: echo "No changed files for ${{ matrix.language }} on dev PR; full scan runs on dev -> main and weekly."
+
+      - name: Checkout repository
+        if: needs.changes.outputs[matrix.language] == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        if: needs.changes.outputs[matrix.language] == 'true'
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+
+      - name: Perform CodeQL Analysis
+        if: needs.changes.outputs[matrix.language] == 'true'
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: "/language:${{ matrix.language }}"
+          upload: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'always' || 'never' }}
