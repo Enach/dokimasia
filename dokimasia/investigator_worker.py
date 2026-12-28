@@ -287,6 +287,16 @@ def build_job_payload(
             for h in (ocr_link_hosts if ocr_link_hosts is not None else (signals.get("ocr_link_hosts") or ()))[:10]
             if h
         ],
+        **({"attachment_link_hosts_external": [
+            str(h).strip().lower().rstrip(".")[:120]
+            for h in (signals.get("attachment_link_hosts_external") or ())[:10]
+            if h
+        ]} if signals.get("attachment_link_hosts_external") else {}),
+        **({"attachment_link_hosts_first_party": [
+            str(h).strip().lower().rstrip(".")[:120]
+            for h in (signals.get("attachment_link_hosts_first_party") or ())[:10]
+            if h
+        ]} if signals.get("attachment_link_hosts_first_party") else {}),
         "link_host_enrichment": list(signals.get("link_host_enrichment") or ())[:2],
         "link_mismatch_hosts": [
             str(h).strip().lower().rstrip(".")[:120]
@@ -1552,6 +1562,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             "refs": handoff.adjudication.refs,
             "subject_key_text": handoff.adjudication.subject_key_text,
             "exclude_uid": uid,
+            "uidvalidity": handoff.binding.uidvalidity,
             "exclude_mid": message_id,
             "own_mailbox": mailbox,
             "sent_folder": str(getattr(getattr(cfg, "folders", None), "sent", "") or ""),
