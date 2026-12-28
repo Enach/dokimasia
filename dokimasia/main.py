@@ -1595,6 +1595,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         'verified_apple_relay': pre_model.get('verified_apple_relay') is True,
         **({'thread_pivot': pre_model['thread_pivot']} if isinstance(pre_model.get('thread_pivot'), dict) else {}),
         **({'rspamd': pre_model['rspamd']} if isinstance(pre_model.get('rspamd'), dict) else {}),
+        **({'sender_domain_posture': pre_model['sender_domain_posture']} if isinstance(pre_model.get('sender_domain_posture'), dict) else {}),
     }
     if contact['first_contact'] and contact['kind'] == 'A' and decision.action == 'none':
         evidence['contact_assessment']['note'] = 'eerste contact, geen verder signaal'

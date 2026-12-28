@@ -31,7 +31,7 @@ Dokimasia ships reproducible offline replay suites (`scripts/replay_false_positi
 | **Multi-mailbox policy & IMAP safety probes** | **8 / 8** preset probes passed<br>**14 / 14** mailbox safety checks passed | Adaptation across personal, billing, and support mailboxes; zero `\Seen` or human-flag mutations |
 | **Attack & benign gap suite** (28 cases) | **20 / 20** attacks caught (**100%**)<br>**0 / 8** benign false alarms | QR/OCR lookalikes, Office remote templates, abused SaaS links, callback phishing, dormant threads, email bombing |
 | **Multi-turn conversation-pivot replay** (5 paired sequences, 17 turns) | **7 / 7** first risky turns caught<br>**0 / 7** missed harmful · **0 / 7** benign false alarms | Benign relationship buildup that later pivots to BEC, credential theft, or scam vs. routine continuation (with and without history) |
-| **Automated test suite** | **3,200+** unit & **3,300** PostgreSQL 17 integration tests | Includes a 2,304-case deterministic lowering contract matrix and real non-superuser DB role isolation tests |
+| **Automated test suite** | **3,370+** unit & PostgreSQL 17 integration tests | Includes a 2,304-case deterministic lowering contract matrix and real non-superuser DB role isolation tests |
 
 *Note: Offline replay suites use synthetic fixtures with fixed model opinions to prevent regressions and cannot by themselves establish live field rates across every real mailbox.*
 
@@ -169,5 +169,19 @@ python3 scripts/test_disposable_pg.py
 python3 scripts/replay_false_positives.py
 python3 scripts/replay_gap_suite.py --benchmark
 ```
+
+---
+
+## Thanks
+
+I want to thank Dokimasia’s first two contributors.
+
+Bernd Ziegenhagen, thank you for testing Dokimasia so thoroughly and telling me what it caught and what it got wrong. I couldn’t have brought Dokimasia’s detection and precision to where they are today without your feedback.
+
+[@Enach](https://github.com/Enach), thank you for opening the [first pull request for French support](https://github.com/rvleij/dokimasia/pull/226). I especially appreciate that you went beyond translation and included phishing tactics specific to France.
+
+— Robin Vleij
+
+---
 
 Licensed under **GNU AGPL-3.0-or-later** ([`LICENSE`](LICENSE)).

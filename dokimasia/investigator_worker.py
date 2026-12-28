@@ -432,6 +432,19 @@ def build_job_payload(
         )
         if pre_rsp is not None:
             safe_pre_model["rspamd"] = pre_rsp
+        raw_posture = (
+            pre_model.get("sender_domain_posture")
+            if isinstance(pre_model.get("sender_domain_posture"), dict)
+            else signals.get("sender_domain_posture")
+        )
+        pre_posture = round_handoff.compact_sender_domain_posture(raw_posture)
+        if pre_posture is not None:
+            safe_pre_model["sender_domain_posture"] = pre_posture
+            safe_sig["sender_domain_posture"] = pre_posture
+    else:
+        sig_posture = round_handoff.compact_sender_domain_posture(signals.get("sender_domain_posture"))
+        if sig_posture is not None:
+            safe_sig["sender_domain_posture"] = sig_posture
     out = {
         "version": evidence.VERSION,
         "investigation_evidence": snapshot,

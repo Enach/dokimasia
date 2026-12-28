@@ -1129,6 +1129,134 @@ class Wave3ReviewHardeningRegressionTests(unittest.TestCase):
         self.assertIn("other-reply.com", ops["by_domain"])
         self.assertEqual(ops["by_domain"]["other-reply.com"]["count"], 1)
 
+    def test_b1_sender_domain_posture_survives_build_job_payload_to_worker_investigation(self) -> None:
+        from types import SimpleNamespace
+        from dokimasia import config, investigator_worker
+
+        raw_posture = {
+            "eligible": True,
+            "domain": "queued-aged-reused.com",
+            "cached": True,
+            "rdap": {"status": "registered_no_age", "age_days": None, "young": False},
+            "ct": {"ct_status": "ok", "ct_age_days": 4, "ct_young": True},
+            "dns": {
+                "has_mx": True, "has_spf": True, "spf_policy": "hardfail",
+                "has_dmarc": True, "dmarc_policy": "reject", "has_bimi": False,
+            },
+            "rdap_young": False,
+            "ct_young": True,
+            "timed_out": False,
+        }
+        facts = {
+            "from_addr": "billing@queued-aged-reused.com",
+            "from_domain": "queued-aged-reused.com",
+            "registrable_domain": "queued-aged-reused.com",
+        }
+        sig = {
+            "signal_codes": ["new_sender"],
+            "soft": ["new_sender"],
+            "floor": "review",
+            "sender_domain_posture": raw_posture,
+        }
+        pre_model = round_handoff.capture_pre_model_snapshot(
+            facts=facts,
+            signals=sig,
+            sender_domain_posture=raw_posture,
+        )
+        verdict_obj = SimpleNamespace(
+            verdict="review",
+            confidence=0.8,
+            category="bill",
+            asks_for={"payment": True},
+            bill=None,
+            reasons=["new_sender"],
+        )
+        decision_obj = SimpleNamespace(level=1, action="flag_only", reasons=["new_sender"])
+        payload = investigator_worker.build_job_payload(
+            facts=facts,
+            auth={"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+            signals=sig,
+            verdict=verdict_obj,
+            decision=decision_obj,
+            pre_model=pre_model,
+        )
+        # Round-1 posture MUST survive build_job_payload serialization in both pre_model and signals!
+        self.assertIn("sender_domain_posture", payload.get("pre_model") or {})
+        self.assertTrue(payload["pre_model"]["sender_domain_posture"]["ct"]["ct_young"])
+        self.assertIn("sender_domain_posture", payload.get("signals") or {})
+
+        # Verify load_handoff + IndependentModelView surface it in dossier
+        handoff = round_handoff.load_handoff(
+            payload,
+            mailbox="alice@example.org",
+            uidvalidity=1,
+            uid=10,
+            message_id="<q1@queued-aged-reused.com>",
+        )
+        view = round_handoff.build_independent_model_view(
+            facts=handoff.adjudication.facts,
+            auth=handoff.adjudication.auth,
+            signals=handoff.adjudication.signals,
+            pre_model=payload.get("pre_model"),
+        )
+        self.assertIn("sender_domain_posture", view.dossier)
+        self.assertTrue(view.dossier["sender_domain_posture"]["ct"]["ct_young"])
+
+        # End-to-end run_investigation using the queued payload MUST block clearance on ct_young_with_ask
+        # without calling get_passive_domain_intel, and preserve rdap:/ct: refs in known_refs!
+        cfg = SimpleNamespace(
+            imap=config.ImapCfg(
+                host="imap.example.org", port=993, mailbox="alice@example.org",
+                password="test", authserv_id="mx.example.org",
+            ),
+            llm=config.LlmCfg(
+                base_url="http://127.0.0.1:9999/v1", model="test-model",
+                key_env="LLM_KEY", timeout=5, max_body_chars=24000,
+            ),
+            investigator_llm=config.InvestigatorLlmCfg(
+                max_steps=4, wall_clock_s=10.0, max_body_chars=48000,
+            ),
+            folders=config.FoldersCfg(review="AI Quarantine", sent="Sent", archive="Archive"),
+            actions=config.ActionsCfg(mode="flag_only", flag_review=True),
+            limits=config.LimitsCfg(max_links=25),
+            mailbox_profile=config.MailboxProfileCfg(),
+        )
+        calls = iter([
+            {"action": "call_tool", "tool": "get_baselines_and_payments", "args": {}},
+            {
+                "action": "final",
+                "verdict": "safe",
+                "confidence": 0.95,
+                "pivot_detected": False,
+                "solicitation_verified": False,
+                "iban_context_logical": False,
+                "summary": "Safe claim despite queued CT young cert.",
+                "reasoning": ["Checked baselines."],
+                "evidence_refs": ["rdap:queued-aged-reused.com", "ct:queued-aged-reused.com"],
+            },
+        ])
+        res = investigator.run_investigation(
+            cfg=cfg,
+            store=None,
+            box=None,
+            mailbox="alice@example.org",
+            facts=handoff.adjudication.facts,
+            auth=handoff.adjudication.auth,
+            signals=handoff.adjudication.signals,
+            verdict_obj=verdict_obj,
+            decision=decision_obj,
+            body="Please pay invoice 456.",
+            body_full="Please pay invoice 456.",
+            body_chars_total=23,
+            rdap_young=handoff.adjudication.rdap_young,
+            message_context={"pre_model": payload.get("pre_model")},
+            transport=lambda _m, _c: next(calls),
+        )
+        self.assertEqual(res["contract"]["outcome"], "keep_human")
+        self.assertEqual(res["contract"]["reason"], "ct_young_with_ask")
+        self.assertIn("rdap:queued-aged-reused.com", res["evidence_refs"])
+        self.assertIn("ct:queued-aged-reused.com", res["evidence_refs"])
+
 
 if __name__ == "__main__":
     unittest.main()

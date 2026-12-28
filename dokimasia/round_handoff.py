@@ -366,7 +366,7 @@ def neutral_review_focus(gate_reasons: Any) -> list[str]:
 
 def compact_sender_domain_posture(posture: Any) -> dict[str, Any] | None:
     """Compact deterministic Round-1 RDAP/DNS/CT posture retaining distinct RDAP vs CT findings."""
-    if not isinstance(posture, dict) or not posture.get("eligible"):
+    if not isinstance(posture, dict) or posture.get("eligible") is False:
         return None
     dom = _clean_str(posture.get("domain") or "", 160).lower()
     if not dom:

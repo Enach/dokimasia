@@ -47,8 +47,8 @@ safety and multi-mailbox adaptation:
 ## Shared mailbox provider checks
 
 Run `python3 tests/test_provider_replay.py --compare ../previous` from the newer
-tree. This additional 100-message synthetic comparison isolates the curated
-brand and personal vendor checks, then runs both together. It compares 26
+tree. This additional 109-message synthetic comparison isolates the curated
+brand and personal vendor checks, then runs both together. It compares 35
 benign, 45 harmful and 29 ambiguous messages, including first risky turns
 with and without history. Both trees use the same fixtures, fixed model
 answers and simulated thread history. The comparison fails on unexpected
@@ -71,6 +71,15 @@ change to a harmful or ambiguous case. The comparator rejects unexpected
 changes to verdicts, reasons, mailbox actions and evidence. The PostgreSQL
 integration tests separately exercise ownership, the alert, the requested
 action and actual writer operations against an offline mailbox.
+
+## Offline replay manifest comparator
+
+Run `python3 scripts/compare_replay_manifests.py /tmp/before.json /tmp/after.json`
+to compare two local JSON or CSV replay manifests keyed by `(suite, case_id)`.
+It fails nonzero on swapped move/flag outcomes (even when aggregate totals match),
+lost warnings, missing or duplicate case IDs, changed or dropped input fingerprints,
+relabeled classes, deferred clearances, or unverified moves — without reading or
+emitting raw mail, addresses, or domains.
 
 ## Extending the corpus
 

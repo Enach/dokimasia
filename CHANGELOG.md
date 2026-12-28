@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 [Release notes](docs/releases/v2026.12.23.md) · [Upgrade guide](docs/updating.md)
 
-Standard in-place upgrade from `v2026.12.20` through `v2026.12.22` (Docker Compose >= 2.24.0; no new SQL migrations or Compose schema changes). Includes 5 pull requests (linked in the release notes).
+Standard in-place upgrade from `v2026.12.20` through `v2026.12.22` (Docker Compose >= 2.24.0; no new SQL migrations or Compose schema changes). Includes 6 pull requests (linked in the release notes).
 
 ### Two-Round Architecture & Prompt Calibration
 
@@ -19,8 +19,8 @@ Standard in-place upgrade from `v2026.12.20` through `v2026.12.22` (Docker Compo
 
 ### Full-Body Coverage & Inspection Safety
 
-- **Expanded configurable body budgets (`24,000` / `48,000` chars) & `read_message_segment`:** Raised defaults to `24,000` characters for `[llm].max_body_chars` and `48,000` characters for `[investigator_llm].max_body_chars` against a `131,072`-character deterministic scan ceiling. Messages exceeding the Stage-1 limit are explicitly flagged `body_truncated_phase1` (`inspection_incomplete`) and routed to Stage 2, where the new read-only `read_message_segment` tool fetches remaining body ranges; clearance requires full contiguous `[0, total_chars)` coverage and never resolves deterministic truncation.
-- **Fail-closed review lifecycle & authenticated bulk-header suppression:** Preserved `body_truncated_phase1` through hold-alert expiry and fallback paths, and restricted bulk-header suppression (`List-Unsubscribe` / `Precedence: bulk`) to messages with verified `SPF=pass`, `DKIM=pass`, or `DMARC=pass`.
+- **Expanded configurable body budgets (`24,000` / `48,000` chars) & `read_email_body_segment`:** Raised defaults to `24,000` characters for `[llm].max_body_chars` and `48,000` characters for `[investigator_llm].max_body_chars` (preserving any explicitly configured `[llm].max_body_chars` when `[investigator_llm].max_body_chars` is omitted) against a `131,072`-character deterministic scan ceiling. Messages exceeding the Stage-1 limit are explicitly flagged `body_truncated_phase1` (`inspection_incomplete`) and routed to Stage 2, where the new read-only `read_email_body_segment` tool fetches remaining body ranges; clearance requires full contiguous `[0, total_chars)` coverage and never resolves deterministic truncation.
+- **Fail-closed review lifecycle & authenticated bulk-header suppression:** Preserved `body_truncated_phase1` through hold-alert expiry and fallback paths, and restricted bulk-header suppression (`List-Unsubscribe` / `Precedence: bulk`) to messages with verified `DMARC=pass` (or validated local submission / local MTA injection).
 
 ### Grounded Context, Contextual Signals & Website IBAN Proof
 

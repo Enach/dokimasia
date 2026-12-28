@@ -33,8 +33,10 @@ model = "gpt-4o-mini"
 key_env = "OPENAI_API_KEY"
 timeout = 45
 # Stage-1 body character budget (default 24000; lower for small-context local models or tighter token budgets).
-# Messages exceeding this limit are flagged body_truncated_phase1 (fail-closed) and routed to Stage 2.
-max_body_chars = 24000
+# Leave commented out to use defaults (24000 Stage 1 / 48000 Stage 2); setting [llm].max_body_chars explicitly
+# also caps [investigator_llm] unless overridden there. Messages exceeding [llm].max_body_chars set
+# body_truncated_phase1 (fail-closed) and route to Stage 2.
+# max_body_chars = 24000
 # Set max_tokens = 0 to omit the cap (recommended for reasoning models whose thinking tokens count against completion_tokens).
 max_tokens = 2000
 # Optional reasoning effort for frontier or hybrid reasoning models: "" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
@@ -49,7 +51,7 @@ max_tokens = 2000
 # [investigator_llm]
 # model = "glm-5.4"
 # timeout = 180
-# max_body_chars = 48000 # Stage-2 initial body budget; remaining body tails are fetched via read_message_segment
+# max_body_chars = 48000 # Stage-2 initial body budget (default 48000 if unset in both sections); tails fetched via read_email_body_segment
 # max_tokens = 0
 # reasoning_effort = "high"
 # temperature = "omit"

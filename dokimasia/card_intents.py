@@ -1204,6 +1204,10 @@ def _deep_investigate(
             pre_model["rspamd"] = round_handoff.compact_rspamd(
                 stored_pre["rspamd"], caught=bool(sig.get("rspamd_caught"))
             )
+        if isinstance(stored_pre.get("sender_domain_posture"), dict):
+            stored_posture = round_handoff.compact_sender_domain_posture(stored_pre["sender_domain_posture"])
+            if stored_posture is not None:
+                pre_model["sender_domain_posture"] = stored_posture
     else:
         pre_model = fresh_pre
     import inspect as _inspect
