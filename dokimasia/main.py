@@ -24,7 +24,7 @@ from . import decision_trace as trace, intake_trace
 from . import fp_domains
 from . import instance as _instance
 from . import investigator as investigator_mod
-from . import investigation_evidence, investigator_worker
+from . import investigation_evidence, investigator_worker, round_handoff
 from . import signals as sigmod
 from .config import (
     Config, KNOWN_QUARANTINE_FOLDERS, effective_investigator_llm, load_config, share_pdf_text_enabled,
@@ -434,7 +434,11 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             thread_hist = []
             trace.check("thread_history", "skipped", "history_unavailable", level=thread_level)
     with telemetry.span("body"):
-        body_info = features.body_analysis(msg, cfg.llm.max_body_chars)
+        body_info = features.body_analysis(
+            msg,
+            cfg.llm.max_body_chars,
+            scan_chars=features.DETERMINISTIC_BODY_SCAN_CHARS,
+        )
     body = body_info["text"]
     from . import attachment_text
     empty_att_findings = {
@@ -637,7 +641,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             thread_pivot=thread_pivot,
             trusted_link_hosts=[h for s, h in trusted_link_hosts if s == domain],
             sender_domain=domain,
-            is_bulk=bool(features.bulk_reason(msg)),
+            is_bulk=bool(features.bulk_reason(msg) and features.bulk_suppression_authenticated(auth)),
         )
     sender_known_links = (style_drift or {}).get("known_link_domains")
     domain_known_links = (domain_style or {}).get("known_link_domains")
@@ -729,8 +733,12 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     shared = store.campaign_metadata(facts['from_domain'], coarse_shape(msg),
                                      message_id, now=arrival_time)
     from .decision_explanation import add_raise, risk_snapshot
+    r1_sender_posture = None
+
     def add_context(sig):
         sig["trusted_bill"] = investigation_evidence.configured_bill_sender(cfg, facts["from_addr"])
+        if isinstance(r1_sender_posture, dict) and r1_sender_posture.get("eligible"):
+            sig["sender_domain_posture"] = r1_sender_posture
         sig['hits'].extend(anomaly['hits'])
         prior_floor = sig['floor']
         if anomaly['floor'] == 'review' and sig['floor'] == 'safe':
@@ -818,15 +826,16 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     # Office links, encrypted PDFs, active_content already escalated, and >8 inline
     # images) remain in attachment_coverage without blocking learning or auto-clearing.
     inspection = set()
-    if features.message_soft_limits():
+    body_truncated_p1 = bool(body_info.get("body_truncated"))
+    body_det_truncated = bool(body_info.get("deterministic_truncated"))
+    body_chars_total = body_info.get("body_chars_total")
+    body_omitted_parts = list(body_info.get("omitted_parts") or ())
+    if features.message_soft_limits() or body_det_truncated:
         inspection.add('inspection_limit')
         trace.check("body_coverage", "insufficient_evidence", "inspection_incomplete")
-    elif trace.enabled() and type(cfg.llm.max_body_chars) is int:
-        # The extractor returns a bounded slice, not proof that the full body
-        # was decoded. A slice ending exactly at the budget might be truncated.
-        bounded = max(len(body_info[key]) for key in ("plain", "html", "text")) >= cfg.llm.max_body_chars
-        trace.check("body_coverage", "insufficient_evidence" if bounded else "no_match",
-                    "body_limit_reached" if bounded else "no_limit_reported")
+    elif trace.enabled():
+        trace.check("body_coverage", "insufficient_evidence" if body_truncated_p1 else "no_match",
+                    "body_limit_reached" if body_truncated_p1 else "no_limit_reported")
     for gap in gaps:
         st = gap.get('status')
         if st == 'disabled':
@@ -837,6 +846,37 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     'extractor_unavailable', 'invalid_request'}:
             inspection.add('inspection_attachment')
     telemetry.checkpoint()
+    if (
+        is_cold_pre
+        and domain
+        and not facts.get("freemail")
+        and not baseline_mod.is_shared_mailbox_domain(domain)
+        and not sig.get("own_auth")
+        and not auth.get("local_submission")
+        and not auth.get("local_mta_injected")
+        and not catchup
+        and isinstance(store, Store)
+        and getattr(store, "dsn", None)
+    ):
+        try:
+            from . import passive_intel as _pi_r1
+            r1_sender_posture = _pi_r1.lookup_sender_age_posture_r1(
+                store,
+                domain,
+                live_budget_s=2.0,
+                allow_live=not dry_run,
+            )
+            if isinstance(r1_sender_posture, dict) and r1_sender_posture.get("eligible"):
+                sig["sender_domain_posture"] = r1_sender_posture
+        except Exception as exc:
+            log.debug("round1 sender_domain_posture lookup skipped: %s", type(exc).__name__)
+    pre_model = round_handoff.capture_pre_model_snapshot(
+        facts=facts,
+        signals=sig,
+        thread_pivot=thread_pivot,
+        msg=msg,
+        sender_domain_posture=r1_sender_posture,
+    )
     with telemetry.span("llm") as step:
         try:
             verdict = classify.call(cfg.llm, prompt, api_key)
@@ -1112,20 +1152,46 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             mailbox_profile=getattr(cfg, "mailbox_profile", None),
         )
 
+    sig["learned_spam"] = learned_spam
+    if body_truncated_p1:
+        sig["body_truncated_phase1"] = True
+    if body_det_truncated:
+        sig["body_deterministic_truncated"] = True
+    if body_chars_total is not None:
+        sig["body_chars_total"] = body_chars_total
+    if body_omitted_parts:
+        sig["body_omitted_parts"] = body_omitted_parts
+    p1_incomplete_reasons: list[str] = []
+    if "inspection_limit" in inspection:
+        p1_incomplete_reasons.append("soft_limit")
+    if "inspection_attachment" in inspection:
+        p1_incomplete_reasons.append("attachment_gap")
+    if "inspection_model" in inspection:
+        p1_incomplete_reasons.append("model_invalid")
+    if links_truncated:
+        p1_incomplete_reasons.append("links_truncated")
+    if sig.get("link_occurrences_incomplete"):
+        p1_incomplete_reasons.append("link_occurrences_truncated")
+    if body_det_truncated:
+        p1_incomplete_reasons.append("body_truncated_deterministic")
+    sig["inspection_incomplete"] = bool(p1_incomplete_reasons)
+    if p1_incomplete_reasons:
+        sig["inspection_incomplete_reasons"] = p1_incomplete_reasons
+
     gate_available = isinstance(store, Store)
     gate_enabled = gate_available and _investigator_harness_enabled()
     if gate_available:
         trace.context(investigator=gate_enabled)
-    if gate_enabled:
-        _from_addr_lc = str(facts.get('from_addr') or '').strip().lower()
-        _trusted_lc = {str(a).strip().lower() for a in (cfg.trusted_senders or ()) if str(a).strip()}
-        _inv_human_trusted = bool(
-            baseline_mod.human_trusted(
-                (relation or {}).get('kind'),
-                (relation or {}).get('kind_source'),
-            )
-            or (_from_addr_lc and _from_addr_lc in _trusted_lc)
+    _from_addr_lc = str(facts.get('from_addr') or '').strip().lower()
+    _trusted_lc = {str(a).strip().lower() for a in (cfg.trusted_senders or ()) if str(a).strip()}
+    _inv_human_trusted = bool(
+        baseline_mod.human_trusted(
+            (relation or {}).get('kind'),
+            (relation or {}).get('kind_source'),
         )
+        or (_from_addr_lc and _from_addr_lc in _trusted_lc)
+    )
+    if gate_enabled:
         inv_gate = evaluate_gate(sig)
         if inv_gate.get('investigate'):
             review_reason = "gate_triggered"
@@ -1135,10 +1201,14 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             review_reason = "no_gate_matched"
             trace.check("review_gate", "no_match", review_reason)
     else:
+        # Evaluate Doubt Gate even when Investigator is disabled so required level-0
+        # reviews fail closed to visible human review instead of silently exiting clean.
+        inv_gate = evaluate_gate(sig) if gate_available else None
         review_reason = "investigator_disabled" if gate_available else "gate_unavailable"
         trace.check("review_gate", "skipped", review_reason)
     hold_phase1 = bool(
-        'inspection_model' not in inspection
+        gate_enabled
+        and 'inspection_model' not in inspection
         and investigator_wake is not None
         and inv_uv > 0
         and inv_gate
@@ -1201,52 +1271,9 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             and (decision.level or investigated or (inv_gate or {}).get("investigate"))
             and hasattr(store, "shape_link_history")):
         history = store.shape_link_history(facts["from_addr"], message_id)
-    sig["learned_spam"] = learned_spam
-    p1_incomplete_reasons: list[str] = []
-    if "inspection_limit" in inspection:
-        p1_incomplete_reasons.append("soft_limit")
-    if "inspection_attachment" in inspection:
-        p1_incomplete_reasons.append("attachment_gap")
-    if "inspection_model" in inspection:
-        p1_incomplete_reasons.append("model_invalid")
-    if links_truncated:
-        p1_incomplete_reasons.append("links_truncated")
-    if sig.get("link_occurrences_incomplete"):
-        p1_incomplete_reasons.append("link_occurrences_truncated")
-    sig["inspection_incomplete"] = bool(p1_incomplete_reasons)
-    if p1_incomplete_reasons:
-        sig["inspection_incomplete_reasons"] = p1_incomplete_reasons
     if not investigated:
         telemetry.event("flag_investigation", "skipped", 0, held=hold_phase1)
     if investigated:
-        imap_ctx = None
-        if (_imap_context_enabled() and _second_opinion_ai_enabled()
-                and box is not None and getattr(box, 'conn', None) is not None):
-            from . import imap_context as _imap_ctx
-            try:
-                from . import i18n as _i18n
-                with telemetry.span("imap_context"):
-                    imap_ctx = _imap_ctx.gather_doubt_context(
-                        box,
-                        msg=msg,
-                        facts=facts,
-                        refs=refs,
-                        subject_key_text=subj_key,
-                        exclude_uid=uid,
-                        exclude_mid=message_id,
-                        claimed_org=verdict.claimed_org,
-                        auth=sig['auth'],
-                        enable_full_body=_imap_full_body_enabled(),
-                        lang=_i18n.active_language(),
-                    )
-                if imap_ctx and imap_ctx.get('inspection_limit'):
-                    inspection.add('inspection_limit')
-            except _imap_ctx.ImapRestoreError:
-                raise
-            except Exception as exc:
-                log.warning('imap doubt context unavailable: %s', type(exc).__name__)
-                imap_ctx = None
-
         def no_other_floor():
             other = recheck("alternative", "alternative_only", benign_shape=True)
             clear = (not indicators and not learned_spam and other['floor'] == 'safe' and not other['hard']
@@ -1254,31 +1281,6 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             trace.check("independent_floor", "no_match" if clear else "triggered",
                         "no_other_floor" if clear else "independent_warning", floor=other["floor"])
             return clear
-
-        def ai_reviewer(cur_report):
-            so_llm = effective_investigator_llm(cfg)
-            so_prompt = classify.build_second_opinion_prompt(
-                facts=facts, auth=sig['auth'], sig=sig, verdict=verdict,
-                relation=relation, payment=payment, vt=vt,
-                raises=cur_report.get('raises'), body=body, links=links,
-                attachments=attachments, max_body_chars=so_llm.max_body_chars,
-                rspamd_threshold=cfg.rspamd.review_score,
-                domain_relation=domain_relation,
-                thread_history=thread_hist,
-                tactics=tactic_matches,
-                infra_drift=infra_drift,
-                style_drift=style_drift,
-                thread_pivot=thread_pivot,
-                composite_drift=composite_drift,
-                imap_context=imap_ctx,
-            )
-            so_key = api_key
-            if so_llm.key_env and so_llm.key_env != cfg.llm.key_env:
-                try:
-                    so_key = classify.api_key_from_env(so_llm.key_env)
-                except classify.ClassifierError:
-                    return {"error": "missing_api_key"}
-            return classify.second_opinion(so_llm, so_prompt, so_key)
 
         pre_bill_warning = None
         if decision.bill:
@@ -1290,8 +1292,10 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     pre_bill_warning = 'amount_outlier'
         try:
             with telemetry.span("flag_investigation") as step:
-                second_opinion = _second_opinion_ai_enabled()
-                trace.context(second_opinion=second_opinion)
+                # Legacy inline second-opinion LLM is retired (_second_opinion_ai_enabled() == False);
+                # deterministic inline DNS/RDAP young-domain escalation, lowering proofs, and fallback
+                # evidence remain active when background Stage-2 investigation is unavailable.
+                trace.context(second_opinion=False)
                 report, proof = investigation.investigate(
                     store, uid=uid, validity=validity, msg=msg, facts=facts, sig=sig,
                     decision=decision, verdict=verdict, relation=relation, payment=payment,
@@ -1299,11 +1303,11 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     attachments=attachments or any(p.get_content_disposition() == 'attachment' for p in msg.walk()),
                     verify_floor=no_other_floor, authserv=cfg.imap.authserv_id, own_domain=own_domain(cfg),
                     allow_dns=not (learned_spam or indicators),
-                    ai_reviewer=(ai_reviewer if second_opinion else None),
+                    ai_reviewer=None,
                     pub_intel=pub_intel, learned_spam=learned_spam,
                     domain_relation=domain_relation,
                     brand_verified=brand_verified, bill_warning=pre_bill_warning,
-                    imap_context=imap_ctx, link_history=history, current_links=all_links)
+                    imap_context=None, link_history=history, current_links=all_links)
                 step.finish("partial" if report.get("ai_review_error") else "ok",
                             escalated=bool(report.get("ai_escalated")))
             report['completed'] = True
@@ -1585,6 +1589,14 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             'participant_shift': False,
         }
     evidence['contact_assessment'] = contact
+    evidence['pre_model'] = {
+        'signal_codes': list(pre_model.get('signal_codes') or ()),
+        'hits': list(pre_model.get('hits') or ()),
+        'verified_apple_relay': pre_model.get('verified_apple_relay') is True,
+        **({'thread_pivot': pre_model['thread_pivot']} if isinstance(pre_model.get('thread_pivot'), dict) else {}),
+        **({'rspamd': pre_model['rspamd']} if isinstance(pre_model.get('rspamd'), dict) else {}),
+        **({'sender_domain_posture': pre_model['sender_domain_posture']} if isinstance(pre_model.get('sender_domain_posture'), dict) else {}),
+    }
     if contact['first_contact'] and contact['kind'] == 'A' and decision.action == 'none':
         evidence['contact_assessment']['note'] = 'eerste contact, geen verder signaal'
     evidence['model_contact'] = dict(asks_for=verdict.asks_for, novelty_only=verdict.novelty_only,
@@ -1642,7 +1654,10 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
 
     flood_suppress_push = False
     with _decision_transaction(store, payment, body):
-        if isinstance(store, Store) and (pilot or decision.bill or decision.alert):
+        if isinstance(store, Store) and getattr(store, "dsn", None) and (
+            pilot or decision.bill or decision.alert
+            or (inv_gate and inv_gate.get('required_investigation'))
+        ):
             # The portal takes the sender lock before the source row lock.
             with store.db.cursor() as cur:
                 from .decisions import _same_sender_lock
@@ -1727,17 +1742,21 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         inv_job_id = None
         if inv_gate and inv_gate.get('investigate'):
             evidence['investigator_gate'] = dict(inv_gate, hold_active=hold_phase1)
-            if inv_uv <= 0:
+            if gate_enabled and inv_uv <= 0:
                 review_reason = "queue_unavailable"
                 telemetry.event("enqueue", "unavailable", 0, queued=False, gates=pipeline_metrics.gate_codes(inv_gate))
-            if inv_uv > 0:
+            if gate_enabled and inv_uv > 0:
                 inv_payload = investigator_worker.build_job_payload(
                     facts=facts, auth=sig['auth'], signals=inv_sig, verdict=verdict,
                     decision=decision, links=all_links, attachments=attachments,
                     payment=payment, relation=relation, domain_relation=domain_relation,
                     identity_ctx=identity_ctx, thread_pivot=thread_pivot,
                     style_drift=style_drift, infra_drift=infra_drift,
-                    pub_intel=pub_intel, rdap_young=bool(report and report.get('rdap_young')),
+                    pub_intel=pub_intel,
+                    rdap_young=bool(
+                        (report and report.get('rdap_young'))
+                        or (isinstance(r1_sender_posture, dict) and r1_sender_posture.get('rdap_young'))
+                    ),
                     brand_verified=brand_verified,
                     bill_warning=evidence.get("bill_warning_code"),
                     evidence_snapshot=snapshot, delivery_sha256=delivery_digest,
@@ -1754,6 +1773,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     max_links=cfg.limits.max_links,
                     mailbox_profile=getattr(cfg, "mailbox_profile", None),
                     required_investigation=bool(inv_gate.get('required_investigation')),
+                    pre_model=pre_model,
                 )
                 inv_payload['raw_sha256'] = raw_sha256
                 if inspection - {'inspection_disabled'}:
@@ -1792,20 +1812,13 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         unscheduled_required_investigation = bool(
             inv_job_id is None and inv_gate and inv_gate.get('required_investigation')
         )
-        queue_rejected_required = bool(
-            inv_uv > 0 and unscheduled_required_investigation
-        )
-        # Fail-closed when a required level-0 investigation is rejected by the DB queue (or
-        # cannot enqueue for an unanchored/changed IBAN): escalate to level-1 human review
-        # so the message is never silently cleared or stamped Checked.
+        # Fail-closed whenever a required level-0 investigation cannot be durably scheduled
+        # (worker disabled, missing UIDVALIDITY, queue unavailable/rejected, or unconfirmed
+        # duplicate insert): escalate to level-1 human review so the message is never silently
+        # cleared, learned, or stamped Checked. Stronger actions remain untouched.
         required_fail_closed_level0 = bool(
             decision.level == 0
             and unscheduled_required_investigation
-            and (
-                queue_rejected_required
-                or "unanchored_or_changed_iban" in (inv_gate.get('reasons') or ())
-                or "payment_anchor_changed" in (inv_gate.get('reasons') or ())
-            )
         )
         if required_fail_closed_level0:
             fail_reasons = list(decision.reasons) + [
@@ -1896,7 +1909,9 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         if flood_suppress_push:
             evidence['flood_suppressed_push'] = True
         store.record_decision_evidence(uid, evidence)
-        lowered = lowered_inline
+        lowered = False if required_fail_closed_level0 else lowered_inline
+        if required_fail_closed_level0 and report and report.get('outcome') == 'verlaagd':
+            report = None
         held_ok = bool(hold_phase1 and inv_job_id is not None and not bill_warning)
         send_notice = False if (held_ok or flood_suppress_push) else bool(
             bill_warning or (decision.alert and (report or cfg.actions.mode != 'dark' or blocked_alert))
@@ -2344,6 +2359,7 @@ def _enqueue_human_investigation(
     ocr_has_text=False,
     max_links: int | None = None,
     mailbox_profile=None,
+    pre_model=None,
 ):
     payload = investigator_worker.build_job_payload(
         facts=facts, auth=auth, signals=signals_dict, verdict=verdict,
@@ -2357,6 +2373,7 @@ def _enqueue_human_investigation(
         source_folder=source_folder,
         max_links=max_links,
         mailbox_profile=mailbox_profile,
+        pre_model=pre_model,
     )
     return investigator_worker.enqueue_job(
         store,

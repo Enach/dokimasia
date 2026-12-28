@@ -36,7 +36,7 @@ from typing import Any
 
 from psycopg2.extras import Json, RealDictCursor
 
-from . import actions, attachment_channel, bills, clawback, decision_trace, features, imap_context, investigator, pipeline_metrics, policy, telemetry
+from . import actions, attachment_channel, bills, clawback, decision_trace, features, imap_context, investigator, pipeline_metrics, policy, round_handoff, telemetry
 from . import investigation_evidence as evidence
 from .classify import Verdict
 from .imap_client import Mailbox
@@ -152,6 +152,7 @@ def build_job_payload(
     max_links: int | None = None,
     mailbox_profile: Any = None,
     required_investigation: bool = False,
+    pre_model: dict | None = None,
 ) -> dict[str, Any]:
     """Build a sanitized, zero-raw-body JSON snapshot of Phase-1 facts for PG storage."""
     pay = payment or {}
@@ -247,6 +248,23 @@ def build_job_payload(
         "signal_codes": list(signals.get("signal_codes") or ())[:20],
         "raises": list(signals.get("raises") or ())[:12],
         "bulk": bool(signals.get("bulk")),
+        **({"trusted_bulk": bool(signals.get("trusted_bulk"))} if "trusted_bulk" in signals else {}),
+        **({"body_truncated_phase1": True} if signals.get("body_truncated_phase1") else {}),
+        **({"body_deterministic_truncated": True} if signals.get("body_deterministic_truncated") else {}),
+        **(
+            {"body_chars_total": int(signals["body_chars_total"])}
+            if type(signals.get("body_chars_total")) is int and signals["body_chars_total"] >= 0
+            else {}
+        ),
+        **(
+            {"body_omitted_parts": [
+                str(p).strip().lower()[:48]
+                for p in (signals.get("body_omitted_parts") or ())[:8]
+                if str(p).strip()
+            ]}
+            if signals.get("body_omitted_parts")
+            else {}
+        ),
         **(
             {"bulk_esp_header": True}
             if (
@@ -269,6 +287,16 @@ def build_job_payload(
             for h in (ocr_link_hosts if ocr_link_hosts is not None else (signals.get("ocr_link_hosts") or ()))[:10]
             if h
         ],
+        **({"attachment_link_hosts_external": [
+            str(h).strip().lower().rstrip(".")[:120]
+            for h in (signals.get("attachment_link_hosts_external") or ())[:10]
+            if h
+        ]} if signals.get("attachment_link_hosts_external") else {}),
+        **({"attachment_link_hosts_first_party": [
+            str(h).strip().lower().rstrip(".")[:120]
+            for h in (signals.get("attachment_link_hosts_first_party") or ())[:10]
+            if h
+        ]} if signals.get("attachment_link_hosts_first_party") else {}),
         "link_host_enrichment": list(signals.get("link_host_enrichment") or ())[:2],
         "link_mismatch_hosts": [
             str(h).strip().lower().rstrip(".")[:120]
@@ -324,6 +352,8 @@ def build_job_payload(
     att_cov = str(signals.get("attachment_coverage_status") or "").strip().lower()
     if att_cov and att_cov != "ok":
         safe_sig["attachment_coverage_status"] = att_cov[:32]
+    if signals.get("verified_apple_relay") is True:
+        safe_sig["verified_apple_relay"] = True
     if signals.get("independent_reply_redirect") is True:
         safe_sig["independent_reply_redirect"] = True
     if signals.get("reviewed_provider_collision") is True:
@@ -340,6 +370,7 @@ def build_job_payload(
         "reply_domain": str(facts.get("reply_domain") or ""),
         "return_path_domain": str(facts.get("return_path_domain") or ""),
         "subject": str(facts.get("subject") or "")[:200],
+        **({"date": str(facts.get("date") or "")[:120]} if facts.get("date") else {}),
     }
     safe_verdict = {
         "verdict": str(getattr(verdict, "verdict", "safe") or "safe"),
@@ -383,6 +414,37 @@ def build_job_payload(
             "low_surprise_support": bool(mailbox_surprise.get("low_surprise_support")),
             "archetype": str(mailbox_surprise.get("archetype") or ""),
         }
+    safe_pre_model: dict[str, Any] | None = None
+    if isinstance(pre_model, dict):
+        safe_pre_model = {
+            "signal_codes": round_handoff.filter_deterministic_signal_codes(pre_model.get("signal_codes") or ()),
+            "hits": round_handoff.filter_deterministic_hits(pre_model.get("hits") or ()),
+            "date": str(pre_model.get("date") or "")[:120],
+            "to_count": int(pre_model["to_count"]) if type(pre_model.get("to_count")) is int and pre_model["to_count"] >= 0 else 0,
+            "cc_addrs": [str(c).strip().lower()[:160] for c in (pre_model.get("cc_addrs") or ())[:10] if str(c or "").strip()],
+            "verified_apple_relay": pre_model.get("verified_apple_relay") is True,
+        }
+        pre_tp = round_handoff.sanitize_pre_model_thread_pivot(pre_model.get("thread_pivot"))
+        if pre_tp:
+            safe_pre_model["thread_pivot"] = pre_tp
+        pre_rsp = round_handoff.compact_rspamd(
+            pre_model.get("rspamd"), caught=bool(signals.get("rspamd_caught"))
+        )
+        if pre_rsp is not None:
+            safe_pre_model["rspamd"] = pre_rsp
+        raw_posture = (
+            pre_model.get("sender_domain_posture")
+            if isinstance(pre_model.get("sender_domain_posture"), dict)
+            else signals.get("sender_domain_posture")
+        )
+        pre_posture = round_handoff.compact_sender_domain_posture(raw_posture)
+        if pre_posture is not None:
+            safe_pre_model["sender_domain_posture"] = pre_posture
+            safe_sig["sender_domain_posture"] = pre_posture
+    else:
+        sig_posture = round_handoff.compact_sender_domain_posture(signals.get("sender_domain_posture"))
+        if sig_posture is not None:
+            safe_sig["sender_domain_posture"] = sig_posture
     out = {
         "version": evidence.VERSION,
         "investigation_evidence": snapshot,
@@ -412,6 +474,8 @@ def build_job_payload(
         "refs": [str(r)[:200] for r in imap_context._pin_root_refs(list(refs or ()), max_refs=12)],
         "subject_key_text": str(subject_key_text or "")[:120],
     }
+    if safe_pre_model is not None:
+        out["pre_model"] = safe_pre_model
     if delivery_sha256:
         out["delivery_sha256"] = delivery_sha256
     if required_investigation:
@@ -1338,7 +1402,8 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
     message_id = str(job.get("message_id") or "")
     hold_alert = bool(job.get("hold_alert"))
     payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
-    source_folder = str(payload.get("source_folder") or "").strip()
+    handoff = round_handoff.load_handoff(job)
+    source_folder = handoff.binding.source_folder
     cfg_review = str(getattr(getattr(cfg, "folders", None), "review", "") or "").strip()
     fallback_folders = tuple(
         f for f in (
@@ -1389,51 +1454,73 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             run.finish("message_unavailable")
             return {"job_id": job_id, "status": "completed", "outcome": "message_unavailable"}
 
-        msg = features.parse_message(raw)
-        body = features.body_text(msg)
         from . import config as _cfg_mod
+        eff_inv_llm = _cfg_mod.effective_investigator_llm(cfg)
+        stage2_body_budget = min(
+            int(
+                getattr(eff_inv_llm, "max_body_chars", _cfg_mod.DEFAULT_INVESTIGATOR_MAX_BODY_CHARS)
+                or _cfg_mod.DEFAULT_INVESTIGATOR_MAX_BODY_CHARS
+            ),
+            features.DETERMINISTIC_BODY_SCAN_CHARS,
+        )
+        with features.message_decoding():
+            msg = features.parse_message(raw)
+            body_info = features.body_analysis(
+                msg,
+                stage2_body_budget,
+                scan_chars=features.DETERMINISTIC_BODY_SCAN_CHARS,
+            )
+            rehydrate_soft_limits = features.message_soft_limits()
+        body = body_info["text"]
+        body_full = body_info["full_text"]
+        body_chars_total = body_info["body_chars_total"]
+        body_det_truncated = bool(
+            body_info.get("deterministic_truncated")
+            or rehydrate_soft_limits
+            or (payload.get("signals") or {}).get("body_deterministic_truncated")
+        )
         share_pdf = _cfg_mod.share_pdf_text_enabled(cfg)
         ocr_excerpt = ""
         pdf_excerpt = ""
         ocr_recheck_failed = False
-        need_ocr_recheck = bool(payload.get("ocr_used") or payload.get("ocr_timed_out"))
+        need_ocr_recheck = bool(handoff.adjudication.ocr_used or handoff.adjudication.ocr_timed_out)
         need_pdf_recheck = bool(
             share_pdf and (
-                payload.get("pdf_has_text")
+                handoff.adjudication.pdf_has_text
                 or any(".pdf" in str(a).lower() or "application/pdf" in str(a).lower()
-                       for a in (payload.get("attachments") or ()))
+                       for a in handoff.adjudication.attachments)
             )
         )
         att_extract_on = os.environ.get("DOKIMASIA_ATTACHMENT_EXTRACTION") == "1"
         if att_extract_on and need_pdf_recheck:
             ocr_excerpt, pdf_excerpt, ocr_recheck_failed = _recheck_attachment_text(
                 msg,
-                expected_ocr_text=bool(payload.get("ocr_has_text")),
-                expected_pdf_text=bool(payload.get("pdf_has_text")),
+                expected_ocr_text=bool(handoff.adjudication.ocr_has_text),
+                expected_pdf_text=bool(handoff.adjudication.pdf_has_text),
                 share_pdf_text=share_pdf,
             )
         elif att_extract_on and need_ocr_recheck:
-            ocr_excerpt, ocr_recheck_failed = _recheck_ocr(msg, bool(payload.get("ocr_has_text")))
-        elif (payload.get("ocr_has_text") or (payload.get("pdf_has_text") and share_pdf)) and not att_extract_on:
+            ocr_excerpt, ocr_recheck_failed = _recheck_ocr(msg, bool(handoff.adjudication.ocr_has_text))
+        elif (handoff.adjudication.ocr_has_text or (handoff.adjudication.pdf_has_text and share_pdf)) and not att_extract_on:
             telemetry.event("ocr_recheck", "skipped", 0, recheck_reason="disabled")
             ocr_recheck_failed = True
         telemetry.checkpoint()
-        facts = payload.get("facts") or {}
-        auth = payload.get("auth") or {}
+        facts = handoff.adjudication.facts
+        auth = handoff.adjudication.auth
         signals = _upgrade_signals(job, payload, raw)
         dsn_sent_status = (
             _reconcile_dsn_sent_status(db, store, box, mailbox, msg, cfg)
             if signals.get("structural_dsn") is True else "unknown"
         )
-        snapshot = payload.get("investigation_evidence") or {}
+        snapshot = handoff.adjudication.investigation_evidence
         link_history = evidence.link_history(payload)
-        effective_links = payload.get("links")
+        effective_links = handoff.adjudication.links
         # Replays can lose trust (configuration changed), but never gain it.
         signals["trusted_bill"] = (
             signals.get("trusted_bill") is True and snapshot.get("trusted_bill") is True
             and evidence.configured_bill_sender(cfg, facts.get("from_addr"))
         )
-        verdict_obj = _rehydrate_verdict(payload.get("verdict"))
+        verdict_obj = _rehydrate_verdict(handoff.adjudication.verdict)
         recon_links, recon_history, cleared_clipping = evidence.reconstruct_payment_links(
             payload, cfg=cfg, mailbox=mailbox, raw=raw, msg=msg, verdict=verdict_obj,
         )
@@ -1441,11 +1528,15 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             effective_links = recon_links
             link_history = recon_history
         worker_incomplete_reasons: list[str] = []
+        if handoff.corrupt_version:
+            worker_incomplete_reasons.append("corrupt_handoff_version")
+        if body_det_truncated:
+            worker_incomplete_reasons.append("body_truncated_deterministic")
         if ocr_recheck_failed:
             worker_incomplete_reasons.append("ocr_recheck_failed")
-        if payload.get("ocr_has_text") and not ocr_excerpt:
+        if handoff.adjudication.ocr_has_text and not ocr_excerpt:
             worker_incomplete_reasons.append("ocr_text_missing")
-        if payload.get("pdf_has_text") and share_pdf and not pdf_excerpt:
+        if handoff.adjudication.pdf_has_text and share_pdf and not pdf_excerpt:
             worker_incomplete_reasons.append("pdf_text_missing")
         worker_incomplete_reasons.extend(
             evidence.replay_incomplete_reasons(
@@ -1461,45 +1552,48 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             link_history = None
         elif cleared_clipping and not (payload.get("signals") or {}).get("inspection_incomplete"):
             signals.pop("inspection_incomplete", None)
+        incomplete_reasons_for_model: list[str] = []
         if signals.get("inspection_incomplete"):
-            reasons = list(dict.fromkeys(
+            incomplete_reasons_for_model = list(dict.fromkeys(
                 worker_incomplete_reasons
-                or [str(r) for r in (payload.get("inspection_incomplete_reasons") or ()) if isinstance(r, str) and r]
+                or list(handoff.adjudication.inspection_incomplete_reasons)
                 or ["payload_incomplete"]
             ))
             decision_trace.check(
                 "investigator_inspection", "insufficient_evidence", "inspection_incomplete",
-                incomplete_reasons=reasons,
+                incomplete_reasons=incomplete_reasons_for_model,
             )
         else:
             decision_trace.check("investigator_inspection", "no_match", "inspection_not_flagged")
-        decision_obj = _rehydrate_decision(payload.get("decision"))
+        decision_obj = _rehydrate_decision(handoff.adjudication.decision)
 
+        # Keep ToolBelt context strictly blinded from Stage-1 AI opinion (no claimed_org/asks/verdict).
         msg_ctx = {
             "msg": msg,
             "facts": facts,
             "auth": auth,
-            "refs": payload.get("refs") or [],
-            "subject_key_text": payload.get("subject_key_text") or "",
+            "refs": handoff.adjudication.refs,
+            "subject_key_text": handoff.adjudication.subject_key_text,
             "exclude_uid": uid,
+            "uidvalidity": handoff.binding.uidvalidity,
             "exclude_mid": message_id,
             "own_mailbox": mailbox,
             "sent_folder": str(getattr(getattr(cfg, "folders", None), "sent", "") or ""),
             "archive_folder": str(getattr(getattr(cfg, "folders", None), "archive", "") or ""),
-            "claimed_org": verdict_obj.claimed_org,
-            "payment": payload.get("payment"),
-            "relation": payload.get("relation"),
-            "domain_relation": payload.get("domain_relation"),
-            "identity_ctx": payload.get("identity_ctx"),
-            "thread_pivot": payload.get("thread_pivot"),
-            "style_drift": payload.get("style_drift"),
-            "infra_drift": payload.get("infra_drift"),
+            "payment": handoff.adjudication.payment,
+            "relation": handoff.adjudication.relation,
+            "domain_relation": handoff.adjudication.domain_relation,
+            "identity_ctx": handoff.adjudication.identity_ctx,
+            "thread_pivot": handoff.adjudication.thread_pivot,
+            "style_drift": handoff.adjudication.style_drift,
+            "infra_drift": handoff.adjudication.infra_drift,
+            "pre_model": payload.get("pre_model") if isinstance(payload.get("pre_model"), dict) else None,
         }
 
         eff_web_search = _cfg_mod.effective_web_search(cfg) if hasattr(cfg, "imap") else None
         eff_a2a_agents = _cfg_mod.effective_a2a_agents(cfg) if hasattr(cfg, "imap") else ()
 
-        is_required = bool(payload.get("required_investigation"))
+        is_required = bool(handoff.adjudication.required_investigation)
         trace = investigator.run_investigation(
             cfg=cfg,
             store=store,
@@ -1511,25 +1605,29 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             verdict_obj=verdict_obj,
             decision=decision_obj,
             body=body,
+            body_full=body_full,
+            body_chars_total=body_chars_total,
+            body_deterministic_truncated=body_det_truncated,
             ocr_excerpt=ocr_excerpt,
             pdf_text_excerpt=pdf_excerpt,
-            link_summary=payload.get("link_summary"),
+            link_summary=handoff.adjudication.link_summary,
             dsn_sent_status=dsn_sent_status,
             links=effective_links,
             link_history=link_history,
-            attachments=payload.get("attachments"),
-            payment=payload.get("payment"),
-            relation=payload.get("relation"),
-            domain_relation=payload.get("domain_relation"),
-            identity_ctx=payload.get("identity_ctx"),
-            thread_pivot=payload.get("thread_pivot"),
-            style_drift=payload.get("style_drift"),
-            infra_drift=payload.get("infra_drift"),
-            pub_intel=payload.get("pub_intel"),
-            rdap_young=bool(payload.get("rdap_young")),
-            brand_verified=bool(payload.get("brand_verified")),
-            bill_warning=payload.get("bill_warning"),
-            doubt_reasons=list(job.get("gate_reasons") or ()),
+            attachments=handoff.adjudication.attachments,
+            payment=handoff.adjudication.payment,
+            relation=handoff.adjudication.relation,
+            domain_relation=handoff.adjudication.domain_relation,
+            identity_ctx=handoff.adjudication.identity_ctx,
+            thread_pivot=handoff.adjudication.thread_pivot,
+            style_drift=handoff.adjudication.style_drift,
+            infra_drift=handoff.adjudication.infra_drift,
+            composite_drift=handoff.adjudication.composite_drift,
+            pub_intel=handoff.adjudication.pub_intel,
+            rdap_young=handoff.adjudication.rdap_young,
+            brand_verified=handoff.adjudication.brand_verified,
+            bill_warning=handoff.adjudication.bill_warning,
+            doubt_reasons=list(handoff.adjudication.gate_reasons),
             message_context=msg_ctx,
             passive_intel_fn=passive_intel_fn,
             web_search_cfg=eff_web_search,
@@ -1537,8 +1635,10 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             transport=transport,
             full_body_search=full_body_search,
             readonly_imap=True,
-            mailbox_profile=payload.get("mailbox_profile") or getattr(cfg, "mailbox_profile", None),
+            mailbox_profile=handoff.adjudication.mailbox_profile or getattr(cfg, "mailbox_profile", None),
             required_investigation=is_required,
+            pre_model=payload.get("pre_model") if isinstance(payload.get("pre_model"), dict) else None,
+            inspection_incomplete_reasons=incomplete_reasons_for_model,
         )
         contract = trace["contract"]
         outcome = str(contract["outcome"])
