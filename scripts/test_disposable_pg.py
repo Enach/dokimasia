@@ -628,6 +628,9 @@ def main(argv: list[str] | None = None) -> int:
     all_targets = explicit_targets if explicit_targets else discover_test_files(target_root)
     if args.no_pg and not explicit_targets:
         all_targets = [t for t in all_targets if not Path(t).name.endswith("_pg.py")]
+        if not all_targets:
+            print("[test_disposable_pg] finished rc=0 (0 non-PG test files found)", flush=True)
+            return 0
     if args.jobs < 0:
         raise ValueError("--jobs must be >= 0")
     jobs = args.jobs if args.jobs > 0 else default_jobs(len(all_targets) if explicit_targets else None)

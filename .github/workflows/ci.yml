@@ -241,9 +241,9 @@ jobs:
     # so fork PRs work safely with a read-only GITHUB_TOKEN.
     # Skip local multi-arch container builds & Trivy SARIF on `dev` PRs so routine
     # staging merges stay fast; full amd64+arm64 builds + Trivy still gate every PR into
-    # `main` (including `dev -> main`), direct pushes to `main`, weekly schedule, and manual dispatch.
-    # Keep the matrix job active on non-`dev` docs-only PRs and PR-verified main merges,
-    # skipping steps internally so required expanded matrix checks (`amd64`/`arm64`) on `main` report success.
+    # `main` (including `dev -> main`), pushes to `main`, weekly schedule, and manual dispatch.
+    # Keep the matrix job active on non-`dev` docs-only PRs and skip its steps internally
+    # so required expanded matrix checks (`amd64`/`arm64`) on `main` report success instead of stalling.
     needs: [changes]
     if: github.event_name == 'workflow_dispatch' || (github.base_ref != 'dev' && github.ref != 'refs/heads/dev')
     name: Build, Verify & CVE-Scan Runtime Images (${{ matrix.arch }})
@@ -256,20 +256,16 @@ jobs:
       matrix:
         include: ${{ fromJSON(github.event.repository.private == false && '[{"arch":"amd64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]' || '[{"arch":"amd64","runner":"ubuntu-24.04"}]') }}
     steps:
-      - name: Skip container build on docs-only changes or already-PR-verified main merge
+      - name: Skip container build on docs-only changes
         id: build_gate
         env:
           EVENT_NAME: ${{ github.event_name }}
           CODE_CHANGED: ${{ needs.changes.outputs.code }}
-          COMMIT_MSG: ${{ github.event.head_commit.message }}
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$EVENT_NAME" = "schedule" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           elif [ "$CODE_CHANGED" != "true" ]; then
             echo "Docs-only change; skipping container builds and Trivy scans."
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          elif [ "$EVENT_NAME" = "push" ] && [[ "$COMMIT_MSG" == "Merge pull request #"* ]]; then
-            echo "PR merge commit on main already verified by strict pull_request multi-arch CI; skipping duplicate container build."
             echo "run=false" >> "$GITHUB_OUTPUT"
           else
             echo "run=true" >> "$GITHUB_OUTPUT"

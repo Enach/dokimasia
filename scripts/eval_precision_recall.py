@@ -52,7 +52,7 @@ def _eval_field_archetypes() -> tuple[list[dict[str, Any]], list[dict[str, Any]]
     from dokimasia import bills, brand_domains, classify, conversation, escalation, features, investigator, policy, signals
     from tests.field_archetype_fixtures import EDGE, MAILBOX, field_archetype_cases
 
-    brands = brand_domains.load_brand_packs(("global", "de"))
+    brands = brand_domains.load_brand_packs(("global", "nl", "de"))
     manifest_rows: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
 

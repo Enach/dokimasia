@@ -37,7 +37,7 @@ jobs:
       can_promote: ${{ steps.probe.outputs.can_promote }}
     steps:
       - name: Log in to GitHub Container Registry
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
@@ -47,12 +47,13 @@ jobs:
       - name: Probe GHCR for verified multi-arch :sha-<SHA> manifests across all 4 images
         id: probe
         env:
+          EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF: ${{ github.ref }}
           GITHUB_SHA: ${{ github.sha }}
           RAW_PREFIX: ${{ env.REGISTRY }}/${{ github.repository }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then
+          if [ "$EVENT_NAME" != "push" ] || [[ "$GITHUB_REF" != refs/tags/v* ]]; then
             echo "can_promote=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -69,13 +70,40 @@ jobs:
           import json, sys
           doc = json.loads(sys.stdin.read())
           plats = {
-              (m.get("platform", {}).get("os"), m.get("platform", {}).get("architecture"))
+              ((m.get("platform") or {}).get("os"), (m.get("platform") or {}).get("architecture"))
               for m in (doc.get("manifests") or [])
               if isinstance(m, dict)
           }
           raise SystemExit(0 if {("linux", "amd64"), ("linux", "arm64")}.issubset(plats) else 1)
           ' <<< "$raw"; then
               echo "Manifest ${ref} does not contain both linux/amd64 and linux/arm64; falling back to full build."
+              all_ok=false
+              break
+            fi
+            rev="$(docker buildx imagetools inspect "$ref" --format '{{json .Image}}' 2>/dev/null | python3 -c '
+          import json, sys
+          raw_in = sys.stdin.read().strip()
+          if not raw_in:
+              raise SystemExit(0)
+          data = json.loads(raw_in)
+          revs = set()
+          def walk(obj):
+              if isinstance(obj, dict):
+                  cfg = obj.get("config")
+                  if isinstance(cfg, dict):
+                      lbls = cfg.get("Labels") or {}
+                      if isinstance(lbls, dict) and lbls.get("org.opencontainers.image.revision"):
+                          revs.add(str(lbls["org.opencontainers.image.revision"]))
+                  for v in obj.values():
+                      walk(v)
+              elif isinstance(obj, list):
+                  for item in obj:
+                      walk(item)
+          walk(data)
+          print(",".join(sorted(revs)))
+          ' || true)"
+            if [ -n "$rev" ] && [ "$rev" != "$GITHUB_SHA" ]; then
+              echo "Revision label mismatch on ${ref} (got ${rev}, expected ${GITHUB_SHA}); falling back to full build."
               all_ok=false
               break
             fi
