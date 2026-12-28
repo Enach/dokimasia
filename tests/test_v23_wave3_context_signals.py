@@ -1187,7 +1187,7 @@ class Wave3ReviewHardeningRegressionTests(unittest.TestCase):
 
         # Verify load_handoff + IndependentModelView surface it in dossier
         handoff = round_handoff.load_handoff(
-            payload=payload,
+            payload,
             mailbox="alice@example.org",
             uidvalidity=1,
             uid=10,
