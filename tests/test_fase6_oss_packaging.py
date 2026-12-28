@@ -88,9 +88,12 @@ class PackagingAndExamplesTests(unittest.TestCase):
         ci_code = "\n".join(ln for ln in ci_text.splitlines() if not ln.lstrip().startswith("#"))
         self.assertNotIn("pull_request_target", ci_code)
         self.assertNotIn("paths-ignore", ci_code)
-        self.assertEqual(ci_code.count("branches: [main, dev]"), 2)
+        self.assertIn("concurrency:", ci_code)
+        self.assertIn("branches: [main]", ci_code)
+        self.assertEqual(ci_code.count("branches: [main, dev]"), 1)
         self.assertIn("github.base_ref != 'dev'", ci_code)
         self.assertIn("github.ref != 'refs/heads/dev'", ci_code)
+        self.assertIn("scripts/eval_precision_recall.py", ci_text)
         self.assertIn("cp .env.example .env", ci_text)
         self.assertIn("--profile attachments", ci_text)
         self.assertEqual(ci_code.count("trivy-action@"), 3)
@@ -107,8 +110,11 @@ class PackagingAndExamplesTests(unittest.TestCase):
 
         rel_text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         rel_code = "\n".join(ln for ln in rel_text.splitlines() if not ln.lstrip().startswith("#"))
+        self.assertIn("concurrency:", rel_code)
         self.assertIn("branches: [main]", rel_code)
         self.assertNotIn("branches: [main, dev]", rel_code)
+        self.assertIn("check-existing:", rel_code)
+        self.assertIn("promote-tag:", rel_code)
         self.assertIn("ubuntu-24.04-arm", rel_text)
         self.assertIn("docker buildx imagetools create", rel_text)
         self.assertIn("push-by-digest=true", rel_text)
@@ -128,8 +134,14 @@ class PackagingAndExamplesTests(unittest.TestCase):
         self.assertNotIn("setup-qemu-action", rel_code)
         self.assertNotIn("schedule:", rel_code)
 
-        # Every external GitHub Action in ci.yml and release.yml must be pinned to a full 40-hex commit SHA.
-        for wf_name, wf_text in (("ci.yml", ci_text), ("release.yml", rel_text)):
+        cql_text = (ROOT / ".github/workflows/codeql.yml").read_text(encoding="utf-8")
+        cql_code = "\n".join(ln for ln in cql_text.splitlines() if not ln.lstrip().startswith("#"))
+        self.assertIn("concurrency:", cql_code)
+        self.assertIn("Analyze (${{ matrix.language }})", cql_code)
+        self.assertIn("language: [python, javascript-typescript, actions]", cql_code)
+
+        # Every external GitHub Action in ci.yml, release.yml, and codeql.yml must be pinned to a full 40-hex commit SHA.
+        for wf_name, wf_text in (("ci.yml", ci_text), ("release.yml", rel_text), ("codeql.yml", cql_text)):
             found = 0
             for line in wf_text.splitlines():
                 m = re.search(r"^\s*-?\s*uses:\s*([^\s#]+)", line)
