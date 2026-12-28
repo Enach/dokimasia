@@ -807,30 +807,37 @@ class BaselineFloorRuleTest(unittest.TestCase):
     """
 
     @staticmethod
-    def outputs(name, **kw):
-        msg = F.parse_message((FIX / name).read_bytes())
+    def _outputs_msg(msg, **kw):
         kwargs = dict(brands=BRANDS, brand_domains=DOMAINS, authserv="mail.example.com")
         kwargs.update(kw)
         return rule_signals(msg, **kwargs)
 
+    @classmethod
+    def outputs(cls, name, **kw):
+        msg = F.parse_message((FIX / name).read_bytes())
+        return cls._outputs_msg(msg, **kw)
+
     def test_no_combination_lowers_a_floor_or_touches_hard(self):
         fixtures = sorted(p.name for p in FIX.glob("*.eml"))
         for name in fixtures:
-            for label, variant in SNAP_GRID.items():
-                base = self.outputs(name, **variant)
-                for rel_name, relation in RELATIONS.items():
-                    for dev in DEV_BATTERY:
-                        with_relation = self.outputs(name, relation=relation, dev=dev,
-                                                    **variant)
-                        self.assertGreaterEqual(
-                            ORDER[with_relation["floor"]], ORDER[base["floor"]],
-                            f"{name}/{label}/{rel_name}/{dev} lowered the floor")
-                        self.assertEqual(with_relation["hard"], base["hard"],
-                                         f"{name}/{label}/{rel_name}/{dev} touched hard")
-                        self.assertEqual(with_relation["hard_hits"], base["hard_hits"],
-                                         f"{name}/{label}/{rel_name}/{dev} touched hard_hits")
-                        self.assertEqual(with_relation["covered"], base["covered"],
-                                         f"{name}/{label}/{rel_name}/{dev} touched covered")
+            msg = F.parse_message((FIX / name).read_bytes())
+            with F.message_decoding():
+                for label, variant in SNAP_GRID.items():
+                    base = self._outputs_msg(msg, **variant)
+                    for rel_name, relation in RELATIONS.items():
+                        for dev in DEV_BATTERY:
+                            with_relation = self._outputs_msg(
+                                msg, relation=relation, dev=dev, **variant
+                            )
+                            self.assertGreaterEqual(
+                                ORDER[with_relation["floor"]], ORDER[base["floor"]],
+                                f"{name}/{label}/{rel_name}/{dev} lowered the floor")
+                            self.assertEqual(with_relation["hard"], base["hard"],
+                                             f"{name}/{label}/{rel_name}/{dev} touched hard")
+                            self.assertEqual(with_relation["hard_hits"], base["hard_hits"],
+                                             f"{name}/{label}/{rel_name}/{dev} touched hard_hits")
+                            self.assertEqual(with_relation["covered"], base["covered"],
+                                             f"{name}/{label}/{rel_name}/{dev} touched covered")
 
     def test_relation_observations_are_text_not_floor_changes(self):
         out = self.outputs("real_bill.eml", history_hits=40,

@@ -482,7 +482,7 @@ def _run_pool_worker(
     work_q: queue.Queue[str],
     *,
     dbname: str,
-    sock_dir: Path,
+    sock_dir: Path | None,
     dsn_dbname: str,
     schema_test_db: str = "mg_schema_test",
     schema_fp: str,
@@ -494,11 +494,12 @@ def _run_pool_worker(
 ) -> list[dict]:
     env = dict(base_env)
     env["HOME"] = str(home_dir)
-    env["DOKIMASIA_DECISIONS_TEST_DB"] = dbname
-    env["DOKIMASIA_DSN"] = f"host={sock_dir} dbname={dsn_dbname} user=postgres"
-    env["DOKIMASIA_SCHEMA_TEST_DSN"] = f"host={sock_dir} dbname={schema_test_db} user=postgres"
-    if schema_fp:
-        env["DOKIMASIA_DECISIONS_TEST_SCHEMA_FP"] = schema_fp
+    if sock_dir is not None and dbname:
+        env["DOKIMASIA_DECISIONS_TEST_DB"] = dbname
+        env["DOKIMASIA_DSN"] = f"host={sock_dir} dbname={dsn_dbname} user=postgres"
+        env["DOKIMASIA_SCHEMA_TEST_DSN"] = f"host={sock_dir} dbname={schema_test_db} user=postgres"
+        if schema_fp:
+            env["DOKIMASIA_DECISIONS_TEST_SCHEMA_FP"] = schema_fp
     env["PYTHONDONTWRITEBYTECODE"] = "1"
 
     cmd = [
@@ -598,6 +599,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Parallel worker count (0 = auto based on CPU cores; 1 = serial)",
     )
     ap.add_argument("--root", type=Path, default=ROOT, help="Checkout/archive root to test (default: repo root)")
+    ap.add_argument(
+        "--no-pg", action="store_true",
+        help="Run parallel unit tests without starting disposable PostgreSQL (PG-dependent tests skip)",
+    )
     ap.add_argument("--coverage", action="store_true", help="Collect line coverage over dokimasia/ and scripts/")
     ap.add_argument(
         "--coverage-markdown", type=Path, default=None,
@@ -621,6 +626,8 @@ def main(argv: list[str] | None = None) -> int:
 
     explicit_targets = list(args.targets)
     all_targets = explicit_targets if explicit_targets else discover_test_files(target_root)
+    if args.no_pg and not explicit_targets:
+        all_targets = [t for t in all_targets if not Path(t).name.endswith("_pg.py")]
     if args.jobs < 0:
         raise ValueError("--jobs must be >= 0")
     jobs = args.jobs if args.jobs > 0 else default_jobs(len(all_targets) if explicit_targets else None)
@@ -635,15 +642,19 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.monotonic()
     started = False
     try:
-        subprocess.run(build_docker_run_cmd(cname, sock_dir), check=True, stdout=subprocess.DEVNULL)
-        started = True
-        _wait_pg_ready(cname)
+        if not args.no_pg:
+            subprocess.run(build_docker_run_cmd(cname, sock_dir), check=True, stdout=subprocess.DEVNULL)
+            started = True
+            _wait_pg_ready(cname)
 
         base_env = dict(os.environ)
         usite = site.getusersitepackages()
         existing_pp = base_env.get("PYTHONPATH", "")
         base_env["PYTHONPATH"] = f"{usite}:{existing_pp}" if existing_pp else usite
-        base_env["DOKIMASIA_DECISIONS_TEST_SOCKET"] = str(sock_dir)
+        if not args.no_pg:
+            base_env["DOKIMASIA_DECISIONS_TEST_SOCKET"] = str(sock_dir)
+        else:
+            base_env.pop("DOKIMASIA_DECISIONS_TEST_SOCKET", None)
         for key in (
             "DOKIMASIA_DSN",
             "DOKIMASIA_PG_DSN",
@@ -655,23 +666,26 @@ def main(argv: list[str] | None = None) -> int:
 
         if jobs == 1 or len(all_targets) <= 1:
             t_tpl = time.monotonic()
-            schema_fp = _init_template_and_worker_dbs(
-                target_root,
-                sock_dir,
-                ["decisions_test"],
-                base_env,
-                dsn_dbs=["dsn_test_w0"],
-                schema_test_db="mg_schema_test",
-            )
+            schema_fp = ""
+            if not args.no_pg:
+                schema_fp = _init_template_and_worker_dbs(
+                    target_root,
+                    sock_dir,
+                    ["decisions_test"],
+                    base_env,
+                    dsn_dbs=["dsn_test_w0"],
+                    schema_test_db="mg_schema_test",
+                )
             tpl_elapsed = time.monotonic() - t_tpl
 
             env = dict(base_env)
             env["HOME"] = str(fake_home_root)
-            env["DOKIMASIA_DECISIONS_TEST_DB"] = "decisions_test"
-            env["DOKIMASIA_DSN"] = f"host={sock_dir} dbname=dsn_test_w0 user=postgres"
-            env["DOKIMASIA_SCHEMA_TEST_DSN"] = f"host={sock_dir} dbname=mg_schema_test user=postgres"
-            if schema_fp:
-                env["DOKIMASIA_DECISIONS_TEST_SCHEMA_FP"] = schema_fp
+            if not args.no_pg:
+                env["DOKIMASIA_DECISIONS_TEST_DB"] = "decisions_test"
+                env["DOKIMASIA_DSN"] = f"host={sock_dir} dbname=dsn_test_w0 user=postgres"
+                env["DOKIMASIA_SCHEMA_TEST_DSN"] = f"host={sock_dir} dbname=mg_schema_test user=postgres"
+                if schema_fp:
+                    env["DOKIMASIA_DECISIONS_TEST_SCHEMA_FP"] = schema_fp
             if cov_dir is not None:
                 cfg = target_root / "pyproject.toml"
                 cmd = [sys.executable, "-m", "coverage", "run", f"--data-file={cov_dir / '.coverage.serial'}"]
@@ -682,10 +696,10 @@ def main(argv: list[str] | None = None) -> int:
                 cmd.extend(["-m", "unittest"])
             else:
                 cmd = [sys.executable, "-m", "unittest"]
-            if explicit_targets:
+            if explicit_targets or args.no_pg:
                 if args.verbose:
                     cmd.append("-v")
-                cmd.extend(explicit_targets)
+                cmd.extend(explicit_targets if explicit_targets else all_targets)
             else:
                 cmd.extend(["discover", "-s", "tests", "-p", "test_*.py"])
                 if args.verbose:
@@ -708,19 +722,24 @@ def main(argv: list[str] | None = None) -> int:
             return int(proc.returncode)
 
         parallel_targets, serial_targets = schedule_targets(all_targets, root=target_root)
+        if args.no_pg and serial_targets:
+            parallel_targets.extend(serial_targets)
+            serial_targets = []
         worker_n = max(1, min(jobs, len(parallel_targets))) if parallel_targets else 1
         worker_dbs = ["decisions_test"] + [f"decisions_test_w{i}" for i in range(1, worker_n)]
         dsn_dbs = [f"dsn_test_w{i}" for i in range(worker_n)]
 
         t_tpl = time.monotonic()
-        schema_fp = _init_template_and_worker_dbs(
-            target_root,
-            sock_dir,
-            worker_dbs,
-            base_env,
-            dsn_dbs=dsn_dbs,
-            schema_test_db="mg_schema_test",
-        )
+        schema_fp = ""
+        if not args.no_pg:
+            schema_fp = _init_template_and_worker_dbs(
+                target_root,
+                sock_dir,
+                worker_dbs,
+                base_env,
+                dsn_dbs=dsn_dbs,
+                schema_test_db="mg_schema_test",
+            )
         tpl_elapsed = time.monotonic() - t_tpl
 
         all_records: list[dict] = []
@@ -738,9 +757,9 @@ def main(argv: list[str] | None = None) -> int:
                             _run_pool_worker,
                             idx,
                             work_q,
-                            dbname=worker_dbs[idx],
-                            sock_dir=sock_dir,
-                            dsn_dbname=dsn_dbs[idx],
+                            dbname="" if args.no_pg else worker_dbs[idx],
+                            sock_dir=None if args.no_pg else sock_dir,
+                            dsn_dbname="" if args.no_pg else dsn_dbs[idx],
                             schema_fp=schema_fp,
                             target_root=target_root,
                             base_env=base_env,

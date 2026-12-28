@@ -16,7 +16,7 @@ Never push private development history to the public repository. Use `scripts/ex
 ruff check dokimasia scripts tests
 python3 scripts/oss_privacy_audit.py --strict-export
 python3 scripts/validate_detection_packs.py --json
-python3 scripts/replay_gap_suite.py --benchmark
+python3 scripts/eval_precision_recall.py --baseline tests/fixtures/eval_baseline_manifest.json
 python3 scripts/test_disposable_pg.py
 ```
 
@@ -43,7 +43,7 @@ test "${RELEASE_SHA:?}" = "$(git rev-parse origin/main)" &&
   git push origin "refs/tags/$RELEASE_TAG"
 ```
 
-Pushing `vYYYY.M.N[.P]` triggers `.github/workflows/release.yml`, publishing multi-arch (`linux/amd64`, `linux/arm64`) standard and attested images to GHCR and mirroring identical tags (`YYYY.M.N[.P]`, `YYYY.M`, `YYYY`, `latest`, `edge`, `sha-*`) to Docker Hub. Afterward, create the GitHub Release on that tag using `docs/releases/<tag>.md` as the body.
+Pushing `vYYYY.M.N[.P]` triggers `.github/workflows/release.yml`, promoting the verified multi-arch (`linux/amd64`, `linux/arm64`) `:sha-<SHA>` standard and attested digests already on GHCR (or building fresh if absent) to `YYYY.M.N[.P]`, `YYYY.M`, `YYYY`, `latest`, `edge`, and mirroring identical digests to Docker Hub. Afterward, create the GitHub Release on that tag using `docs/releases/<tag>.md` as the body.
 
 ---
 
@@ -54,7 +54,7 @@ Pushing `vYYYY.M.N[.P]` triggers `.github/workflows/release.yml`, publishing mul
 - [ ] `docs/releases/<tag>.md` follows [`docs/releases/TEMPLATE.md`](releases/TEMPLATE.md): plain language grouped by functionality, total PR count in intro, individual PR links at bottom.
 - [ ] `ruff check dokimasia scripts tests` passes.
 - [ ] `scripts/oss_privacy_audit.py --strict-export` exits `0` (**0 findings**).
-- [ ] `scripts/validate_detection_packs.py --json` and `scripts/replay_gap_suite.py --benchmark` pass.
+- [ ] `scripts/validate_detection_packs.py --json` and `scripts/eval_precision_recall.py --baseline tests/fixtures/eval_baseline_manifest.json` pass.
 - [ ] `scripts/test_disposable_pg.py` passes (`rc=0`).
 - [ ] `docker build --target runtime -f deploy/Dockerfile .` and `docker build --target runtime -f deploy/Dockerfile.extractor .` succeed without `MANIFEST_*` build args.
 - [ ] `DOKIMASIA_ENV_FILE=.env.example docker compose config -q` passes for default, `attachments`, `operator`, `deploy/compose.auto-update.yaml`, and `-f compose.build.yaml`.

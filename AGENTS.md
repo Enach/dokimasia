@@ -91,15 +91,21 @@ that bind loopback HTTP fixtures):
 
 ```bash
 .venv/bin/ruff check dokimasia scripts tests
-env -u HTTP_PROXY -u http_proxy python3 -m unittest discover -s tests -t .
 env -u HTTP_PROXY -u http_proxy python3 scripts/test_disposable_pg.py
 python3 scripts/oss_privacy_audit.py --strict-export
 python3 scripts/validate_detection_packs.py --json
-python3 scripts/replay_gap_suite.py --benchmark
+python3 scripts/eval_precision_recall.py --baseline tests/fixtures/eval_baseline_manifest.json
 ```
 
-For scoring, baseline, or triage changes, also run
-`python3 scripts/replay_false_positives.py` (with `--compare` against base).
+For fast inner-loop checks without starting PostgreSQL, run targeted
+`python3 -m unittest tests/test_<module>.py` or
+`env -u HTTP_PROXY -u http_proxy python3 scripts/test_disposable_pg.py --no-pg`.
+`test_disposable_pg.py` already runs every `tests/test_*.py` module in parallel;
+do not run `unittest discover` and `test_disposable_pg.py` back-to-back.
+For scoring, baseline, or triage changes, `eval_precision_recall.py` already
+runs `replay_gap_suite.py --benchmark`, `replay_false_positives.py`, and the
+field-derived synthetic regression suite; use `replay_false_positives.py --compare`
+against base when inspecting per-case diffs across checkouts.
 
 ## Delivery
 
