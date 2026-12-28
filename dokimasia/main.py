@@ -554,18 +554,52 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     gate_args = dict(sets=brand_sets, authserv=cfg.imap.authserv_id,
                      history_hits=known['heard_from'], relation=relation, mailbox=cfg.imap.mailbox)
     domain = facts['registrable_domain']
+    trusted_link_hosts = store.trusted_link_hosts() if hasattr(store, 'trusted_link_hosts') else frozenset()
+    trusted_sister_domains = store.trusted_sister_domains() if hasattr(store, 'trusted_sister_domains') else frozenset()
+    att_link_hosts_all = list(attachment_findings.get('link_hosts') or ())
+    approved_trackers_for_sender = tuple(
+        h for s, h in trusted_link_hosts if str(s).strip().lower() == domain and h
+    )
+    familiar_hosts_for_sender = tuple(dict.fromkeys(
+        [*(b for a, b in trusted_sister_domains if str(a).strip().lower() == domain and b),
+         *(a for a, b in trusted_sister_domains if str(b).strip().lower() == domain and a)]
+    ))
+    qr_ocr_att_hosts = tuple(dict.fromkeys([*qr_hosts, *ocr_link_hosts, *att_link_hosts_all]))
+    vt_mismatch_hosts = tuple(
+        virustotal.extract_mismatch_hosts(
+            all_links,
+            sender_domain=domain,
+            approved_tracker_hosts=approved_trackers_for_sender,
+        )
+    )
     # Run four cheap gates before spending one shared VT host slot.
     possible = brand_candidates.eligible(msg, vt=[], require_vt=False, **gate_args)
     extra = {'extra_hosts': (domain,)} if possible else {}
+    vt_api_key_set = bool(os.environ.get("VIRUSTOTAL_API_KEY", "").strip())
     with telemetry.span("virustotal") as step:
-        vt = virustotal.lookup(msg, store, own_domain=own_domain(cfg), **extra) if not dry_run else []
+        vt = (
+            virustotal.lookup(
+                msg,
+                store,
+                own_domain=own_domain(cfg),
+                links=all_links,
+                mismatch_hosts=vt_mismatch_hosts,
+                qr_ocr_att_hosts=qr_ocr_att_hosts,
+                sender_domain=domain,
+                familiar_hosts=familiar_hosts_for_sender,
+                approved_tracker_hosts=approved_trackers_for_sender,
+                **extra,
+            )
+            if not dry_run
+            else []
+        )
         failures = sum(item.get("status") not in {"ok", "unknown"} for item in vt)
         step.finish("partial" if failures else "ok" if vt else "skipped",
                     lookup_count=len(vt), cache_hits=sum(bool(item.get("cached")) for item in vt),
                     failures=failures)
+    vt_mode = "dry_run" if dry_run else ("enabled" if (vt_api_key_set or vt) else "disabled")
     candidates = brand_candidates.eligible(msg, vt=vt, **gate_args)
     link_hosts_local = list(dict.fromkeys(h for h in (features.safe_url_hostname(l["href"]) for l in all_links) if h))
-    att_link_hosts_all = list(attachment_findings.get('link_hosts') or ())
     with telemetry.span("public_intel") as step:
         pub_intel = public_intel.check_local(
             store, domain, link_hosts_local + list(qr_hosts) + att_link_hosts_all + ocr_link_hosts,
@@ -595,8 +629,6 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     has_attachments_pre = bool(
         attachments or any(part.get_content_disposition() == 'attachment' for part in msg.walk())
     )
-    trusted_link_hosts = store.trusted_link_hosts() if hasattr(store, 'trusted_link_hosts') else frozenset()
-    trusted_sister_domains = store.trusted_sister_domains() if hasattr(store, 'trusted_sister_domains') else frozenset()
     identity_ctx = None
     style_drift = None
     domain_style = None
@@ -718,7 +750,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                   sender_ask_novel=sender_ask_novel if ask_novel is None else bool(ask_novel),
                                   composite_drift=composite_drift,
                                   provider_collision_allowed=provider_collision_allowed,
-                                  provider_collision_soft_allowed=provider_collision_soft_allowed)
+                                  provider_collision_soft_allowed=provider_collision_soft_allowed,
+                                  vt_mode=vt_mode)
             step.finish("ok", floor=result["floor"], hard=bool(result.get("hard")),
                         hits=len(result["hits"]), signals=result.get("signal_codes") or [],
                         tracker_decisions=result.get("tracker_decisions"),

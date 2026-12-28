@@ -96,7 +96,9 @@ class SignalTraceTest(unittest.TestCase):
         msg["X-Spamd-Result"] = "default: False [8.00 / 15.00]"
         _, events = self.evaluate(
             msg, brand_domains=("vendor.example",), use_rspamd=True, rspamd_threshold=8.0,
-            virustotal=[{"status": "timeout"}, {"status": "unknown"}, {"status": "ok", "malicious": 0},
+            virustotal=[{"status": "timeout"}, {"status": "unknown"},
+                        {"status": "unknown", "reason": "live_budget"},
+                        {"status": "ok", "malicious": 0},
                         {"status": "ok", "host": "sentinel.example", "malicious": 1, "total": 70}])
         self.assertEqual(checks(events, "brand_dmarc_fail"), [("suppressed", "rspamd_covered")])
         threshold = next(e["metrics"] for e in events if e["metrics"]["name"] == "rspamd_threshold")
@@ -104,6 +106,7 @@ class SignalTraceTest(unittest.TestCase):
                          [8.0, "ge", 8.0, True])
         self.assertEqual(checks(events, "virustotal_malicious"), [
             ("error", "lookup_unavailable"), ("insufficient_evidence", "lookup_unavailable"),
+            ("insufficient_evidence", "live_budget_deferred"),
             ("no_match", "no_detections"), ("insufficient_evidence", "below_threshold")])
 
     def test_contact_and_attachment_exceptions_do_not_exempt_other_rules(self):

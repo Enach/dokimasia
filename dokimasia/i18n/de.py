@@ -595,6 +595,7 @@ STRINGS = {
         "anchor_missing": "Kein Zahlungsanker verfügbar",
         "input_unavailable": "Erforderliche Eingabe nicht verfügbar",
         "lookup_unavailable": "Abfrage nicht verfügbar",
+        "live_budget_deferred": "Wegen Live-Abfragelimit pro Nachricht zurückgestellt",
         "no_detections": "Keine Treffer gemeldet",
         "recent_own_domain_floor": "Aktuelle Warnung zur eigenen Domain gilt bereits",
         "counts_only": "Zählwerte ohne Vergleich verfügbar",

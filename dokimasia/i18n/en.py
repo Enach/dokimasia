@@ -595,6 +595,7 @@ STRINGS = {
         "anchor_missing": "No payment anchor available",
         "input_unavailable": "Required input unavailable",
         "lookup_unavailable": "Lookup unavailable",
+        "live_budget_deferred": "Deferred past per-message live lookup limit",
         "no_detections": "No detections reported",
         "recent_own_domain_floor": "Recent own-domain warning already applies",
         "counts_only": "Counts available without a comparison",

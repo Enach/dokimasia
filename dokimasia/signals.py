@@ -89,17 +89,7 @@ DEV_SHORT = {
 # registrable domain: a phisher rents an ESP account under its own domain, so facts["registrable
 # _domain"] is then the attacker's host and the mismatch stays hard. Without that anchor test this
 # would be a hole big enough to drive ESP abuse through.
-TRACKER_DOMAINS = {
-    "exct.net", "exacttarget.com",           # Salesforce Marketing Cloud (PlayStation, …)
-    "awstrack.me",                            # Amazon SES click tracking
-    "sendgrid.net", "mandrillapp.com",        # Twilio SendGrid / Mandrill
-    "mailchimpapp.net", "list-manage.com",    # Mailchimp
-    "rs6.net",                                # Constant Contact
-    "spgo.io", "sparkpostmail.com",           # SparkPost
-    "cmail19.com", "createsend.com",          # Campaign Monitor
-    "klclick.com", "klclick1.com",            # Klaviyo
-    "icptrack.com",                           # iContact
-}
+TRACKER_DOMAINS = set(fp_domains.TRACKER_DOMAINS)
 
 
 def _fold(s: str) -> str:
@@ -419,6 +409,32 @@ SHAPE_REQUESTS = ('payment', 'credentials', 'personal_data', 'attachment_open')
 SHAPE_LINK_LIMIT = 256
 
 
+def _is_budget_deferred_vt(entry) -> bool:
+    """True only for an explicit per-mail live_budget deferral (still unknown, never clean)."""
+    return (
+        isinstance(entry, Mapping)
+        and entry.get('status') == 'unknown'
+        and entry.get('reason') == 'live_budget'
+    )
+
+
+def _vt_clean_hosts(vt) -> set[str]:
+    """Hosts with an explicit clean VT result (status=='ok', 0 malicious/suspicious, total>0)."""
+    return {
+        h for h in (
+            ascii_host(v.get('host'))
+            for v in (vt or ())
+            if isinstance(v, Mapping)
+            and v.get('status') == 'ok'
+            and v.get('malicious') == 0
+            and v.get('suspicious') == 0
+            and type(v.get('total')) is int
+            and v['total'] > 0
+        )
+        if h
+    }
+
+
 def shape_link_evidence(msg, vt, *, include_destinations=False) -> dict:
     """Bounded, host-only evidence; never follow a link or perform another VT lookup."""
     from html.parser import HTMLParser
@@ -467,11 +483,10 @@ def shape_link_evidence(msg, vt, *, include_destinations=False) -> dict:
         hosts.update(h for h in targets if h is not None)
         if targets or tenant_domain(host) in TRACKER_DOMAINS:
             redirects.add(host)
-    clean = {ascii_host(v.get('host')) for v in (vt or ()) if v.get('status') == 'ok'
-             and v.get('malicious') == 0 and v.get('suspicious') == 0
-             and type(v.get('total')) is int and v['total'] > 0}
+    clean = _vt_clean_hosts(vt)
     failed = {ascii_host(v.get('host')) for v in (vt or ()) if
-              v.get('status') != 'ok' or v.get('malicious') or v.get('suspicious')}
+              (v.get('status') != 'ok' and not _is_budget_deferred_vt(v))
+              or v.get('malicious') or v.get('suspicious')}
     result = dict(hosts=sorted(hosts), checked=sorted((clean - failed) & hosts),
                   redirects=sorted(redirects), incomplete=incomplete or bool(failed))
     if include_destinations:
@@ -639,8 +654,12 @@ def _tracker_coverage(
             or payment.get('changed') or any(v.get('malicious') or v.get('suspicious') for v in vt)):
         return 'threat'
     if (msg.defects or attachment.get('ocr_timed_out') or attachment.get('budget_exceeded')
-            or any(type(v.get('total')) is not int or v['total'] <= 0
-                   or v.get('malicious') != 0 or v.get('suspicious') != 0 for v in vt)
+            or any(
+                not _is_budget_deferred_vt(v)
+                and (type(v.get('total')) is not int or v['total'] <= 0
+                     or v.get('malicious') != 0 or v.get('suspicious') != 0)
+                for v in vt
+            )
             or attachment_channel.has_blocking_coverage_gap(payment.get('attachment_coverage'))):
         return 'incomplete'
     coverage = shape_link_evidence(msg, vt, include_destinations=True)
@@ -746,8 +765,15 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                  domain_known_link_domains=None,
                  sender_ask_novel: bool = False,
                  composite_drift=None, provider_collision_allowed: bool = False,
-                 provider_collision_soft_allowed: bool = False) -> dict:
+                 provider_collision_soft_allowed: bool = False,
+                 vt_mode: str = "unspecified") -> dict:
     from . import decision_trace as trace, signal_trace
+
+    vt_mode_norm = str(vt_mode or "unspecified").strip().lower()
+    if vt_mode_norm not in {"enabled", "disabled", "dry_run", "unspecified"}:
+        vt_mode_norm = "unspecified"
+    vt_clean_hosts = _vt_clean_hosts(virustotal)
+    vt_active = (vt_mode_norm == "enabled") or (vt_mode_norm == "unspecified" and bool(virustotal))
 
     sets = domain_sets(brands, brand_domains)
     ownership_sets = brand_domains if isinstance(brand_domains, Mapping) else sets
@@ -1260,12 +1286,16 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 trace.check("link_text_mismatch", "suppressed", "first_party")
                 hits.append(f"linktekst {ahost} loopt via eigen trackingdomein {host} (normaal)")
                 continue
+            strict_cov = None
             if candidate:
                 if tracker_coverage_strict is None:
                     tracker_coverage_strict = _tracker_coverage(
                         msg, links, virustotal or (), public_intel or {}, attachment_findings or {},
                         payment or {}, hidden_content or {}, caught)
                     tracker_claim = _contradictory_claim(facts, sets)
+                strict_cov = tracker_coverage_strict
+                if not strict_cov and vt_active and ascii_host(host_l) not in vt_clean_hosts:
+                    strict_cov = "incomplete"
                 explicit = reviewed_provider and not approved
                 if explicit not in tracker_auth:
                     tracker_auth[explicit] = _verified_comparison(msg, authserv, require_header_from=explicit)
@@ -1273,7 +1303,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                     link=link, host=host_l, ahost=ahost, sender=facts['from_domain'], approved=approved,
                     auth_ok=tracker_auth[explicit], brand_claim=foreign_brand or tracker_claim,
                     ambiguous_sender=lk or verified_apple_relay or lookalike(host_l, brand_domains),
-                    coverage=tracker_coverage_strict)
+                    coverage=strict_cov)
                 tracker_decisions.add(decision)
                 if decision == 'approved_host':
                     trace.check("link_text_mismatch", "suppressed", "trusted_link_host")
@@ -1397,12 +1427,16 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 and not _msg_has_unwrapped_conflict
             )
             soft_link_cand = bool(own_bulk_cand or bulk_third_party_cand or same_sld_tld_pair)
+            soft_cov = None
             if soft_link_cand and canonical_url_ok and not suspicious_tail:
                 if tracker_coverage_soft is None:
                     tracker_coverage_soft = _tracker_coverage(
                         msg, links, virustotal or (), public_intel or {}, attachment_findings or {},
                         payment or {}, hidden_content or {}, caught,
                         allow_benign_duplicates=True, link_occ=link_occ)
+                soft_cov = tracker_coverage_soft
+                if not soft_cov and vt_active and ascii_host(host_l) not in vt_clean_hosts:
+                    soft_cov = "incomplete"
             opaque_wrapper_soft = bool(
                 soft_link_cand
                 and canonical_url_ok
@@ -1410,7 +1444,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 and not has_sensitive_link_term
                 and not cross_domain_reply
                 and _verified_comparison(msg, authserv, require_header_from=False)
-                and tracker_coverage_soft == ""
+                and soft_cov == ""
                 and not link_occ["truncated"]
                 and not link_occ["incomplete"]
                 and not link_occ["duplicate_conflicts"]
@@ -1452,6 +1486,8 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 if (
                     link_occ["truncated"]
                     or link_occ["incomplete"]
+                    or soft_cov == "incomplete"
+                    or strict_cov == "incomplete"
                     or tracker_coverage_soft == "incomplete"
                     or tracker_coverage_strict == "incomplete"
                 ):
@@ -1480,8 +1516,11 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     for vt in virustotal or ():
         vt_status = vt.get('status')
         if vt_status != 'ok':
-            outcome = "error" if vt_status in ("timeout", "api_error", "invalid") else "insufficient_evidence"
-            trace.check("virustotal_malicious", outcome, "lookup_unavailable")
+            if _is_budget_deferred_vt(vt):
+                trace.check("virustotal_malicious", "insufficient_evidence", "live_budget_deferred")
+            else:
+                outcome = "error" if vt_status in ("timeout", "api_error", "invalid") else "insufficient_evidence"
+                trace.check("virustotal_malicious", outcome, "lookup_unavailable")
             continue
         malicious = vt.get('malicious', 0)
         suspicious = vt.get('suspicious', 0)

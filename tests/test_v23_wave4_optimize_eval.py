@@ -434,11 +434,14 @@ def simulate_a6_vt_selection(
 
 
 class Wave4A6OfflineVTEvaluationTests(unittest.TestCase):
-    """Wave 4.3: offline-only A6 evaluation while verifying live virustotal.py remains unchanged."""
+    """Offline A6 comparator plus live virustotal.py cache-first priority verification."""
 
-    def test_live_virustotal_behavior_unchanged_and_offline_a6_tradeoffs_measured(self) -> None:
-        # 1. Confirm live virustotal.py constants & selection remain untouched (A6 PENDING).
+    def test_live_virustotal_a6_and_offline_tradeoffs_measured(self) -> None:
+        # 1. Confirm live virustotal.py A6 constants and compatibility alias.
         self.assertEqual(virustotal.MAX_HOSTS, 3)
+        self.assertEqual(virustotal.MAX_CANDIDATE_HOSTS, 12)
+        self.assertEqual(virustotal.MAX_LIVE_HOSTS, 3)
+        self.assertEqual(virustotal.MAX_MAIL_LIVE_HOSTS, 10)
 
         # 2. Offline A6 replay across all required host/cache/quota scenarios.
         scenarios = [
@@ -505,6 +508,64 @@ class Wave4A6OfflineVTEvaluationTests(unittest.TestCase):
         self.assertEqual(cache_first["malicious_caught"], 4)
         self.assertEqual([h["host"] for h in cache_first["lost_hits"]], ["busy-host.example.com"])
         self.assertGreaterEqual(cache_first["cache_hits"], 1)
+
+        # 3. Verify live virustotal.lookup() matches A6 cache-first priority guarantees.
+        from tests._fake_store import Store
+        store = Store(":memory:")
+        store.mailbox = "robin@example.com"
+        try:
+            now = 1794900001.0
+            store.vt_cache_put(
+                "click.tracker.example",
+                {"host": "click.tracker.example", "status": "ok", "malicious": 0, "suspicious": 0, "total": 90},
+                now=now,
+                ttl=virustotal.HOST_TTL,
+            )
+            msg = EmailMessage()
+            msg["From"] = "Vendor <news@vendor.example>"
+            msg["Subject"] = "Update"
+            msg.set_content(
+                "https://click.tracker.example/1 https://cdn.vendor.example/2 "
+                "https://docs.vendor.example/3 https://bit.ly/evil4"
+            )
+            fetched: list[str] = []
+
+            def fake_fetch(host: str, _key: str) -> dict:
+                fetched.append(host)
+                mal = 15 if host in {"bit.ly", "portal.vendor.example"} else 0
+                return {"host": host, "status": "ok", "malicious": mal, "suspicious": 0, "total": 90}
+
+            with unittest.mock.patch.object(virustotal, "fetch", side_effect=fake_fetch):
+                rows = virustotal.lookup(
+                    msg,
+                    store,
+                    api_key="TEST",
+                    now=now + 1,
+                    sender_domain="vendor.example",
+                    approved_tracker_hosts=("click.tracker.example",),
+                )
+            by_host = {r["host"]: r for r in rows}
+            self.assertTrue(by_host["click.tracker.example"]["cached"])
+            self.assertEqual(by_host["bit.ly"]["malicious"], 15)
+            self.assertEqual(len(fetched), 3)
+
+            # Compromised familiar first-party host is still checked and caught.
+            msg2 = EmailMessage()
+            msg2["From"] = "Vendor <news@vendor.example>"
+            msg2["Subject"] = "Portal"
+            msg2.set_content("https://portal.vendor.example/login")
+            with unittest.mock.patch.object(virustotal, "fetch", side_effect=fake_fetch):
+                rows2 = virustotal.lookup(
+                    msg2,
+                    store,
+                    api_key="TEST",
+                    now=now + 65,
+                    sender_domain="vendor.example",
+                )
+            self.assertEqual(rows2[0]["host"], "portal.vendor.example")
+            self.assertEqual(rows2[0]["malicious"], 15)
+        finally:
+            store.close()
 
 
 def evaluate_a7_skip_candidate(
