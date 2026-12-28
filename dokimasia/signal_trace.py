@@ -19,6 +19,7 @@ REASONS = CHECKS | frozenset({
     "mature_known_sender", "no_collision_reported", "no_eligible_domains", "established_domain",
     "sender_ineligible", "inspection_incomplete", "no_external_hosts", "known_hosts",
     "account_missing", "baseline_insufficient", "bulk_mail", "auth_unavailable", "auth_passed",
+    "live_budget_deferred",
 })
 
 

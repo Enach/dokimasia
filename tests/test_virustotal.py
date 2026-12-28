@@ -123,7 +123,14 @@ class VTTest(unittest.TestCase):
                    ' '.join('https://'+h for h in ['a.example', 'a.example', 'b.example', 'c.example', 'd.example']))
         rows, fetch = self.lookup(msg, own_domain='example.com')
         self.assertEqual(fetch.call_count, 3)
-        self.assertEqual({r['host'] for r in rows}, {'a.example', 'b.example', 'c.example'})
+        by_host = {r['host']: r for r in rows}
+        self.assertEqual({h for h, r in by_host.items() if r['status'] == 'ok'},
+                         {'a.example', 'b.example', 'c.example'})
+        self.assertEqual(by_host['d.example']['status'], 'unknown')
+        self.assertEqual(by_host['d.example']['reason'], 'live_budget')
+        self.assertNotIn('example.com', by_host)
+        self.assertNotIn('a.example.com', by_host)
+        self.assertNotIn('a.local', by_host)
 
     def test_plain_html_shared_parser_no_attachment(self):
         msg = mail()
@@ -450,6 +457,182 @@ class VTTest(unittest.TestCase):
             finally:
                 for _ in range(acquired):
                     vt._SLOTS.release()
+
+    def test_a6_twelve_warm_mixed_and_cold_candidates_respect_bounds(self):
+        hosts = [f'h{i}.example' for i in range(1, 16)]
+        # Warm 12 hosts -> all 12 served from cache with zero live fetches and zero quota spend.
+        for h in hosts[:12]:
+            self.s.vt_cache_put(h, dict(self.fixtures['zero'], host=h), now=self.now, ttl=vt.HOST_TTL)
+        msg12 = mail(' '.join(f'https://{h}/p?secret=tok' for h in hosts[:12]))
+        rows, fetch = self.lookup(msg12, result='zero')
+        self.assertEqual(fetch.call_count, 0)
+        self.assertEqual(len(rows), 12)
+        self.assertTrue(all(r.get('cached') and r['status'] == 'ok' for r in rows))
+        self.assertEqual(self.s._rows('SELECT * FROM vt_counts'), [])
+
+        # Mixed 15 hosts: 3 warm + 12 cold -> bounded to 12 candidates, 3 warm + 3 live + 6 live_budget.
+        s2 = Store(':memory:')
+        s2.mailbox = 'robin@example.com'
+        try:
+            for h in hosts[:3]:
+                s2.vt_cache_put(h, dict(self.fixtures['zero'], host=h), now=self.now, ttl=vt.HOST_TTL)
+            msg15 = mail(' '.join(f'https://{h}/x' for h in hosts) + f' https://{hosts[0]}/dup')
+            with patch.object(vt, 'fetch', side_effect=lambda h, k: dict(self.fixtures['zero'], host=h)) as fetch2:
+                rows2 = vt.lookup(msg15, s2, api_key='TEST_KEY', now=self.now)
+            self.assertEqual(len(rows2), 12)
+            self.assertEqual(fetch2.call_count, 3)
+            self.assertEqual(sum(bool(r.get('cached')) for r in rows2), 3)
+            self.assertEqual(sum(r['status'] == 'ok' and not r.get('cached') for r in rows2), 3)
+            deferred = [r for r in rows2 if r['status'] == 'unknown' and r.get('reason') == 'live_budget']
+            self.assertEqual(len(deferred), 6)
+        finally:
+            s2.close()
+
+    def test_a6_late_qr_host_not_crowded_out_by_twelve_footer_links(self):
+        footers = [f'footer{i}.ordinary.example' for i in range(1, 13)]
+        # Warm the first footer so 1 live slot is freed even under follow_up_enabled=False.
+        self.s.vt_cache_put(footers[0], dict(self.fixtures['zero'], host=footers[0]),
+                            now=self.now, ttl=vt.HOST_TTL)
+        msg = mail(' '.join(f'https://{h}/info' for h in footers))
+        fetched = []
+
+        def fake(host, key):
+            fetched.append(host)
+            mal = 20 if host == 'qr-drop.evil.example' else 0
+            return {'host': host, 'status': 'ok', 'malicious': mal, 'suspicious': 0, 'total': 90}
+
+        with patch.object(vt, 'fetch', side_effect=fake):
+            rows = vt.lookup(
+                msg, self.s, api_key='TEST_KEY', now=self.now,
+                sender_domain='ordinary.example',
+                qr_ocr_att_hosts=('qr-drop.evil.example',),
+            )
+        by_host = {r['host']: r for r in rows}
+        self.assertEqual(len(rows), 12)
+        self.assertIn('qr-drop.evil.example', by_host)
+        self.assertEqual(by_host['qr-drop.evil.example']['priority'], vt.PRIORITY_QR_OCR_ATT)
+        self.assertEqual(by_host['qr-drop.evil.example']['status'], 'ok')
+        self.assertEqual(by_host['qr-drop.evil.example']['malicious'], 20)
+        self.assertEqual(len(fetched), 3)
+        self.assertIn('qr-drop.evil.example', fetched)
+
+    def test_a6_priority_ranking_and_compromised_familiar_first_party_still_caught(self):
+        msg = EmailMessage()
+        msg['From'] = 'Acme <news@acme.example>'
+        msg['Subject'] = 'Notice'
+        msg['Authentication-Results'] = 'mail.example.com; dmarc=pass header.from=acme.example'
+        msg.set_content(
+            '<a href="https://news.r.af.d.sendibt2.com/tr/cl/AAA">https://www.acme.example/home</a> '
+            '<a href="https://portal.acme.example/account">Account</a> '
+            '<a href="https://novel-saas.example/form">Form</a> '
+            '<a href="https://bit.ly/short1">Short</a> '
+            '<a href="https://phish-mismatch.example/login">https://www.paypal.com/signin</a>',
+            subtype='html',
+        )
+        # 1. With follow_up_enabled=True, Priority 0 (mismatch), 1 (shortener), 2 (QR) win the 3 live slots,
+        #    while sender-own tracker stays Priority 5 (never misclassified as Priority 0 mismatch).
+        fetched = []
+
+        def fake(host, key):
+            fetched.append(host)
+            return dict(self.fixtures['zero'], host=host)
+
+        with patch.object(vt, 'fetch', side_effect=fake):
+            rows = vt.lookup(
+                msg, self.s, api_key='TEST_KEY', now=self.now,
+                sender_domain='acme.example',
+                qr_ocr_att_hosts=('qr-only.example',),
+                follow_up_enabled=True,
+            )
+        by_host = {r['host']: r for r in rows}
+        self.assertEqual(by_host['phish-mismatch.example']['priority'], vt.PRIORITY_MISMATCH)
+        self.assertEqual(by_host['bit.ly']['priority'], vt.PRIORITY_SHORTENER)
+        self.assertEqual(by_host['qr-only.example']['priority'], vt.PRIORITY_QR_OCR_ATT)
+        self.assertEqual(by_host['novel-saas.example']['priority'], vt.PRIORITY_NOVEL)
+        self.assertEqual(by_host['portal.acme.example']['priority'], vt.PRIORITY_FAMILIAR)
+        self.assertEqual(by_host['news.r.af.d.sendibt2.com']['priority'], vt.PRIORITY_TRACKER)
+        self.assertEqual(set(fetched), {'phish-mismatch.example', 'bit.ly', 'qr-only.example'})
+        for deferred_h in ('novel-saas.example', 'portal.acme.example', 'news.r.af.d.sendibt2.com'):
+            self.assertEqual(by_host[deferred_h]['status'], 'unknown')
+            self.assertEqual(by_host[deferred_h]['reason'], 'live_budget')
+
+        # 2. Compromised familiar first-party site in positions 1..3 is STILL caught under default mode.
+        s2 = Store(':memory:')
+        s2.mailbox = 'robin@example.com'
+        try:
+            msg_comp = mail('https://portal.ordinary.example/login https://novel1.example/a '
+                            'https://novel2.example/b https://bit.ly/c')
+            with patch.object(vt, 'fetch', side_effect=lambda h, k: {
+                'host': h, 'status': 'ok',
+                'malicious': 25 if h == 'portal.ordinary.example' else 0,
+                'suspicious': 0, 'total': 90,
+            }) as f2:
+                rows_comp = vt.lookup(msg_comp, s2, api_key='TEST_KEY', now=self.now,
+                                      sender_domain='ordinary.example')
+            self.assertEqual(f2.call_count, 3)
+            comp_map = {r['host']: r for r in rows_comp}
+            self.assertEqual(comp_map['portal.ordinary.example']['status'], 'ok')
+            self.assertEqual(comp_map['portal.ordinary.example']['malicious'], 25)
+            self.assertEqual(comp_map['bit.ly']['status'], 'unknown')
+            self.assertEqual(comp_map['bit.ly']['reason'], 'live_budget')
+        finally:
+            s2.close()
+
+    def test_a6_deferred_unknown_never_in_checked_and_enabled_empty_vt_fails_closed(self):
+        import sys
+        sys.path.insert(0, str(pathlib.Path(__file__).parent))
+        from gap_fixtures import config, Box, FrozenBaseline
+        from dokimasia import main
+
+        brevo = 'https://news.r.af.d.sendibt2.com/tr/cl/XYZ-123'
+        msg = EmailMessage()
+        msg['From'] = 'Desk <news@acme-news.org>'
+        msg['Subject'] = 'Weekly digest'
+        msg['Authentication-Results'] = 'mail.example.com; dmarc=pass header.from=acme-news.org'
+        msg['Message-ID'] = '<a6-tracker-mode@acme-news.org>'
+        msg.set_content(
+            f'<a href="{brevo}">https://www.acme-news.org/home</a> '
+            '<a href="https://footer-deferred.example/about">About</a>',
+            subtype='html',
+        )
+
+        # Deferred host must NEVER enter shape_link_evidence['checked'].
+        ev = signals.shape_link_evidence(
+            msg,
+            [
+                {'host': 'news.r.af.d.sendibt2.com', 'status': 'ok', 'malicious': 0, 'suspicious': 0, 'total': 90},
+                {'host': 'footer-deferred.example', 'status': 'unknown', 'reason': 'live_budget', 'priority': 3},
+            ],
+        )
+        self.assertIn('news.r.af.d.sendibt2.com', ev['checked'])
+        self.assertNotIn('footer-deferred.example', ev['checked'])
+        self.assertFalse(ev['incomplete'])
+
+        # Via main.process_uid: enabled VT returning [] (e.g. failed lookup) fails closed on tracker;
+        # keyless and dry_run keep v23 non-VT provider suppression.
+        safe_model = classify.Verdict(verdict='safe', confidence=0.9, category='notification', reasons=['TEST safe'])
+        for label, env_patch, dry_run, expect_floor in (
+            ('enabled_empty_fails_closed', {'VIRUSTOTAL_API_KEY': 'TEST_KEY'}, False, 'suspicious'),
+            ('keyless_retains_v23', {'VIRUSTOTAL_API_KEY': ''}, False, 'safe'),
+            ('dry_run_retains_v23', {'VIRUSTOTAL_API_KEY': 'TEST_KEY'}, True, 'safe'),
+        ):
+            with self.subTest(label=label):
+                s = Store(':memory:')
+                cfg = config()
+                s.mailbox = cfg.imap.mailbox
+                s.set_uidvalidity(cfg.imap.mailbox, 1)
+                box = Box(msg.as_bytes(), history=40)
+                with patch.dict('os.environ', env_patch), \
+                     patch.object(vt, 'lookup', return_value=[]), \
+                     patch.object(classify, 'call', return_value=safe_model), \
+                     patch.object(classify, 'api_key_from_env', return_value='TEST'), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    main.process_uid(cfg, s, box, 1, dry_run=dry_run, baseline=FrozenBaseline({}))
+                if not dry_run:
+                    row = s._rows('SELECT decision_evidence FROM mail WHERE uid=1')[0]
+                    dec_ev = json.loads(row['decision_evidence'])
+                    self.assertEqual(dec_ev['floor'], expect_floor)
+                s.close()
 
 from tests.instance_fixture import module_hooks as _inst_hooks
 setUpModule, tearDownModule = _inst_hooks()

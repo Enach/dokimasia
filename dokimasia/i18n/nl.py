@@ -595,6 +595,7 @@ STRINGS = {
         "anchor_missing": "Geen betalingsanker beschikbaar",
         "input_unavailable": "Vereiste invoer niet beschikbaar",
         "lookup_unavailable": "Opzoeking niet beschikbaar",
+        "live_budget_deferred": "Uitgesteld door live-opzoeklimiet per bericht",
         "no_detections": "Geen detecties gemeld",
         "recent_own_domain_floor": "Recente waarschuwing voor eigen domein geldt al",
         "counts_only": "Tellingen beschikbaar zonder vergelijking",
