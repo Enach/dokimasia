@@ -1942,9 +1942,201 @@ class ProfileScopeInvestigatorPgTests(DecisionFixture, unittest.TestCase):
             [("INBOX",)],
         )
 
+    def test_pr2_verified_spam_to_junk_suppresses_soft_phase1_review_unavailable(self):
+        from hashlib import sha256
+        raw = _make_mail(140, sender="Promo <news@evershipped.example>", message_id="<p2-140@evershipped.example>")
+        raw_sha = sha256(raw).hexdigest()
+        box = _RealProtocolBox({}, uidvalidity=777)
+
+        def missing_fetch(uid: int) -> bytes:
+            raise RuntimeError(f"FETCH {uid} returned no body")
+
+        box.fetch_raw = missing_fetch
+        self.store.set_uidvalidity(self.mailbox, 777)
+        with self.store.db.cursor() as cur:
+            cur.execute("INSERT INTO dokimasia.mailbox(addr, owner) VALUES (%s, 'user') ON CONFLICT DO NOTHING", (self.mailbox,))
+            cur.execute(
+                """INSERT INTO dokimasia.card_action
+                    (nonce, action, mailbox, addr, mid, source_folder, uid, uidvalidity, minted_at, used_at, result)
+                VALUES ('eff-140', 'spam_to_junk', %s, 'news@evershipped.example',
+                        '<p2-140@evershipped.example>', 'INBOX', 140, 777, now(), now(), 'done')""",
+                (self.mailbox,),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.profile_decision_source
+                    (mailbox, uidvalidity, uid, snapshot_digest, reason, dossier)
+                VALUES (%s, 777, 140, %s, 'source_unbound', '{}'::jsonb)
+                RETURNING source_key""",
+                (self.mailbox, raw_sha),
+            )
+            source_key = int(cur.fetchone()[0])
+            cur.execute(
+                """INSERT INTO dokimasia.decision
+                    (mailbox, kind, source_id, source_version, source_digest, source_folder,
+                     profile_source_key, published_at, deadline)
+                VALUES (%s, 'mail', '777:140', 1, %s, 'INBOX', %s, now(), now() + interval '7 days')
+                RETURNING id""",
+                (self.mailbox, raw_sha, source_key),
+            )
+            dec_id = int(cur.fetchone()[0])
+            cur.execute(
+                """INSERT INTO dokimasia.profile_action_outbox
+                    (mailbox, decision_id, version, effective_action, reason,
+                     manual_folder, manual_uidvalidity, manual_uid, manual_digest,
+                     manual_sender, manual_mid, manual_version, manual_effect_ref, manual_cohort)
+                VALUES (%s, %s, 'profile_manual_v1', 'spam_to_junk', 'manual_spam',
+                        'INBOX', 777, 140, %s, 'news@evershipped.example', '<p2-140@evershipped.example>', 1, 'eff-140', 1)
+                RETURNING action_id""",
+                (self.mailbox, dec_id, raw_sha),
+            )
+            act_id = int(cur.fetchone()[0])
+            cur.execute(
+                "INSERT INTO dokimasia.profile_action_receipt(action_id, status, reason, proof) VALUES (%s, 'succeeded', 'moved', '{}'::jsonb)",
+                (act_id,),
+            )
+
+        jid = investigator_worker.enqueue_job(
+            self.store, mailbox=self.mailbox, uidvalidity=777, uid=140,
+            message_id="<p2-140@evershipped.example>",
+            gate_reasons=["phase1_review"], phase1_level=1, phase1_verdict="review",
+            phase1_confidence=0.65, hold_alert=True,
+            payload={
+                "delivery_sha256": raw_sha,
+                "raw_sha256": raw_sha,
+                "facts": {"from_addr": "news@evershipped.example"},
+                "signals": {"hard": False, "hard_hits": []},
+                "decision": {"reasons": ["Rspamd soft review"]},
+            },
+        )
+        job = investigator_worker.claim_next_job(self.store.db, self.mailbox)
+        res = investigator_worker.process_one_job(
+            self.store.db, self.cfg, box, job, store=self.store,
+            transport=lambda _m, _c: self.fail("LLM should not be called"),
+        )
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["outcome"], "message_unavailable")
+        self.assertTrue(res.get("suppressed"))
+        self.assertEqual(
+            self.query("SELECT status, error_detail FROM dokimasia.investigator_job WHERE job_id = %s", (jid,)),
+            [("completed", "message_unavailable_soft_gone")],
+        )
+        # Confirmed removal of soft level-1 phase1_review-only mail suppresses fallback_alert.
+        self.assertEqual(
+            self.query("SELECT outcome FROM dokimasia.investigator_outbox WHERE job_id = %s", (jid,)),
+            [],
+        )
+
+        # In-flight restore_inbox referencing that spam_to_junk MUST veto confirmed removal!
+        with self.store.db.cursor() as cur:
+            cur.execute(
+                """INSERT INTO dokimasia.card_action
+                    (nonce, action, mailbox, addr, mid, source_folder, uid, uidvalidity, minted_at, used_at, result)
+                VALUES ('eff-140-restore', 'restore_inbox', %s, 'news@evershipped.example',
+                        '<p2-140@evershipped.example>', 'Junk', 140, 777, now(), now(), 'wacht')""",
+                (self.mailbox,),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.profile_action_outbox
+                    (mailbox, decision_id, version, effective_action, reason, status,
+                     manual_folder, manual_uidvalidity, manual_uid, manual_digest,
+                     manual_sender, manual_mid, manual_version, manual_effect_ref, original_action_id, manual_cohort)
+                VALUES (%s, %s, 'profile_manual_v1', 'restore_inbox', 'manual_restore', 'pending',
+                        'Junk', 777, 140, %s, 'news@evershipped.example', '<p2-140@evershipped.example>', 1, 'eff-140-restore', %s, 1)""",
+                (self.mailbox, dec_id, raw_sha, act_id),
+            )
+            confirmed_after_restore, _ = investigator_worker._has_confirmed_removal_proof(
+                cur, self.mailbox, 777, 140, delivery_sha256=raw_sha,
+            )
+            self.assertFalse(confirmed_after_restore)
+
+    def test_pr2_absent_from_searched_skips_impossible_inbox_flag_but_retains_portal_alert(self):
+        from hashlib import sha256
+        raw = _make_mail(141, sender="Promo <news@evershipped.example>", message_id="<p2-141@evershipped.example>")
+        raw_sha = sha256(raw).hexdigest()
+        box = _RealProtocolBox({}, uidvalidity=777)
+
+        def missing_fetch(uid: int) -> bytes:
+            raise RuntimeError(f"FETCH {uid} returned no body")
+
+        box.fetch_raw = missing_fetch
+        self.store.set_uidvalidity(self.mailbox, 777)
+        jid = investigator_worker.enqueue_job(
+            self.store, mailbox=self.mailbox, uidvalidity=777, uid=141,
+            message_id="<p2-141@evershipped.example>",
+            gate_reasons=["phase1_review"], phase1_level=1, phase1_verdict="review",
+            phase1_confidence=0.65, hold_alert=True,
+            payload={
+                "delivery_sha256": raw_sha,
+                "raw_sha256": raw_sha,
+                "facts": {"from_addr": "news@evershipped.example"},
+                "signals": {"hard": False, "hard_hits": []},
+                "decision": {"reasons": ["Rspamd soft review"]},
+            },
+        )
+        job = investigator_worker.claim_next_job(self.store.db, self.mailbox)
+        res = investigator_worker.process_one_job(
+            self.store.db, self.cfg, box, job, store=self.store,
+            transport=lambda _m, _c: self.fail("LLM should not be called"),
+        )
+        self.assertEqual(res["outcome"], "message_unavailable")
+        self.assertFalse(res.get("suppressed", False))
+        self.assertEqual(
+            self.query("SELECT outcome FROM dokimasia.investigator_outbox WHERE job_id = %s", (jid,)),
+            [("fallback_alert",)],
+        )
+        # Drain outbox: impossible INBOX flag is skipped cleanly, Portal alert is still retained!
+        box.profile_flag_calls.clear()
+        drained = investigator_worker.drain_outbox(self.store, self.cfg, box)
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]["outcome"], "fallback_alert")
+        self.assertEqual(drained[0]["detail"], "message_not_in_inbox")
+        self.assertTrue(drained[0]["alert_emitted"])
+        self.assertEqual(box.profile_flag_calls, [])
+        self.assertEqual([c for c in box.calls if c[0] == "FLAG"], [])
+        self.assertEqual(
+            self.query("SELECT count(*) FROM dokimasia.alerts WHERE mailbox = %s", (self.mailbox,)),
+            [(1,)],
+        )
+
+    def test_pr2_inconclusive_refetch_retries_then_fails_closed(self):
+        box = _RealProtocolBox({}, uidvalidity=999)  # UIDVALIDITY mismatch -> inconclusive!
+        self.store.set_uidvalidity(self.mailbox, 777)
+        jid = investigator_worker.enqueue_job(
+            self.store, mailbox=self.mailbox, uidvalidity=777, uid=142,
+            message_id="<p2-142@transient.example>",
+            gate_reasons=["phase1_review"], phase1_level=1, phase1_verdict="review",
+            phase1_confidence=0.65, hold_alert=True,
+            payload={"facts": {"from_addr": "alice@transient.example"}, "decision": {"reasons": ["Soft"]}},
+        )
+        # Attempt 1 (< max_attempts=2) -> requeued for transient retry, no premature fallback
+        job1 = investigator_worker.claim_next_job(self.store.db, self.mailbox, max_attempts=2)
+        res1 = investigator_worker.process_one_job(
+            self.store.db, self.cfg, box, job1, store=self.store, max_attempts=2,
+            transport=lambda _m, _c: self.fail("LLM should not be called"),
+        )
+        self.assertEqual(res1["status"], "queued")
+        self.assertEqual(res1["outcome"], "retry")
+        self.assertEqual(
+            self.query("SELECT outcome FROM dokimasia.investigator_outbox WHERE job_id = %s", (jid,)),
+            [],
+        )
+        # Attempt 2 (== max_attempts=2) -> fails closed with fallback_alert
+        job2 = investigator_worker.claim_next_job(self.store.db, self.mailbox, max_attempts=2)
+        res2 = investigator_worker.process_one_job(
+            self.store.db, self.cfg, box, job2, store=self.store, max_attempts=2,
+            transport=lambda _m, _c: self.fail("LLM should not be called"),
+        )
+        self.assertEqual(res2["status"], "completed")
+        self.assertEqual(res2["outcome"], "message_unavailable")
+        self.assertEqual(
+            self.query("SELECT outcome FROM dokimasia.investigator_outbox WHERE job_id = %s", (jid,)),
+            [("fallback_alert",)],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
 
 from tests.instance_fixture import module_hooks as _inst_hooks
 setUpModule, tearDownModule = _inst_hooks()
+

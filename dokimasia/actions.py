@@ -201,7 +201,42 @@ SENT_FOLDER_SEGMENTS = frozenset({
     "posta inviata",
 })
 
+DRAFT_FOLDER_SEGMENTS = frozenset({
+    "draft",
+    "drafts",
+    "concept",
+    "concepten",
+    "entwürfe",
+    "entwuerfe",
+    "brouillons",
+    "borradores",
+    "bozze",
+})
+
 _FOLDER_SPLIT_RE = re.compile(r"[/\\.]")
+_MUTF7_SHIFT_RE = re.compile(r"&([A-Za-z0-9+,]*)-")
+
+
+def decode_imap_utf7(name: str) -> str:
+    """Best-effort RFC 3501 modified UTF-7 decoder for display/alias checks (never mutates wire identity)."""
+    raw = str(name or "")
+    if "&" not in raw:
+        return raw
+    import base64
+
+    def _repl(match: re.Match[str]) -> str:
+        token = match.group(1)
+        if not token:
+            return "&"
+        b64 = token.replace(",", "/")
+        pad = (-len(b64)) % 4
+        try:
+            data = base64.b64decode(b64 + ("=" * pad), validate=False)
+            return data.decode("utf-16-be")
+        except Exception:
+            return match.group(0)
+
+    return _MUTF7_SHIFT_RE.sub(_repl, raw)
 
 
 def quote_imap_mailbox(name: str) -> str:
@@ -214,11 +249,18 @@ def _folder_segments(folder: str) -> list[str]:
     raw = (folder or "").strip().strip('"').strip()
     if not raw:
         return []
+    candidates = [raw]
+    decoded = decode_imap_utf7(raw)
+    if decoded != raw:
+        candidates.append(decoded)
     segments: list[str] = []
-    for part in _FOLDER_SPLIT_RE.split(raw):
-        norm = " ".join(part.strip().lower().split())
-        if norm:
-            segments.append(norm)
+    seen: set[str] = set()
+    for text in candidates:
+        for part in _FOLDER_SPLIT_RE.split(text):
+            norm = " ".join(part.strip().lower().split())
+            if norm and norm not in seen:
+                seen.add(norm)
+                segments.append(norm)
     return segments
 
 
@@ -246,6 +288,89 @@ def is_forbidden_folder(folder: str, box=None) -> bool:
     if any(seg in FORBIDDEN_FOLDER_SEGMENTS for seg in _folder_segments(folder)):
         return True
     return _box_special_use(box, folder, r"\trash") or _box_special_use(box, folder, r"\junk")
+
+
+def is_draft_folder(folder: str, box=None) -> bool:
+    """True for Drafts / Concepten / Entwürfe / Brouillons or RFC 6154 ``\\Drafts``."""
+    if any(seg in DRAFT_FOLDER_SEGMENTS for seg in _folder_segments(folder)):
+        return True
+    return _box_special_use(box, folder, r"\drafts")
+
+
+def is_nonselectable_folder(folder: str, box=None) -> bool:
+    """True when the IMAP server marks `folder` with ``\\Noselect`` or ``\\NonExistent``."""
+    return (
+        _box_special_use(box, folder, r"\noselect")
+        or _box_special_use(box, folder, r"\nonexistent")
+    )
+
+
+def folder_matches_exclude(folder: str, patterns) -> bool:
+    """Case-insensitive exact or child-hierarchy match across ``/`` and ``.`` separators."""
+    raw = (folder or "").strip().strip('"').strip()
+    if not raw or not patterns:
+        return False
+    forms = {raw.lower()}
+    decoded = decode_imap_utf7(raw).strip()
+    if decoded:
+        forms.add(decoded.lower())
+    for pat in patterns:
+        clean_pat = str(pat or "").strip().strip('"').strip()
+        if not clean_pat:
+            continue
+        pat_forms = {clean_pat.lower()}
+        pat_dec = decode_imap_utf7(clean_pat).strip()
+        if pat_dec:
+            pat_forms.add(pat_dec.lower())
+        for f_low in forms:
+            for p_low in pat_forms:
+                if f_low == p_low:
+                    return True
+                p_trim = p_low.rstrip("/.")
+                if p_trim and (
+                    f_low == p_trim
+                    or f_low.startswith(p_trim + "/")
+                    or f_low.startswith(p_trim + ".")
+                ):
+                    return True
+    return False
+
+
+def is_context_excluded_folder(
+    folder: str,
+    *,
+    box=None,
+    review_folder: str = "",
+    spam_folder: str = "",
+    context_exclude=(),
+    allow_quarantine: bool = False,
+) -> bool:
+    """Authoritative exclusion predicate for read-only IMAP context search (and optional refetch).
+
+    Always rejects empty names, Trash/Junk/Spam (and configured spam + descendants), Drafts,
+    ``\\Noselect``/``\\NonExistent``, and any folder matching `context_exclude`. Rejects
+    review/quarantine folders unless `allow_quarantine=True` (reserved strictly for targeted
+    delivery refetch, never history searches).
+    """
+    clean = (folder or "").strip().strip('"').strip()
+    if not clean:
+        return True
+    if is_forbidden_folder(clean, box=box):
+        return True
+    if is_draft_folder(clean, box=box):
+        return True
+    if is_nonselectable_folder(clean, box=box):
+        return True
+    spam_clean = (spam_folder or "").strip()
+    if spam_clean and spam_clean.lower() != "auto" and folder_matches_exclude(clean, (spam_clean,)):
+        return True
+    if not allow_quarantine:
+        quarantine_names = [n for n in (review_folder, DEFAULT_QUARANTINE_FOLDER, *KNOWN_QUARANTINE_FOLDERS) if n]
+        if folder_matches_exclude(clean, quarantine_names):
+            return True
+    if context_exclude and folder_matches_exclude(clean, context_exclude):
+        return True
+    return False
 
 
 def is_sent_folder(folder: str, box=None) -> bool:

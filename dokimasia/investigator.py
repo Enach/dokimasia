@@ -963,13 +963,14 @@ class ToolBelt:
         try:
             self.box.select(prev_folder, readonly=restore_readonly)
         except Exception as exc:
+            safe_prev = "INBOX" if not restore_readonly else "<folder>"
             log.error(
-                "investigator ToolBelt failed to restore folder %s (readonly=%s): %s",
-                prev_folder, restore_readonly, exc,
+                "investigator ToolBelt failed to restore %s (readonly=%s): %s",
+                safe_prev, restore_readonly, type(exc).__name__,
             )
             if not restore_readonly:
                 raise imap_context.ImapRestoreError(
-                    f"failed to restore writable {prev_folder}: {type(exc).__name__}"
+                    f"failed to restore writable INBOX: {type(exc).__name__}"
                 ) from exc
 
     def _wrap_messages(self, items: list[dict], *, snippet_cap: int = 1000) -> list[dict]:
@@ -982,7 +983,7 @@ class ToolBelt:
             raw_display_name = imap_context.strip_invisible_text(str(item.get("display_name") or ""))[:120]
             entry = {
                 "direction": str(item.get("direction") or "inbound"),
-                "folder": str(item.get("folder") or ""),
+                "folder": imap_context.opaque_folder_label(item),
                 "date": str(item.get("date") or ""),
                 "from_addr": str(item.get("from_addr") or ""),
                 "display_name": self.wrap_untrusted(raw_display_name) if raw_display_name else "",
@@ -1057,15 +1058,26 @@ class ToolBelt:
             return default
         return max(lo, min(hi, val))
 
-    def _resolved_imap_folders(self) -> tuple[str, ...]:
+    def _resolved_imap_scope(self) -> imap_context.ContextScope:
         ctx = self.message_context
-        raw = tuple(ctx.get("folders") or ("INBOX", "Archive", "Sent"))
-        return imap_context.resolve_context_folders(
+        raw = (
+            tuple(ctx["folders"])
+            if "folders" in ctx and ctx["folders"] is not None
+            else ("INBOX", "Archive", "Sent")
+        )
+        return imap_context.resolve_context_scope(
             self.box,
             preferred=raw,
             sent_folder=str(ctx.get("sent_folder") or ""),
             archive_folder=str(ctx.get("archive_folder") or ""),
+            review_folder=str(ctx.get("review_folder") or ""),
+            spam_folder=str(ctx.get("spam_folder") or ""),
+            context_extra=tuple(ctx.get("context_extra") or ()),
+            context_exclude=tuple(ctx.get("context_exclude") or ()),
         )
+
+    def _resolved_imap_folders(self) -> tuple[str, ...]:
+        return self._resolved_imap_scope().folders
 
     def _tool_get_thread_history(self, args: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], int]:
         max_msgs = self._bounded_int(args.get("max_messages", args.get("limit")), default=5, lo=1, hi=5)
@@ -1076,8 +1088,9 @@ class ToolBelt:
         exclude_uid = ctx.get("exclude_uid")
         exclude_mid = str(ctx.get("exclude_mid") or "")
         own_mailbox = str(ctx.get("own_mailbox") or self.mailbox or "")
-        folders = self._resolved_imap_folders()
+        scope = self._resolved_imap_scope()
         auth = ctx.get("auth") if isinstance(ctx.get("auth"), dict) else None
+        before_ts = self._resolve_trusted_delivery_cutoff()
 
         prev_folder = getattr(self.box, "selected", None) if self.box is not None else None
         try:
@@ -1089,7 +1102,13 @@ class ToolBelt:
                 exclude_uid=exclude_uid,
                 exclude_mid=exclude_mid,
                 own_mailbox=own_mailbox,
-                folders=folders,
+                folders=scope.folders,
+                sent_folder=scope.sent_folder,
+                review_folder=scope.review_folder,
+                spam_folder=scope.spam_folder,
+                context_exclude=scope.context_exclude,
+                folder_roles=scope.folder_roles,
+                before_ts=before_ts,
                 max_messages=max_msgs,
             )
         finally:
@@ -1126,7 +1145,8 @@ class ToolBelt:
         exclude_uid = ctx.get("exclude_uid")
         exclude_mid = str(ctx.get("exclude_mid") or "")
         own_mailbox = str(ctx.get("own_mailbox") or self.mailbox or "")
-        folders = self._resolved_imap_folders()
+        scope = self._resolved_imap_scope()
+        before_ts = self._resolve_trusted_delivery_cutoff()
 
         prev_folder = getattr(self.box, "selected", None) if self.box is not None else None
         try:
@@ -1137,7 +1157,13 @@ class ToolBelt:
                 exclude_uid=exclude_uid,
                 exclude_mid=exclude_mid,
                 own_mailbox=own_mailbox,
-                folders=folders,
+                folders=scope.folders,
+                sent_folder=scope.sent_folder,
+                review_folder=scope.review_folder,
+                spam_folder=scope.spam_folder,
+                context_exclude=scope.context_exclude,
+                folder_roles=scope.folder_roles,
+                before_ts=before_ts,
                 limit=limit,
             )
         finally:
@@ -1176,7 +1202,8 @@ class ToolBelt:
         exclude_uid = ctx.get("exclude_uid")
         exclude_mid = str(ctx.get("exclude_mid") or "")
         own_mailbox = str(ctx.get("own_mailbox") or self.mailbox or "")
-        folders = self._resolved_imap_folders()
+        scope = self._resolved_imap_scope()
+        before_ts = self._resolve_trusted_delivery_cutoff()
 
         prev_folder = getattr(self.box, "selected", None) if self.box is not None else None
         try:
@@ -1188,7 +1215,13 @@ class ToolBelt:
                 exclude_uid=exclude_uid,
                 exclude_mid=exclude_mid,
                 own_mailbox=own_mailbox,
-                folders=folders,
+                folders=scope.folders,
+                sent_folder=scope.sent_folder,
+                review_folder=scope.review_folder,
+                spam_folder=scope.spam_folder,
+                context_exclude=scope.context_exclude,
+                folder_roles=scope.folder_roles,
+                before_ts=before_ts,
                 limit=limit,
             )
         finally:
@@ -1258,7 +1291,8 @@ class ToolBelt:
         exclude_uid = ctx.get("exclude_uid")
         exclude_mid = str(ctx.get("exclude_mid") or "")
         own_mailbox = str(ctx.get("own_mailbox") or self.mailbox or "")
-        folders = self._resolved_imap_folders()
+        scope = self._resolved_imap_scope()
+        before_ts = self._resolve_trusted_delivery_cutoff()
 
         prev_folder = getattr(self.box, "selected", None) if self.box is not None else None
         prev_inconclusive = bool(getattr(self.context_budget, "inconclusive_search", False))
@@ -1270,7 +1304,13 @@ class ToolBelt:
                 exclude_uid=exclude_uid,
                 exclude_mid=exclude_mid,
                 own_mailbox=own_mailbox,
-                folders=folders,
+                folders=scope.folders,
+                sent_folder=scope.sent_folder,
+                review_folder=scope.review_folder,
+                spam_folder=scope.spam_folder,
+                context_exclude=scope.context_exclude,
+                folder_roles=scope.folder_roles,
+                before_ts=before_ts,
                 limit=limit,
             )
         finally:
@@ -4889,6 +4929,14 @@ def run_investigation(
                 merged_ctx.setdefault("sent_folder", str(folders_cfg.sent))
             if getattr(folders_cfg, "archive", ""):
                 merged_ctx.setdefault("archive_folder", str(folders_cfg.archive))
+            if getattr(folders_cfg, "review", ""):
+                merged_ctx.setdefault("review_folder", str(folders_cfg.review))
+            if getattr(folders_cfg, "spam", ""):
+                merged_ctx.setdefault("spam_folder", str(folders_cfg.spam))
+            if getattr(folders_cfg, "context_extra", ()):
+                merged_ctx.setdefault("context_extra", tuple(folders_cfg.context_extra))
+            if getattr(folders_cfg, "context_exclude", ()):
+                merged_ctx.setdefault("context_exclude", tuple(folders_cfg.context_exclude))
         p1_level_now = int(getattr(decision, "level", 0) or 0)
         p1_verdict_now = str(getattr(verdict_obj, "verdict", "") or "").strip().lower()
         p1_sig_codes = {
