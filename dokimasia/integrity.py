@@ -117,7 +117,7 @@ NONRUNTIME = {
     'dokimasia/folder_scope.py':'retired expanded-folder helper',
     'dokimasia/host_upgrade.py':'operator-only host Compose Schema 2 upgrade helper (run on host or via digest-pinned image)',
     'dokimasia/init_cli.py':'interactive/CLI initial setup wizard for generating local config and .env',
-    **{'scripts/'+n+'.py':'manual analysis/migration/replay, not scheduled' for n in ('embed_shapes','rebuild_relation','snapshot_signals','label_messages','tracer_known_iban','replay_false_positives','replay_gap_suite','baseline_probe','replay_compare','compare_replay_manifests','iban_scan')},
+    **{'scripts/'+n+'.py':'manual analysis/migration/replay, not scheduled' for n in ('embed_shapes','rebuild_relation','snapshot_signals','label_messages','tracer_known_iban','replay_false_positives','replay_gap_suite','eval_precision_recall','baseline_probe','replay_compare','compare_replay_manifests','iban_scan')},
     'scripts/measure_processing.py':'offline synthetic processing performance check',
     'scripts/export_public_release.py':'maintainer CLI to build and audit a clean public release snapshot',
     'scripts/dokimasia-expected-state.py':'operator-only expectation writer',
