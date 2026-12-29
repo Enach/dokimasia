@@ -708,6 +708,237 @@ class VtDeferredPgTests(DecisionFixture, unittest.TestCase):
             thr.join(timeout=3.0)
             self.assertFalse(thr.is_alive())
 
+    def test_drain_late_escalations_with_profile_probe_box_enqueues_outbox_and_handles_errors(self):
+        from dokimasia import profile_actions as _pa
+        t0 = float(int(time.time())) + 10.0
+        raw = _make_mail(951, sender="Vendor <v951@external.example>", message_id="<probe-951@external.example>")
+        raw_sha = sha256(raw).hexdigest()
+        _seed_mail(
+            self.store_a,
+            mailbox=self.mailbox_a,
+            uv=95,
+            uid=951,
+            from_addr="v951@external.example",
+            from_domain="external.example",
+            message_id="<probe-951@external.example>",
+            evidence={"effective_level": 0, "floor": "safe", "hard": False},
+        )
+        virustotal.enqueue_deferred_lookups(
+            self.store_a,
+            mailbox=self.mailbox_a,
+            uidvalidity=95,
+            uid=951,
+            message_id="<probe-951@external.example>",
+            delivery_sha256=raw_sha,
+            candidates=[{"host": "probe-mal.example", "priority": 2, "order": 0}],
+        )
+        row = virustotal.claim_next_deferred_lookup(self.store_a.db, self.mailbox_a, now=t0)
+        res = virustotal.process_one_deferred_lookup(
+            self.store_a,
+            self.cfg_a,
+            row,
+            api_key="TEST_KEY",
+            now=t0,
+            fetch_fn=lambda h, k: {"host": h, "status": "ok", "malicious": 22, "suspicious": 0, "total": 90},
+        )
+        self.assertTrue(res["escalated"])
+
+        class _ProbeBox(_RealProtocolBox):
+            def profile_probe(self, folder, uid):
+                return {"present": True, "uid": uid, "flags": [], "modseq": 42, "message_id": "<probe-951@external.example>"}
+
+        pbox = _ProbeBox({951: raw}, uidvalidity=95)
+        with patch.object(_pa, "drain", return_value=None) as drain_mock:
+            drained = virustotal.drain_late_escalations(self.store_a, self.cfg_a, pbox)
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]["status"], "applied")
+        self.assertEqual(drained[0]["detail"], "outbox_queued")
+        drain_mock.assert_called_once()
+        with self.store_a.db.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                "SELECT count(*) AS n FROM dokimasia.profile_action_outbox WHERE mailbox=%s",
+                (self.mailbox_a,),
+            )
+            self.assertGreaterEqual(cur.fetchone()["n"], 1)
+
+        # If enqueue_stage2_action raises on a profile_probe box -> status='uncertain', NOT 'applied'!
+        raw2 = _make_mail(952, sender="Vendor <v952@external.example>", message_id="<probe-952@external.example>")
+        _seed_mail(
+            self.store_a,
+            mailbox=self.mailbox_a,
+            uv=95,
+            uid=952,
+            from_addr="v952@external.example",
+            from_domain="external.example",
+            message_id="<probe-952@external.example>",
+        )
+        virustotal.enqueue_deferred_lookups(
+            self.store_a,
+            mailbox=self.mailbox_a,
+            uidvalidity=95,
+            uid=952,
+            message_id="<probe-952@external.example>",
+            delivery_sha256=sha256(raw2).hexdigest(),
+            candidates=[{"host": "probe-mal2.example", "priority": 2, "order": 0}],
+        )
+        row2 = virustotal.claim_next_deferred_lookup(self.store_a.db, self.mailbox_a, now=t0 + 60.0)
+        virustotal.process_one_deferred_lookup(
+            self.store_a,
+            self.cfg_a,
+            row2,
+            api_key="TEST_KEY",
+            now=t0 + 60.0,
+            fetch_fn=lambda h, k: {"host": h, "status": "ok", "malicious": 22, "suspicious": 0, "total": 90},
+        )
+        pbox2 = _ProbeBox({952: raw2}, uidvalidity=95)
+        with patch.object(_pa, "enqueue_stage2_action", side_effect=RuntimeError("boom")):
+            drained2 = virustotal.drain_late_escalations(self.store_a, self.cfg_a, pbox2)
+        self.assertEqual(len(drained2), 1)
+        self.assertEqual(drained2[0]["status"], "uncertain")
+        self.assertEqual(drained2[0]["detail"], "outbox_enqueue_error:RuntimeError")
+
+    def test_process_uid_safe_mail_stage2_disabled_enqueues_deferred_vt_and_defers_checked(self):
+        import contextlib
+        import io
+        from dokimasia import classify, main
+        from tests.gap_fixtures import FrozenBaseline
+
+        body = (
+            "Hello team, check these links: "
+            "https://link1.example/a https://link2.example/b "
+            "https://link3.example/c https://link4-deferred.example/d"
+        )
+        raw = _make_mail(
+            961,
+            sender="Colleague <col@partner-safe.example>",
+            to_addr=self.mailbox_a,
+            subject="Weekly links",
+            message_id="<safe-vt-961@partner-safe.example>",
+            body=body,
+            auth="dmarc=pass; dkim=pass header.d=partner-safe.example; spf=pass",
+            authserv=self.cfg_a.imap.authserv_id,
+        )
+        self.store_a.set_uidvalidity(self.mailbox_a, 96)
+        box = _RealProtocolBox({961: raw}, uidvalidity=96)
+        box.history = 40
+        safe_model = classify.Verdict(
+            verdict="safe", confidence=0.95, category="correspondence", reasons=["Routine mail"],
+        )
+        with patch.dict(os.environ, {"VIRUSTOTAL_API_KEY": "TEST_KEY", "DOKIMASIA_INVESTIGATOR": "0"}), \
+             patch.object(
+                 virustotal,
+                 "fetch",
+                 side_effect=lambda h, k: {"host": h, "status": "ok", "malicious": 0, "suspicious": 0, "total": 90},
+             ), \
+             patch.object(classify, "call", return_value=safe_model), \
+             patch.object(classify, "api_key_from_env", return_value="TEST"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            main.process_uid(
+                self.cfg_a, self.store_a, box, 961,
+                dry_run=False, baseline=FrozenBaseline({}), card_guard=False, uidvalidity=96,
+            )
+
+        # Even with safe verdict & Stage 2 disabled (inv_uv == 0), deferred 4th host MUST be enqueued!
+        with self.store_a.db.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """SELECT host, status FROM dokimasia.vt_deferred_lookup
+                   WHERE mailbox=%s AND uidvalidity=96 AND uid=961""",
+                (self.mailbox_a,),
+            )
+            qrows = cur.fetchall()
+            self.assertEqual(len(qrows), 1)
+            self.assertEqual(qrows[0]["host"], "link4-deferred.example")
+            self.assertEqual(qrows[0]["status"], "queued")
+            cur.execute(
+                "SELECT decision_evidence FROM dokimasia.mail WHERE mailbox=%s AND uidvalidity=96 AND uid=961",
+                (self.mailbox_a,),
+            )
+            ev = json.loads(cur.fetchone()["decision_evidence"])
+            self.assertTrue(ev.get("vt_deferred_pending"))
+            self.assertTrue(ev.get("vt_checked_pending"))
+            self.assertIn("deferred_learning", ev)
+            self.assertIn("thread_turn_snapshot", ev)
+            self.assertFalse((ev.get("result") or {}).get("checked"))
+
+    def test_clean_release_no_limit20_starvation_and_expired_lease_clears_pending(self):
+        t0 = float(int(time.time())) + 10.0
+        # 1. Seed 22 clean deliveries whose deferred VT finished; LIMIT 20 must release 20 then 2 (no starvation).
+        for idx in range(1, 23):
+            uid = 1000 + idx
+            mid = f"<batch-{uid}@legit.example>"
+            _seed_mail(
+                self.store_a,
+                mailbox=self.mailbox_a,
+                uv=100,
+                uid=uid,
+                from_addr=f"user{idx}@legit.example",
+                from_domain="legit.example",
+                message_id=mid,
+                evidence={
+                    "effective_level": 0,
+                    "floor": "safe",
+                    "hard": False,
+                    "vt_deferred_pending": False,
+                    "deferred_learning": {
+                        "message_id": mid,
+                        "from_addr": f"user{idx}@legit.example",
+                        "from_domain": "legit.example",
+                        "domain": "legit.example",
+                        "display_name": f"User {idx}",
+                        "auth_ok": True,
+                        "dmarc_pass": True,
+                        "established_contact": False,
+                        "intent": "correspondence",
+                        "asks_for": {},
+                        "lang": "en",
+                        "infra": {},
+                        "style_feats": {},
+                    },
+                },
+            )
+            with self.store_a.db, self.store_a.db.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO dokimasia.vt_deferred_lookup
+                        (mailbox, uidvalidity, uid, message_id, delivery_sha256, host, status, finished_at)
+                       VALUES (%s, 100, %s, %s, %s, %s, 'done', now())""",
+                    (self.mailbox_a, uid, mid, "2" * 64, f"h{idx}.example"),
+                )
+        n1 = virustotal._release_clean_deferred_vt_deliveries(self.store_a, self.mailbox_a, limit=20)
+        n2 = virustotal._release_clean_deferred_vt_deliveries(self.store_a, self.mailbox_a, limit=20)
+        n3 = virustotal._release_clean_deferred_vt_deliveries(self.store_a, self.mailbox_a, limit=20)
+        self.assertEqual(n1, 20)
+        self.assertEqual(n2, 2)
+        self.assertEqual(n3, 0)
+
+        # 2. Expired deferred lookup clears vt_deferred_pending on mail (does not wedge forever).
+        _seed_mail(
+            self.store_a,
+            mailbox=self.mailbox_a,
+            uv=101,
+            uid=1101,
+            message_id="<exp-1101@legit.example>",
+            evidence={"vt_deferred_pending": True},
+        )
+        virustotal.enqueue_deferred_lookups(
+            self.store_a,
+            mailbox=self.mailbox_a,
+            uidvalidity=101,
+            uid=1101,
+            message_id="<exp-1101@legit.example>",
+            delivery_sha256="3" * 64,
+            candidates=[{"host": "expired-host.example", "priority": 3, "order": 0}],
+            ttl_hours=1,
+        )
+        changed = virustotal.recover_expired_deferred_leases(self.store_a.db, self.mailbox_a, now=t0 + 7200.0)
+        self.assertGreaterEqual(changed, 1)
+        with self.store_a.db.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                "SELECT decision_evidence FROM dokimasia.mail WHERE mailbox=%s AND uidvalidity=101 AND uid=1101",
+                (self.mailbox_a,),
+            )
+            ev_exp = json.loads(cur.fetchone()["decision_evidence"])
+            self.assertFalse(ev_exp["vt_deferred_pending"])
+
 
 if __name__ == "__main__":
     unittest.main()

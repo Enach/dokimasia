@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import unquote, urlsplit, urlunsplit
 
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import secrets
 from . import fp_domains
 from .features import (
@@ -662,9 +662,54 @@ def _first_val(row):
     return row[0] if len(row) else None
 
 
+@contextmanager
 def _pg_tx(db):
-    from contextlib import nullcontext
-    return db if hasattr(db, '__enter__') else nullcontext()
+    """Open an explicit SQL transaction even when `db.autocommit` is True (e.g. Store.db)."""
+    if getattr(db, 'autocommit', False):
+        with db.cursor() as cur:
+            cur.execute('BEGIN')
+        try:
+            yield
+        except BaseException:
+            with suppress(Exception):
+                with db.cursor() as cur:
+                    cur.execute('ROLLBACK')
+            raise
+        else:
+            with db.cursor() as cur:
+                cur.execute('COMMIT')
+    elif hasattr(db, '__enter__'):
+        with db:
+            yield
+    else:
+        yield
+
+
+@contextmanager
+def _savepoint(db, name: str):
+    """Run a best-effort SQL block inside a SAVEPOINT when `db` is in an active transaction."""
+    in_tx = False
+    if db is not None and hasattr(db, 'get_transaction_status'):
+        with suppress(Exception):
+            from psycopg2.extensions import TRANSACTION_STATUS_INTRANS
+            in_tx = db.get_transaction_status() == TRANSACTION_STATUS_INTRANS
+    if not in_tx:
+        yield
+        return
+    with db.cursor() as sp_cur:
+        sp_cur.execute(f'SAVEPOINT {name}')
+    try:
+        yield
+    except BaseException:
+        with suppress(Exception):
+            with db.cursor() as sp_cur:
+                sp_cur.execute(f'ROLLBACK TO SAVEPOINT {name}')
+                sp_cur.execute(f'RELEASE SAVEPOINT {name}')
+        raise
+    else:
+        with suppress(Exception):
+            with db.cursor() as sp_cur:
+                sp_cur.execute(f'RELEASE SAVEPOINT {name}')
 
 
 def deferred_queue_installed(store) -> bool:
@@ -842,6 +887,7 @@ def recover_expired_deferred_leases(db, mailbox: str, *, now: float | None = Non
         cur.execute("SELECT to_regclass('dokimasia.vt_deferred_lookup') IS NOT NULL AS ok")
         if _first_val(cur.fetchone()) is not True:
             return 0
+        terminal_deliveries: set[tuple[int, int]] = set()
         # 1. Expire rows past their 24h TTL.
         cur.execute(
             """UPDATE dokimasia.vt_deferred_lookup
@@ -853,10 +899,16 @@ def recover_expired_deferred_leases(db, mailbox: str, *, now: float | None = Non
                       finished_at = %s
                 WHERE mailbox = %s
                   AND status IN ('queued', 'running')
-                  AND expires_at <= %s""",
+                  AND expires_at <= %s
+                RETURNING uidvalidity, uid""",
             (ts, ts, mb, ts),
         )
-        changed += cur.rowcount or 0
+        expired_rows = cur.fetchall() or ()
+        changed += len(expired_rows)
+        for r in expired_rows:
+            uv_r = int(r['uidvalidity'] if isinstance(r, dict) else r[0])
+            uid_r = int(r['uid'] if isinstance(r, dict) else r[1])
+            terminal_deliveries.add((uv_r, uid_r))
         # 2. Fail exhausted expired leases.
         cur.execute(
             """UPDATE dokimasia.vt_deferred_lookup
@@ -870,10 +922,16 @@ def recover_expired_deferred_leases(db, mailbox: str, *, now: float | None = Non
                   AND status = 'running'
                   AND lease_until IS NOT NULL
                   AND lease_until <= %s
-                  AND attempts >= max_attempts""",
+                  AND attempts >= max_attempts
+                RETURNING uidvalidity, uid""",
             (ts, ts, mb, ts),
         )
-        changed += cur.rowcount or 0
+        exhausted_rows = cur.fetchall() or ()
+        changed += len(exhausted_rows)
+        for r in exhausted_rows:
+            uv_r = int(r['uidvalidity'] if isinstance(r, dict) else r[0])
+            uid_r = int(r['uid'] if isinstance(r, dict) else r[1])
+            terminal_deliveries.add((uv_r, uid_r))
         # 3. Requeue recoverable expired leases.
         cur.execute(
             """UPDATE dokimasia.vt_deferred_lookup
@@ -891,6 +949,8 @@ def recover_expired_deferred_leases(db, mailbox: str, *, now: float | None = Non
             (ts, ts, mb, ts),
         )
         changed += cur.rowcount or 0
+        for uv_r, uid_r in sorted(terminal_deliveries):
+            _clear_pending_if_done(cur, mb, uv_r, uid_r)
     return changed
 
 
@@ -965,23 +1025,26 @@ def _evaluate_deferred_malicious(
     if not _signals.credible_vt_count(malicious, total):
         return False, 'below_threshold'
 
-    # Brand ownership + trusted sister domains (mailbox-scoped)
+    db = getattr(store, 'db', None)
+    # Brand ownership + trusted sister domains (mailbox-scoped; SAVEPOINT-guarded inside active tx)
     ownership_sets: dict[str, tuple[str, ...]] = {}
     try:
-        brand_domains = getattr(getattr(cfg, 'brands', None), 'domains', ()) if cfg is not None else ()
-        brand_sets = _brand_candidates.approved_sets(store, brand_domains)
-        if isinstance(brand_sets, dict):
-            ownership_sets.update(brand_sets)
+        with _savepoint(db, 'sp_vt_brand_sets'):
+            brand_domains = getattr(getattr(cfg, 'brands', None), 'domains', ()) if cfg is not None else ()
+            brand_sets = _brand_candidates.approved_sets(store, brand_domains)
+            if isinstance(brand_sets, dict):
+                ownership_sets.update(brand_sets)
     except Exception:
         pass
     try:
         if hasattr(store, 'trusted_sister_domains'):
-            for idx, pair in enumerate(store.trusted_sister_domains() or ()):
-                if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] and pair[1]:
-                    ownership_sets[f'__sister_{idx}'] = (
-                        str(pair[0]).strip().lower(),
-                        str(pair[1]).strip().lower(),
-                    )
+            with _savepoint(db, 'sp_vt_sister_domains'):
+                for idx, pair in enumerate(store.trusted_sister_domains() or ()):
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] and pair[1]:
+                        ownership_sets[f'__sister_{idx}'] = (
+                            str(pair[0]).strip().lower(),
+                            str(pair[1]).strip().lower(),
+                        )
     except Exception:
         pass
     if from_domain and _signals.same_vt_brand(from_domain, host, ownership_sets):
@@ -996,11 +1059,9 @@ def _evaluate_deferred_malicious(
         if from_addr.strip().lower() in trusted_cfg:
             return False, 'human_trusted'
     # Live contact table check for human trust in case relation changed after intake
-    db = getattr(store, 'db', None)
     if db is not None and from_addr:
         try:
-            with db.cursor() as ccur:
-                ccur.execute('SAVEPOINT sp_vt_human_trust')
+            with _savepoint(db, 'sp_vt_human_trust'), db.cursor() as ccur:
                 ccur.execute("SELECT to_regclass('dokimasia.contact') IS NOT NULL AS ok")
                 if _first_val(ccur.fetchone()) is True:
                     ccur.execute(
@@ -1013,14 +1074,9 @@ def _evaluate_deferred_malicious(
                         ckind = crow['kind'] if isinstance(crow, dict) else crow[0]
                         csrc = crow['kind_source'] if isinstance(crow, dict) else crow[1]
                         if _baseline.human_trusted(ckind, csrc):
-                            ccur.execute('RELEASE SAVEPOINT sp_vt_human_trust')
                             return False, 'human_trusted'
-                ccur.execute('RELEASE SAVEPOINT sp_vt_human_trust')
         except Exception:
-            with suppress(Exception):
-                with db.cursor() as ccur:
-                    ccur.execute('ROLLBACK TO SAVEPOINT sp_vt_human_trust')
-                    ccur.execute('RELEASE SAVEPOINT sp_vt_human_trust')
+            pass
 
     return True, 'credible_malicious'
 
@@ -1390,8 +1446,9 @@ def process_one_deferred_lookup(
             # Revoke any archive credit granted before the late VT hit arrived.
             if eff_mid:
                 with suppress(Exception):
-                    from . import profile_behavior as _pb
-                    _pb.reverse_adverse_archive_credit(cur, mailbox, eff_mid, reason='vt_deferred_malicious')
+                    with _savepoint(db, 'sp_vt_rev_credit'):
+                        from . import profile_behavior as _pb
+                        _pb.reverse_adverse_archive_credit(cur, mailbox, eff_mid, reason='vt_deferred_malicious')
 
             # Optionally trigger a high-priority Stage-2 investigation if enabled and no job exists yet.
             stage2_requested = False
@@ -1521,9 +1578,19 @@ def _release_clean_deferred_vt_deliveries(
                       AND q.status IN ('done', 'skipped', 'failed')
                       AND q.finished_at >= now() - interval '24 hours'
                       AND m.decision_evidence IS NOT NULL
+                      AND left(ltrim(m.decision_evidence::text), 1) = '{'
                       AND (
-                          m.decision_evidence::text LIKE '%%deferred_learning%%'
-                          OR m.decision_evidence::text LIKE '%%vt_checked_pending%%'
+                          (
+                              (m.decision_evidence::jsonb ? 'deferred_learning')
+                              AND COALESCE((m.decision_evidence::jsonb->>'deferred_learning_committed')::boolean, false) = false
+                              AND COALESCE((m.decision_evidence::jsonb->>'deferred_learning_vetoed')::boolean, false) = false
+                          )
+                          OR (
+                              (m.decision_evidence::jsonb ? 'thread_turn_snapshot')
+                              AND COALESCE((m.decision_evidence::jsonb->>'thread_turn_committed')::boolean, false) = false
+                              AND COALESCE((m.decision_evidence::jsonb->>'deferred_learning_vetoed')::boolean, false) = false
+                          )
+                          OR COALESCE((m.decision_evidence::jsonb->>'vt_checked_pending')::boolean, false) = true
                       )
                       AND NOT EXISTS (
                           SELECT 1 FROM dokimasia.vt_deferred_lookup p
@@ -1544,6 +1611,7 @@ def _release_clean_deferred_vt_deliveries(
                            WHERE o.mailbox = q.mailbox AND o.uidvalidity = q.uidvalidity AND o.uid = q.uid
                              AND o.status = 'queued'
                       )
+                    ORDER BY q.uidvalidity ASC, q.uid ASC
                     LIMIT %s""",
                 (mailbox, int(limit)),
             )
@@ -1562,6 +1630,8 @@ def _release_clean_deferred_vt_deliveries(
                     ev_val = _load_json_dict(r[4])
                 candidates.append((uv_val, uid_val, mid_val, from_val, ev_val))
         for uv_val, uid_val, mid_val, from_val, ev_val in candidates:
+            if _iw._commit_deferred_thread_turn(store, mailbox, uv_val, uid_val):
+                released += 1
             if _iw._commit_deferred_learning(store, mailbox, uv_val, uid_val):
                 released += 1
             if (
@@ -1625,31 +1695,33 @@ def drain_late_escalations(store, cfg, box, *, limit: int = 10) -> list[dict]:
         return []
 
     lock_key = f'vt-late-escalation:{mailbox}'
+    lock_held = False
     rows: list[dict] = []
-    try:
-        with _pg_tx(db), db.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute("SELECT to_regclass('dokimasia.vt_late_escalation') IS NOT NULL AS ok")
-            if _first_val(cur.fetchone()) is not True:
-                return []
-            cur.execute('SELECT pg_try_advisory_lock(hashtextextended(%s, 0)) AS ok', (lock_key,))
-            if _first_val(cur.fetchone()) is not True:
-                return []
-            cur.execute(
-                """SELECT * FROM dokimasia.vt_late_escalation
-                    WHERE mailbox = %s AND status = 'queued'
-                    ORDER BY escalation_id ASC
-                    LIMIT %s""",
-                (mailbox, int(limit)),
-            )
-            rows = [dict(r) for r in cur.fetchall()]
-    except Exception as exc:
-        log.warning('vt_late_escalation read unavailable (%s)', type(exc).__name__)
-        return []
-
     results: list[dict] = []
     opts = _actions.label_opts(cfg)
     mode = str(getattr(getattr(cfg, 'actions', None), 'mode', 'dark') or 'dark').strip().lower()
     try:
+        try:
+            with _pg_tx(db), db.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT to_regclass('dokimasia.vt_late_escalation') IS NOT NULL AS ok")
+                if _first_val(cur.fetchone()) is not True:
+                    return []
+                cur.execute('SELECT pg_try_advisory_lock(hashtextextended(%s, 0)) AS ok', (lock_key,))
+                if _first_val(cur.fetchone()) is not True:
+                    return []
+                lock_held = True
+                cur.execute(
+                    """SELECT * FROM dokimasia.vt_late_escalation
+                        WHERE mailbox = %s AND status = 'queued'
+                        ORDER BY escalation_id ASC
+                        LIMIT %s""",
+                    (mailbox, int(limit)),
+                )
+                rows = [dict(r) for r in cur.fetchall()]
+        except Exception as exc:
+            log.warning('vt_late_escalation read unavailable (%s)', type(exc).__name__)
+            return []
+
         for row in rows:
             esc_id = int(row['escalation_id'])
             uv = int(row['uidvalidity'])
@@ -1718,9 +1790,19 @@ def drain_late_escalations(store, cfg, box, *, limit: int = 10) -> list[dict]:
                             raw_flags = list(state.get('flags') or ())
                             flags_low = {str(f).strip().lower() for f in raw_flags}
                             supports_kw = getattr(box, 'supports_custom_keywords', True) is not False
+                            ledger_owned = False
+                            if '\\flagged' in flags_low and not supports_kw:
+                                from . import card_intents as _ci
+                                ledger_owned = _ci._ledger_proves_dokimasia_flagged(
+                                    db, mailbox, expected_mid, uid=uid, uidvalidity=uv,
+                                )
                             owned_flag = (
                                 '\\flagged' in flags_low
-                                and _actions.can_modify_existing_flag(raw_flags, supports_custom_keywords=supports_kw)
+                                and _actions.can_modify_existing_flag(
+                                    raw_flags,
+                                    supports_custom_keywords=supports_kw,
+                                    ledger_owned=ledger_owned,
+                                )
                             )
                             if '\\flagged' in flags_low and not owned_flag:
                                 imap_detail = 'preserved_existing_flag'
@@ -1730,6 +1812,7 @@ def drain_late_escalations(store, cfg, box, *, limit: int = 10) -> list[dict]:
                                     level=target_level, opts=opts,
                                     current_flags=raw_flags,
                                     allow_dokimasia_upgrade=owned_flag,
+                                    ledger_owned=ledger_owned,
                                 )
                                 if flag_res in ('accepted', 'labelled'):
                                     imap_detail = f"{'flagged' if flag_res == 'accepted' else 'labelled'}:{target_colour}"
@@ -1744,9 +1827,15 @@ def drain_late_escalations(store, cfg, box, *, limit: int = 10) -> list[dict]:
 
             emit_alert = mode != 'dark'
             with _pg_tx(db), db.cursor() as cur:
+                if (emit_alert or defer_to_profile_outbox) and from_addr:
+                    with suppress(Exception):
+                        with _savepoint(db, 'sp_vt_sender_lock'):
+                            from .decisions import _same_sender_lock
+                            _same_sender_lock(cur, mailbox, from_addr)
                 if expected_mid:
                     with suppress(Exception):
-                        _pb.reverse_adverse_archive_credit(cur, mailbox, expected_mid, reason='vt_deferred_malicious')
+                        with _savepoint(db, 'sp_vt_rev_credit_drain'):
+                            _pb.reverse_adverse_archive_credit(cur, mailbox, expected_mid, reason='vt_deferred_malicious')
                 bound = False
                 if (emit_alert or defer_to_profile_outbox) and has_valid_snap:
                     cur.execute('SAVEPOINT sp_vt_late_card')
@@ -1781,11 +1870,19 @@ def drain_late_escalations(store, cfg, box, *, limit: int = 10) -> list[dict]:
                             )
                         bound = bool(res_pa.get('decision_id'))
                         stage2_action_id = res_pa.get('action_id')
+                        if defer_to_profile_outbox and stage2_action_id is None:
+                            imap_detail = str(res_pa.get('skipped_reason') or 'outbox_skipped')
+                            if res_pa.get('legacy_exists'):
+                                imap_detail = 'legacy_decision_exists'
                         cur.execute('RELEASE SAVEPOINT sp_vt_late_card')
-                    except Exception:
+                    except Exception as exc:
                         with suppress(Exception):
                             cur.execute('ROLLBACK TO SAVEPOINT sp_vt_late_card')
                             cur.execute('RELEASE SAVEPOINT sp_vt_late_card')
+                        log.warning('vt_late unified card binding fallback (%s)', type(exc).__name__)
+                        if defer_to_profile_outbox:
+                            imap_detail = f'outbox_enqueue_error:{type(exc).__name__}'
+                            final_status = 'uncertain'
                 if emit_alert and not bound and hasattr(store, 'add_decision_alert'):
                     store.add_decision_alert(
                         'suspicious',
@@ -1821,9 +1918,10 @@ def drain_late_escalations(store, cfg, box, *, limit: int = 10) -> list[dict]:
 
         _release_clean_deferred_vt_deliveries(store, mailbox, cfg=cfg, box=box)
     finally:
-        with suppress(Exception):
-            with _pg_tx(db), db.cursor() as cur:
-                cur.execute('SELECT pg_advisory_unlock(hashtextextended(%s, 0))', (lock_key,))
+        if lock_held:
+            with suppress(Exception):
+                with _pg_tx(db), db.cursor() as cur:
+                    cur.execute('SELECT pg_advisory_unlock(hashtextextended(%s, 0))', (lock_key,))
 
     return results
 

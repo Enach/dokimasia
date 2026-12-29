@@ -1951,11 +1951,11 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             and _maturity_now in ('cold', 'inbound_only')
         )
         vt_deferred_pending = False
-        if vt_follow_up_enabled and vt_deferred_candidates and inv_uv > 0:
+        if vt_follow_up_enabled and vt_deferred_candidates and vt_uv > 0:
             vt_queued_n = virustotal.enqueue_deferred_lookups(
                 store,
                 mailbox=cfg.imap.mailbox,
-                uidvalidity=inv_uv,
+                uidvalidity=vt_uv,
                 uid=uid,
                 message_id=message_id,
                 delivery_sha256=raw_sha256,
@@ -1966,6 +1966,31 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                 vt_deferred_pending = True
                 evidence['vt_deferred_pending'] = True
                 evidence['vt_deferred_hosts'] = [c['host'] for c in vt_deferred_candidates]
+                if (
+                    not sig.get('hard')
+                    and (sig.get('auth') or {}).get('dmarc') != 'fail'
+                    and not (thread_pivot or {}).get('participant_shift')
+                    and 'thread_turn_snapshot' not in evidence
+                ):
+                    evidence['thread_turn_snapshot'] = {
+                        'message_id': message_id,
+                        'refs': list(refs or ())[:10],
+                        'subject_key_text': subj_key[:120],
+                        'from_addr': facts['from_addr'],
+                        'reply_to_domain': facts['reply_domain'],
+                        'cc_addrs': list(cc_list or ())[:10],
+                        'asks_for': dict(verdict.asks_for or {}),
+                        'initiated_by': (
+                            'user_sent' if (thread_pivot or {}).get('initiated_by') == 'user_sent' else 'external'
+                        ),
+                        'has_external_links': bool(has_ext_links_pre),
+                        'has_attachments': bool(has_attachments_pre),
+                        'origin_pretext_flags': (
+                            ['claimed_prior_encounter'] if getattr(verdict, 'claimed_prior_encounter', False) else []
+                        ),
+                        'dmarc': str((sig.get('auth') or {}).get('dmarc') or ''),
+                        'participant_shift': False,
+                    }
                 if (
                     'deferred_learning' not in evidence
                     and not dry_run

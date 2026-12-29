@@ -251,7 +251,10 @@ class ScopedLedger:
 
     def _has_vt_delivery_budget_locked(self):
         if hasattr(self, 'dsn'):
-            rows = self._rows("SELECT to_regclass('vt_delivery_budget') IS NOT NULL AS ok")
+            rows = self._rows(
+                "SELECT (to_regclass('dokimasia.vt_delivery_budget') IS NOT NULL "
+                "OR to_regclass('vt_delivery_budget') IS NOT NULL) AS ok"
+            )
             return bool(rows and rows[0]['ok'])
         rows = self._rows("SELECT name FROM sqlite_master WHERE type='table' AND name='vt_delivery_budget'")
         return bool(rows)

@@ -769,7 +769,7 @@ def _has_pending_investigation(cur, mailbox: str, mid: str) -> bool:
             """SELECT EXISTS(
                    SELECT 1 FROM dokimasia.vt_late_escalation
                     WHERE mailbox = %s AND message_id = %s
-                      AND status IN ('queued', 'applied')
+                      AND status IN ('queued', 'applied', 'uncertain')
                )""",
             (mailbox, mid),
         )
