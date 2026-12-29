@@ -3057,7 +3057,17 @@ def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int
             ev = json.loads(raw_ev) if isinstance(raw_ev, str) and raw_ev.strip().startswith("{") else (
                 dict(raw_ev) if isinstance(raw_ev, dict) else {}
             )
-            if not isinstance(ev, dict) or ev.get("hard") or ev.get("deferred_thread_turn_committed"):
+            if (
+                not isinstance(ev, dict)
+                or ev.get("hard")
+                or ev.get("vt_late_malicious")
+                or ev.get("deferred_learning_vetoed")
+                or ev.get("vt_deferred_pending")
+                or ev.get("deferred_thread_turn_committed")
+            ):
+                return False
+            from . import virustotal as _vt
+            if _vt.has_pending_deferred_vt(cur, mailbox, uidvalidity, uid):
                 return False
             snap = ev.get("thread_turn_snapshot")
             if not isinstance(snap, dict):
@@ -3101,16 +3111,19 @@ def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int
 
 
 def _commit_deferred_learning(store, mailbox: str, uidvalidity: int, uid: int) -> bool:
-    """Idempotently commit deferred sender/domain/contact baselines after validated Investigator safe clear.
+    """Idempotently commit deferred sender/domain/contact baselines after validated safe clear and VT completion.
 
-    Never commits if already committed (replay-safe), if hard-flagged, or if a human already
-    recorded an adverse decision (review_spam/hold/block) for this message.
+    Never commits if already committed (replay-safe), if hard-flagged, if deferred VT is still pending
+    or recorded a late malicious hit, or if a human already recorded an adverse decision. Marks
+    `deferred_learning_committed` only after baseline updates succeed (crash-safe).
     """
     db = getattr(store, "db", None)
     if db is None or not mailbox or uidvalidity <= 0 or uid <= 0:
         return False
     try:
+        from . import virustotal as _vt
         tx_ctx = _pg_tx(db) if hasattr(db, "__enter__") else nullcontext()
+        snap = None
         with tx_ctx, db.cursor() as cur:
             cur.execute(
                 """SELECT decision_evidence, message_id FROM dokimasia.mail
@@ -3130,21 +3143,27 @@ def _commit_deferred_learning(store, mailbox: str, uidvalidity: int, uid: int) -
             ev = json.loads(raw_ev) if isinstance(raw_ev, str) and raw_ev.strip().startswith("{") else (
                 dict(raw_ev) if isinstance(raw_ev, dict) else {}
             )
-            if not isinstance(ev, dict) or ev.get("hard") or ev.get("deferred_learning_committed"):
+            if (
+                not isinstance(ev, dict)
+                or ev.get("hard")
+                or ev.get("vt_late_malicious")
+                or ev.get("deferred_learning_vetoed")
+                or ev.get("vt_deferred_pending")
+                or ev.get("deferred_learning_committed")
+            ):
                 return False
-            snap = ev.get("deferred_learning")
-            if not isinstance(snap, dict):
+            if _vt.has_pending_deferred_vt(cur, mailbox, uidvalidity, uid):
                 return False
-            mid = str(snap.get("message_id") or row_mid or "")
+            cand_snap = ev.get("deferred_learning")
+            if not isinstance(cand_snap, dict):
+                return False
+            mid = str(cand_snap.get("message_id") or row_mid or "")
             if _has_adverse_human_decision(cur, mailbox, mid, uidvalidity, uid):
                 return False
-            ev["deferred_learning_committed"] = True
-            cur.execute(
-                """UPDATE dokimasia.mail
-                SET decision_evidence = %s
-                WHERE mailbox = %s AND uidvalidity = %s AND uid = %s""",
-                (json.dumps(ev, ensure_ascii=False, default=str), mailbox, int(uidvalidity), int(uid)),
-            )
+            snap = dict(cand_snap)
+
+        if snap is None:
+            return False
 
         from_addr = str(snap.get("from_addr") or "").strip().lower()
         domain = str(snap.get("domain") or "").strip().lower()
@@ -3221,6 +3240,30 @@ def _commit_deferred_learning(store, mailbox: str, uidvalidity: int, uid: int) -
                     )
                 except Exception as exc:
                     log.warning("deferred contact_identity_graph update unavailable: %s", type(exc).__name__)
+
+        tx_ctx2 = _pg_tx(db) if hasattr(db, "__enter__") else nullcontext()
+        with tx_ctx2, db.cursor() as cur:
+            cur.execute(
+                """SELECT decision_evidence FROM dokimasia.mail
+                WHERE mailbox = %s AND uidvalidity = %s AND uid = %s
+                FOR UPDATE""",
+                (mailbox, int(uidvalidity), int(uid)),
+            )
+            mrow2 = cur.fetchone()
+            if mrow2 is not None:
+                raw_ev2 = mrow2.get("decision_evidence") if isinstance(mrow2, dict) else mrow2[0]
+                ev2 = json.loads(raw_ev2) if isinstance(raw_ev2, str) and raw_ev2.strip().startswith("{") else (
+                    dict(raw_ev2) if isinstance(raw_ev2, dict) else {}
+                )
+                if not ev2.get("hard") and not ev2.get("vt_late_malicious") and not ev2.get("deferred_learning_vetoed"):
+                    ev2["deferred_learning_committed"] = True
+                    ev2["deferred_learning_effect_key"] = f"dl:{int(uidvalidity)}:{int(uid)}"
+                    cur.execute(
+                        """UPDATE dokimasia.mail
+                        SET decision_evidence = %s
+                        WHERE mailbox = %s AND uidvalidity = %s AND uid = %s""",
+                        (json.dumps(ev2, ensure_ascii=False, default=str), mailbox, int(uidvalidity), int(uid)),
+                    )
         return True
     except Exception:
         try:
@@ -3263,7 +3306,15 @@ def _delayed_clear_blocked_reason(
         f"uid:{int(uidvalidity)}:{int(uid)}",
         (expected_mid or "").strip(),
     ) if s]
-    use_savepoint = not bool(getattr(db, "autocommit", True))
+    use_savepoint = False
+    if hasattr(db, "get_transaction_status"):
+        try:
+            from psycopg2.extensions import TRANSACTION_STATUS_INTRANS
+            use_savepoint = db.get_transaction_status() == TRANSACTION_STATUS_INTRANS
+        except Exception:
+            use_savepoint = False
+    else:
+        use_savepoint = not bool(getattr(db, "autocommit", True))
     try:
         with db.cursor() as cur:
             if use_savepoint:
@@ -3351,6 +3402,45 @@ def _delayed_clear_blocked_reason(
                             (mailbox, int(uidvalidity), int(uid), int(job_id)),
                         )
                         if _is_hit_row(cur.fetchone()):
+                            if use_savepoint:
+                                cur.execute("RELEASE SAVEPOINT mg_delayed_clear_chk")
+                            return "warning_superseded"
+
+                cur.execute("SELECT to_regclass('dokimasia.vt_late_escalation') IS NOT NULL AS ok")
+                if _first_col(cur.fetchone()) is True:
+                    cur.execute(
+                        """SELECT 1 FROM dokimasia.vt_late_escalation
+                        WHERE lower(mailbox) = lower(%s)
+                          AND uidvalidity = %s
+                          AND uid = %s
+                          AND status IN ('queued', 'applied', 'uncertain')
+                        LIMIT 1""",
+                        (mailbox, int(uidvalidity), int(uid)),
+                    )
+                    if _is_hit_row(cur.fetchone()):
+                        if use_savepoint:
+                            cur.execute("RELEASE SAVEPOINT mg_delayed_clear_chk")
+                        return "warning_superseded"
+
+                cur.execute("SELECT to_regclass('dokimasia.mail') IS NOT NULL AS ok")
+                if _first_col(cur.fetchone()) is True:
+                    cur.execute(
+                        """SELECT decision_evidence FROM dokimasia.mail
+                        WHERE lower(mailbox) = lower(%s)
+                          AND uidvalidity = %s
+                          AND uid = %s
+                        LIMIT 1""",
+                        (mailbox, int(uidvalidity), int(uid)),
+                    )
+                    ev_row = cur.fetchone()
+                    if ev_row is not None:
+                        raw_ev = ev_row.get("decision_evidence") if isinstance(ev_row, dict) else ev_row[0]
+                        ev_d = (
+                            json.loads(raw_ev)
+                            if isinstance(raw_ev, str) and raw_ev.strip().startswith("{")
+                            else (dict(raw_ev) if isinstance(raw_ev, dict) else {})
+                        )
+                        if ev_d.get("vt_late_malicious"):
                             if use_savepoint:
                                 cur.execute("RELEASE SAVEPOINT mg_delayed_clear_chk")
                             return "warning_superseded"
@@ -3688,6 +3778,14 @@ def _stamp_checked_after_stage2(
     )
     if delayed_block:
         return f"checked_{delayed_block}"
+    if db is not None and mailbox and uidvalidity > 0 and uid > 0:
+        from . import virustotal as _vt
+        try:
+            with _pg_tx(db), db.cursor() as vt_cur:
+                if _vt.has_pending_deferred_vt(vt_cur, mailbox, uidvalidity, uid):
+                    return "checked_vt_pending"
+        except Exception:
+            pass
     opts = actions.label_opts(cfg)
     if clear_owned_warning:
         supports_kw = getattr(box, "supports_custom_keywords", True) is not False
@@ -3762,26 +3860,29 @@ def apply_checked_for_clean_jobs(store, cfg, box, *, limit: int = 10, window_hou
                 log.warning("investigator checked sweep job #%s IMAP error (%s)", job_id, type(exc).__name__)
                 decision_trace.transition("investigation_effect", "checked_imap_error", level=0)
                 detail = f"checked_imap_error:{type(exc).__name__}"
-            try:
-                with _pg_tx(db), db.cursor() as cur:
-                    cur.execute(
-                        """UPDATE dokimasia.investigator_job
-                        SET payload = payload || jsonb_build_object('checked_marker', %s::text)
-                        WHERE job_id = %s""",
-                        (detail, job_id),
-                    )
-                    if detail == "checked":
-                        _update_mail_evidence(cur, mailbox, int(row["uidvalidity"]), int(row["uid"]), {
-                            "job_id": job_id, "outcome": "no_change", "target_level": 0, "checked": True,
-                        })
-            except Exception as exc:
-                log.warning("investigator checked sweep job #%s not recorded (%s)", job_id, type(exc).__name__)
-                run.finish("error")
+            if detail == "checked_vt_pending":
+                run.finish("blocked")
             else:
-                if detail.startswith("checked_imap_error"):
+                try:
+                    with _pg_tx(db), db.cursor() as cur:
+                        cur.execute(
+                            """UPDATE dokimasia.investigator_job
+                            SET payload = payload || jsonb_build_object('checked_marker', %s::text)
+                            WHERE job_id = %s""",
+                            (detail, job_id),
+                        )
+                        if detail == "checked":
+                            _update_mail_evidence(cur, mailbox, int(row["uidvalidity"]), int(row["uid"]), {
+                                "job_id": job_id, "outcome": "no_change", "target_level": 0, "checked": True,
+                            })
+                except Exception as exc:
+                    log.warning("investigator checked sweep job #%s not recorded (%s)", job_id, type(exc).__name__)
                     run.finish("error")
                 else:
-                    run.finish("applied" if detail == "checked" else "blocked")
+                    if detail.startswith("checked_imap_error"):
+                        run.finish("error")
+                    else:
+                        run.finish("applied" if detail == "checked" else "blocked")
         results.append({"job_id": job_id, "detail": detail})
     return results
 

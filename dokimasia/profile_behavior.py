@@ -689,6 +689,8 @@ def _mail_archive_eligible(evidence) -> bool:
         return False
     if evidence.get('hard') or evidence.get('hard_hits'):
         return False
+    if evidence.get('vt_deferred_pending') or evidence.get('vt_late_malicious'):
+        return False
     pay = evidence.get('payment')
     if isinstance(pay, dict):
         if pay.get('changed') or pay.get('unknown_accounts'):
@@ -737,17 +739,43 @@ def _has_pending_investigation(cur, mailbox: str, mid: str) -> bool:
     if not mid:
         return False
     cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL")
-    if not bool(_first_val(cur.fetchone())):
-        return False
-    cur.execute(
-        """SELECT EXISTS(
-               SELECT 1 FROM dokimasia.investigator_job
-                WHERE mailbox = %s AND message_id = %s
-                  AND status IN ('queued', 'running')
-           )""",
-        (mailbox, mid),
-    )
-    return bool(_first_val(cur.fetchone()))
+    if bool(_first_val(cur.fetchone())):
+        cur.execute(
+            """SELECT EXISTS(
+                   SELECT 1 FROM dokimasia.investigator_job
+                    WHERE mailbox = %s AND message_id = %s
+                      AND status IN ('queued', 'running')
+               )""",
+            (mailbox, mid),
+        )
+        if bool(_first_val(cur.fetchone())):
+            return True
+    cur.execute("SELECT to_regclass('dokimasia.vt_deferred_lookup') IS NOT NULL")
+    if bool(_first_val(cur.fetchone())):
+        cur.execute(
+            """SELECT EXISTS(
+                   SELECT 1 FROM dokimasia.vt_deferred_lookup
+                    WHERE mailbox = %s AND message_id = %s
+                      AND status IN ('queued', 'running')
+                      AND expires_at > now()
+               )""",
+            (mailbox, mid),
+        )
+        if bool(_first_val(cur.fetchone())):
+            return True
+    cur.execute("SELECT to_regclass('dokimasia.vt_late_escalation') IS NOT NULL")
+    if bool(_first_val(cur.fetchone())):
+        cur.execute(
+            """SELECT EXISTS(
+                   SELECT 1 FROM dokimasia.vt_late_escalation
+                    WHERE mailbox = %s AND message_id = %s
+                      AND status IN ('queued', 'applied')
+               )""",
+            (mailbox, mid),
+        )
+        if bool(_first_val(cur.fetchone())):
+            return True
+    return False
 
 
 def _mail_portal_review_state(cur, mailbox: str, uidvalidity: int, uid: int, mid: str) -> str:

@@ -23,8 +23,18 @@ import urllib.error
 import urllib.request
 from urllib.parse import unquote, urlsplit, urlunsplit
 
+from contextlib import suppress
+import secrets
 from . import fp_domains
-from .features import SHORTENERS, clean_extracted_url, extract_links, registrable_domain, safe_url_hostname
+from .features import (
+    SHORTENERS,
+    _matches_abused_saas,
+    clean_extracted_url,
+    extract_links,
+    is_shared_mailbox_domain,
+    registrable_domain,
+    safe_url_hostname,
+)
 
 log = logging.getLogger('dokimasia.virustotal')
 BASE = 'https://www.virustotal.com/api/v3/'
@@ -34,6 +44,13 @@ MAX_HOSTS = 3
 MAX_CANDIDATE_HOSTS = 12
 MAX_LIVE_HOSTS = 3
 MAX_MAIL_LIVE_HOSTS = 10
+PACED_MIN_INTERVAL_S = 16.0
+PACED_MINUTE_RESERVE = 1
+DEFERRED_LEASE_SECONDS = 120
+DEFERRED_MAX_ATTEMPTS = 3
+DEFERRED_TTL_HOURS = 24
+DEFERRED_POLL_SECONDS = 5.0
+DEFERRED_BACKOFF_BASE_S = 30.0
 PRIORITY_MISMATCH = 0
 PRIORITY_SHORTENER = 1
 PRIORITY_QR_OCR_ATT = 2
@@ -182,6 +199,8 @@ def _canonical_host(value: str) -> str:
     raw = str(value or '').strip()
     if not raw:
         return ''
+    if raw.startswith('//'):
+        return public_host('https:' + raw)
     return public_host(raw if '://' in raw else 'https://' + raw)
 
 
@@ -297,12 +316,16 @@ def _candidate_priority(
         return PRIORITY_SHORTENER
     if host in qr_ocr_att_exact:
         return PRIORITY_QR_OCR_ATT
+    # Keep abused shared SaaS platforms at novel priority (never downgraded to familiar).
+    if _matches_abused_saas(host):
+        return PRIORITY_NOVEL
     # Classify trackers before falling back to rank 3 (novel/SaaS default).
     if host in tracker_exact or (reg and reg in tracker_regs):
         return PRIORITY_TRACKER
+    sender_familiar = bool(sender_reg and reg == sender_reg and not is_shared_mailbox_domain(sender_reg))
     if (
         from_extra_only
-        or (sender_reg and reg == sender_reg)
+        or sender_familiar
         or host in familiar_exact
         or (reg and reg in familiar_regs)
     ):
@@ -440,6 +463,21 @@ def select_candidates(
     return selected, tuple(first_three_body)
 
 
+def _call_vt_reserve(store, *, now, background=False, delivery_key=None, max_delivery_live=MAX_MAIL_LIVE_HOSTS):
+    """Call store.vt_reserve with pacing/delivery-budget kwargs, falling back cleanly for legacy mocks."""
+    try:
+        return store.vt_reserve(
+            now=now,
+            background=background,
+            delivery_key=delivery_key,
+            max_delivery_live=max_delivery_live,
+            paced_min_interval_s=PACED_MIN_INTERVAL_S,
+            paced_minute_reserve=PACED_MINUTE_RESERVE,
+        )
+    except TypeError:
+        return store.vt_reserve(now=now)
+
+
 def lookup(
     msg,
     store,
@@ -457,6 +495,7 @@ def lookup(
     max_candidate_hosts=MAX_CANDIDATE_HOSTS,
     max_live_hosts=MAX_LIVE_HOSTS,
     follow_up_enabled=False,
+    delivery_key=None,
 ):
     """Cache-first priority lookup across up to 12 public hosts, with at most 3 live GETs.
 
@@ -468,7 +507,8 @@ def lookup(
     Dry-run callers must opt in explicitly with a disposable store. The main daemon
     never calls this during --dry-run. Exceptions fail open with a bounded log (no URLs).
     """
-    key = os.environ.get('VIRUSTOTAL_API_KEY', '') if api_key is None else api_key
+    raw_key = os.environ.get('VIRUSTOTAL_API_KEY', '') if api_key is None else str(api_key or '')
+    key = raw_key.strip()
     if not key:
         return []
     now = time.time() if now is None else float(now)
@@ -507,16 +547,17 @@ def lookup(
             cached = store.vt_cached(host, now=now)
             if cached is not None:
                 entry = dict(cached, cached=True)
-                entry.setdefault('priority', cand['priority'])
+                entry['priority'] = cand['priority']
                 results_by_host[host] = entry
             else:
                 cold_candidates.append(cand)
 
         # 2. Order cold candidates for the immediate live slots.
         #    - Brand-proposal extra_hosts never displace an existing link check.
-        #    - Until PR 3 enables durable async follow-up (`follow_up_enabled=True`),
-        #      preserve v23 immediate coverage for cold first-three body hosts and
-        #      allocate any remaining/cache-freed slots in Priority 0..5 order.
+        #    - When follow_up_enabled=True (PR 3 active consumer), dispatch strictly by
+        #      Priority 0..5 while guaranteeing displaced cold hosts are queued within the
+        #      10-host delivery budget. Otherwise retain v23 immediate coverage for cold
+        #      first-three body hosts and allocate remaining slots in Priority 0..5 order.
         if follow_up_enabled:
             ordered_cold = (
                 sorted(
@@ -564,7 +605,13 @@ def lookup(
                 log.warning('virustotal coverage: busy')
                 continue
             try:
-                status = store.vt_reserve(now=now)
+                status = _call_vt_reserve(
+                    store,
+                    now=now,
+                    background=False,
+                    delivery_key=delivery_key,
+                    max_delivery_live=MAX_MAIL_LIVE_HOSTS,
+                )
             except BaseException:
                 _SLOTS.release()
                 raise
@@ -603,3 +650,1235 @@ def lookup(
         except Exception:
             pass  # a failed ledger cannot persist its own coverage counter
         return [results_by_host[c['host']] for c in candidates if c['host'] in results_by_host]
+
+
+# --- Durable Async Paced Follow-Up & Late-Hit Escalation (PR 3) -------------
+
+def _first_val(row):
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        return next(iter(row.values()), None)
+    return row[0] if len(row) else None
+
+
+def _pg_tx(db):
+    from contextlib import nullcontext
+    return db if hasattr(db, '__enter__') else nullcontext()
+
+
+def deferred_queue_installed(store) -> bool:
+    """True when PostgreSQL migration 033 (`vt_deferred_lookup` + `vt_late_escalation`) is present."""
+    db = getattr(store, 'db', None)
+    if db is None or not getattr(store, 'dsn', None):
+        return False
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                "SELECT (to_regclass('dokimasia.vt_deferred_lookup') IS NOT NULL "
+                "AND to_regclass('dokimasia.vt_late_escalation') IS NOT NULL) AS ok"
+            )
+            return _first_val(cur.fetchone()) is True
+    except Exception:
+        with suppress(Exception):
+            db.rollback()
+        return False
+
+
+def deferred_candidates_from_lookup(vt_rows) -> list[dict]:
+    """Extract ordered deferred cold hosts (`status='unknown', reason='live_budget'`) from Round-1 lookup."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(vt_rows or ()):
+        if not isinstance(item, dict):
+            continue
+        if item.get('status') != 'unknown' or item.get('reason') != 'live_budget':
+            continue
+        host = _canonical_host(item.get('host') or '')
+        if not host or host in seen:
+            continue
+        seen.add(host)
+        prio = item.get('priority')
+        prio_int = int(prio) if isinstance(prio, int) and not isinstance(prio, bool) else PRIORITY_NOVEL
+        out.append({'host': host, 'priority': max(0, min(9, prio_int)), 'order': idx})
+    out.sort(key=lambda c: (c['priority'], c['order']))
+    return out
+
+
+def enqueue_deferred_lookups(
+    store,
+    *,
+    mailbox: str,
+    uidvalidity: int,
+    uid: int,
+    message_id: str = '',
+    delivery_sha256: str = '',
+    candidates=(),
+    in_transaction: bool = False,
+    ttl_hours: int = DEFERRED_TTL_HOURS,
+    max_attempts: int = DEFERRED_MAX_ATTEMPTS,
+) -> int:
+    """Durably enqueue over-budget cold VT hosts inside or outside an active intake transaction."""
+    db = getattr(store, 'db', None)
+    mb = (mailbox or '').strip().lower()
+    if db is None or not getattr(store, 'dsn', None) or not mb or int(uidvalidity) < 0 or int(uid) < 0:
+        return 0
+    items = [c for c in (candidates or ()) if isinstance(c, dict) and _canonical_host(c.get('host') or '')]
+    if not items:
+        return 0
+    digest = str(delivery_sha256 or '').strip().lower()
+    mid = str(message_id or '').strip()
+
+    def _run(cur) -> int:
+        cur.execute("SELECT to_regclass('dokimasia.vt_deferred_lookup') IS NOT NULL AS ok")
+        if _first_val(cur.fetchone()) is not True:
+            return 0
+        inserted = 0
+        for idx, cand in enumerate(items):
+            host = _canonical_host(cand.get('host') or '')
+            if not host:
+                continue
+            prio = int(cand.get('priority', PRIORITY_NOVEL))
+            order_val = int(cand.get('order', idx))
+            cur.execute(
+                """INSERT INTO dokimasia.vt_deferred_lookup
+                    (mailbox, uidvalidity, uid, message_id, delivery_sha256,
+                     host, priority, cand_order, max_attempts, expires_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, now() + (%s || ' hours')::interval)
+                ON CONFLICT (mailbox, uidvalidity, uid, host) DO NOTHING""",
+                (
+                    mb, int(uidvalidity), int(uid), mid, digest,
+                    host, max(0, min(9, prio)), max(0, order_val),
+                    max(1, int(max_attempts)), str(max(1, int(ttl_hours))),
+                ),
+            )
+            if cur.rowcount == 1:
+                inserted += 1
+        return inserted
+
+    try:
+        if in_transaction:
+            with db.cursor() as cur:
+                cur.execute('SAVEPOINT sp_vt_deferred_enqueue')
+                try:
+                    n = _run(cur)
+                    cur.execute('RELEASE SAVEPOINT sp_vt_deferred_enqueue')
+                    return n
+                except Exception:
+                    with suppress(Exception):
+                        cur.execute('ROLLBACK TO SAVEPOINT sp_vt_deferred_enqueue')
+                        cur.execute('RELEASE SAVEPOINT sp_vt_deferred_enqueue')
+                    raise
+        else:
+            with _pg_tx(db), db.cursor() as cur:
+                return _run(cur)
+    except Exception as exc:
+        log.warning('vt_deferred enqueue unavailable (%s)', type(exc).__name__)
+        return 0
+
+
+def has_pending_deferred_vt(cur, mailbox: str, uidvalidity: int, uid: int) -> bool:
+    """True when any deferred VT lookup or queued late VT escalation is still pending for this delivery."""
+    mb = (mailbox or '').strip().lower()
+    if cur is None or not mb or int(uidvalidity) < 0 or int(uid) < 0:
+        return False
+    in_tx = False
+    try:
+        conn = getattr(cur, 'connection', None)
+        if conn is not None and hasattr(conn, 'get_transaction_status'):
+            from psycopg2.extensions import TRANSACTION_STATUS_INTRANS
+            in_tx = conn.get_transaction_status() == TRANSACTION_STATUS_INTRANS
+    except Exception:
+        in_tx = False
+    try:
+        if in_tx:
+            cur.execute('SAVEPOINT sp_vt_pending_check')
+        cur.execute("SELECT to_regclass('dokimasia.vt_deferred_lookup') IS NOT NULL AS ok")
+        if _first_val(cur.fetchone()) is True:
+            cur.execute(
+                """SELECT 1 FROM dokimasia.vt_deferred_lookup
+                   WHERE mailbox = %s AND uidvalidity = %s AND uid = %s
+                     AND status IN ('queued', 'running')
+                     AND expires_at > now()
+                   LIMIT 1""",
+                (mb, int(uidvalidity), int(uid)),
+            )
+            if type(_first_val(cur.fetchone())) is int:
+                if in_tx:
+                    cur.execute('RELEASE SAVEPOINT sp_vt_pending_check')
+                return True
+        cur.execute("SELECT to_regclass('dokimasia.vt_late_escalation') IS NOT NULL AS ok")
+        if _first_val(cur.fetchone()) is True:
+            cur.execute(
+                """SELECT 1 FROM dokimasia.vt_late_escalation
+                   WHERE mailbox = %s AND uidvalidity = %s AND uid = %s
+                     AND status = 'queued'
+                   LIMIT 1""",
+                (mb, int(uidvalidity), int(uid)),
+            )
+            if type(_first_val(cur.fetchone())) is int:
+                if in_tx:
+                    cur.execute('RELEASE SAVEPOINT sp_vt_pending_check')
+                return True
+        if in_tx:
+            cur.execute('RELEASE SAVEPOINT sp_vt_pending_check')
+        return False
+    except Exception:
+        if in_tx:
+            with suppress(Exception):
+                cur.execute('ROLLBACK TO SAVEPOINT sp_vt_pending_check')
+                cur.execute('RELEASE SAVEPOINT sp_vt_pending_check')
+        return False
+
+
+def recover_expired_deferred_leases(db, mailbox: str, *, now: float | None = None) -> int:
+    """Expire stale deferred rows and recover expired running leases cleanly."""
+    mb = (mailbox or '').strip().lower()
+    if db is None or not mb:
+        return 0
+    ts = datetime.fromtimestamp(time.time() if now is None else float(now), tz=timezone.utc)
+    changed = 0
+    with _pg_tx(db), db.cursor() as cur:
+        cur.execute("SELECT to_regclass('dokimasia.vt_deferred_lookup') IS NOT NULL AS ok")
+        if _first_val(cur.fetchone()) is not True:
+            return 0
+        # 1. Expire rows past their 24h TTL.
+        cur.execute(
+            """UPDATE dokimasia.vt_deferred_lookup
+                  SET status = 'skipped',
+                      error_detail = 'expired',
+                      claim_token = NULL,
+                      lease_until = NULL,
+                      updated_at = %s,
+                      finished_at = %s
+                WHERE mailbox = %s
+                  AND status IN ('queued', 'running')
+                  AND expires_at <= %s""",
+            (ts, ts, mb, ts),
+        )
+        changed += cur.rowcount or 0
+        # 2. Fail exhausted expired leases.
+        cur.execute(
+            """UPDATE dokimasia.vt_deferred_lookup
+                  SET status = 'failed',
+                      error_detail = 'lease_exhausted',
+                      claim_token = NULL,
+                      lease_until = NULL,
+                      updated_at = %s,
+                      finished_at = %s
+                WHERE mailbox = %s
+                  AND status = 'running'
+                  AND lease_until IS NOT NULL
+                  AND lease_until <= %s
+                  AND attempts >= max_attempts""",
+            (ts, ts, mb, ts),
+        )
+        changed += cur.rowcount or 0
+        # 3. Requeue recoverable expired leases.
+        cur.execute(
+            """UPDATE dokimasia.vt_deferred_lookup
+                  SET status = 'queued',
+                      error_detail = 'lease_recovered',
+                      claim_token = NULL,
+                      lease_until = NULL,
+                      next_attempt_at = %s + interval '15 seconds',
+                      updated_at = %s
+                WHERE mailbox = %s
+                  AND status = 'running'
+                  AND lease_until IS NOT NULL
+                  AND lease_until <= %s
+                  AND attempts < max_attempts""",
+            (ts, ts, mb, ts),
+        )
+        changed += cur.rowcount or 0
+    return changed
+
+
+def claim_next_deferred_lookup(
+    db,
+    mailbox: str,
+    *,
+    lease_seconds: int = DEFERRED_LEASE_SECONDS,
+    now: float | None = None,
+) -> dict | None:
+    """Atomically claim the highest-priority runnable deferred VT lookup with a unique claim token."""
+    from psycopg2.extras import RealDictCursor
+    mb = (mailbox or '').strip().lower()
+    if db is None or not mb:
+        return None
+    now_f = time.time() if now is None else float(now)
+    recover_expired_deferred_leases(db, mb, now=now_f)
+    ts = datetime.fromtimestamp(now_f, tz=timezone.utc)
+    lease_end = ts + timedelta(seconds=max(10, int(lease_seconds)))
+    token = secrets.token_hex(16)
+    with _pg_tx(db), db.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("SELECT to_regclass('dokimasia.vt_deferred_lookup') IS NOT NULL AS ok")
+        if _first_val(cur.fetchone()) is not True:
+            return None
+        cur.execute(
+            """WITH next_row AS (
+                   SELECT lookup_id
+                     FROM dokimasia.vt_deferred_lookup
+                    WHERE mailbox = %s
+                      AND status = 'queued'
+                      AND next_attempt_at <= %s
+                      AND expires_at > %s
+                    ORDER BY priority ASC, next_attempt_at ASC, cand_order ASC, lookup_id ASC
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT 1
+               )
+               UPDATE dokimasia.vt_deferred_lookup q
+                  SET status = 'running',
+                      attempts = q.attempts + 1,
+                      claim_token = %s,
+                      lease_until = %s,
+                      updated_at = %s
+                 FROM next_row
+                WHERE q.lookup_id = next_row.lookup_id
+               RETURNING q.*""",
+            (mb, ts, ts, token, lease_end, ts),
+        )
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+
+def _evaluate_deferred_malicious(
+    store,
+    cfg,
+    mailbox: str,
+    host: str,
+    result: dict,
+    *,
+    from_addr: str = '',
+    from_domain: str = '',
+    relation: dict | None = None,
+) -> tuple[bool, str]:
+    """Evaluate a VT host result against THIS mailbox's own trust context (mirrors signals.py)."""
+    from . import baseline as _baseline
+    from . import brand_candidates as _brand_candidates
+    from . import signals as _signals
+
+    if result.get('status') != 'ok':
+        return False, str(result.get('status') or 'unknown')
+    malicious = int(result.get('malicious') or 0)
+    total = int(result.get('total') or 0)
+    if not _signals.credible_vt_count(malicious, total):
+        return False, 'below_threshold'
+
+    # Brand ownership + trusted sister domains (mailbox-scoped)
+    ownership_sets: dict[str, tuple[str, ...]] = {}
+    try:
+        brand_domains = getattr(getattr(cfg, 'brands', None), 'domains', ()) if cfg is not None else ()
+        brand_sets = _brand_candidates.approved_sets(store, brand_domains)
+        if isinstance(brand_sets, dict):
+            ownership_sets.update(brand_sets)
+    except Exception:
+        pass
+    try:
+        if hasattr(store, 'trusted_sister_domains'):
+            for idx, pair in enumerate(store.trusted_sister_domains() or ()):
+                if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] and pair[1]:
+                    ownership_sets[f'__sister_{idx}'] = (
+                        str(pair[0]).strip().lower(),
+                        str(pair[1]).strip().lower(),
+                    )
+    except Exception:
+        pass
+    if from_domain and _signals.same_vt_brand(from_domain, host, ownership_sets):
+        return False, 'same_brand'
+
+    # Human-trusted correspondent check (scoped to this mailbox)
+    rel = relation if isinstance(relation, dict) else {}
+    if _baseline.human_trusted(rel.get('kind'), rel.get('kind_source')):
+        return False, 'human_trusted'
+    if from_addr and cfg is not None:
+        trusted_cfg = {str(a).strip().lower() for a in (getattr(cfg, 'trusted_senders', ()) or ()) if a}
+        if from_addr.strip().lower() in trusted_cfg:
+            return False, 'human_trusted'
+    # Live contact table check for human trust in case relation changed after intake
+    db = getattr(store, 'db', None)
+    if db is not None and from_addr:
+        try:
+            with db.cursor() as ccur:
+                ccur.execute('SAVEPOINT sp_vt_human_trust')
+                ccur.execute("SELECT to_regclass('dokimasia.contact') IS NOT NULL AS ok")
+                if _first_val(ccur.fetchone()) is True:
+                    ccur.execute(
+                        """SELECT kind, kind_source FROM dokimasia.contact
+                           WHERE mailbox = %s AND addr = %s LIMIT 1""",
+                        (mailbox.strip().lower(), from_addr.strip().lower()),
+                    )
+                    crow = ccur.fetchone()
+                    if crow is not None:
+                        ckind = crow['kind'] if isinstance(crow, dict) else crow[0]
+                        csrc = crow['kind_source'] if isinstance(crow, dict) else crow[1]
+                        if _baseline.human_trusted(ckind, csrc):
+                            ccur.execute('RELEASE SAVEPOINT sp_vt_human_trust')
+                            return False, 'human_trusted'
+                ccur.execute('RELEASE SAVEPOINT sp_vt_human_trust')
+        except Exception:
+            with suppress(Exception):
+                with db.cursor() as ccur:
+                    ccur.execute('ROLLBACK TO SAVEPOINT sp_vt_human_trust')
+                    ccur.execute('RELEASE SAVEPOINT sp_vt_human_trust')
+
+    return True, 'credible_malicious'
+
+
+def _load_json_dict(raw) -> dict:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip().startswith('{'):
+        with suppress(ValueError):
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                return obj
+    return {}
+
+
+def _clear_pending_if_done(cur, mailbox: str, uidvalidity: int, uid: int) -> bool:
+    """Clear vt_deferred_pending on mail.decision_evidence when 0 deferred rows remain pending."""
+    cur.execute(
+        """SELECT count(*) FROM dokimasia.vt_deferred_lookup
+           WHERE mailbox = %s AND uidvalidity = %s AND uid = %s
+             AND status IN ('queued', 'running')""",
+        (mailbox, int(uidvalidity), int(uid)),
+    )
+    rem = int(_first_val(cur.fetchone()) or 0)
+    if rem > 0:
+        return False
+    cur.execute("SELECT to_regclass('dokimasia.mail') IS NOT NULL AS ok")
+    if _first_val(cur.fetchone()) is True:
+        cur.execute(
+            """SELECT decision_evidence FROM dokimasia.mail
+               WHERE mailbox = %s AND uidvalidity = %s AND uid = %s
+               FOR UPDATE""",
+            (mailbox, int(uidvalidity), int(uid)),
+        )
+        mrow = cur.fetchone()
+        if mrow is not None:
+            ev = _load_json_dict(_first_val(mrow))
+            if ev.get('vt_deferred_pending'):
+                ev['vt_deferred_pending'] = False
+                cur.execute(
+                    """UPDATE dokimasia.mail
+                          SET decision_evidence = %s
+                        WHERE mailbox = %s AND uidvalidity = %s AND uid = %s""",
+                    (json.dumps(ev, ensure_ascii=False, default=str), mailbox, int(uidvalidity), int(uid)),
+                )
+    return True
+
+
+def process_one_deferred_lookup(
+    store,
+    cfg,
+    row: dict,
+    *,
+    api_key: str | None = None,
+    now: float | None = None,
+    fetch_fn=None,
+) -> dict:
+    """Process one claimed deferred VT lookup with atomic pacing, claim-token fencing, and late-hit escalation."""
+    db = getattr(store, 'db', None)
+    if db is None:
+        return {'status': 'error', 'reason': 'no_db'}
+
+    lookup_id = int(row['lookup_id'])
+    mailbox = str(row['mailbox']).strip().lower()
+    uidvalidity = int(row['uidvalidity'])
+    uid = int(row['uid'])
+    host = _canonical_host(row.get('host') or '')
+    claim_token = str(row.get('claim_token') or '')
+    attempts = int(row.get('attempts') or 1)
+    max_attempts = int(row.get('max_attempts') or DEFERRED_MAX_ATTEMPTS)
+    message_id = str(row.get('message_id') or '').strip()
+    delivery_sha256 = str(row.get('delivery_sha256') or '').strip().lower()
+    now_f = time.time() if now is None else float(now)
+    ts = datetime.fromtimestamp(now_f, tz=timezone.utc)
+
+    raw_key = os.environ.get('VIRUSTOTAL_API_KEY', '') if api_key is None else str(api_key or '')
+    key = raw_key.strip()
+    if not host:
+        with _pg_tx(db), db.cursor() as cur:
+            cur.execute(
+                """UPDATE dokimasia.vt_deferred_lookup
+                      SET status = 'skipped', error_detail = 'invalid_host',
+                          claim_token = NULL, lease_until = NULL,
+                          updated_at = %s, finished_at = %s
+                    WHERE lookup_id = %s AND status = 'running' AND claim_token = %s""",
+                (ts, ts, lookup_id, claim_token),
+            )
+            _clear_pending_if_done(cur, mailbox, uidvalidity, uid)
+        return {'lookup_id': lookup_id, 'status': 'skipped', 'reason': 'invalid_host'}
+
+    # 1. Check mailbox-scoped cache FIRST (zero quota spend; still evaluated against this delivery's trust context).
+    cached = store.vt_cached(host, now=now_f)
+    if cached is not None:
+        result = dict(cached, host=host, cached=True)
+    else:
+        if not key:
+            with _pg_tx(db), db.cursor() as cur:
+                cur.execute(
+                    """UPDATE dokimasia.vt_deferred_lookup
+                          SET status = 'skipped', error_detail = 'no_api_key',
+                              claim_token = NULL, lease_until = NULL,
+                              updated_at = %s, finished_at = %s
+                        WHERE lookup_id = %s AND status = 'running' AND claim_token = %s""",
+                    (ts, ts, lookup_id, claim_token),
+                )
+                _clear_pending_if_done(cur, mailbox, uidvalidity, uid)
+            return {'lookup_id': lookup_id, 'status': 'skipped', 'reason': 'no_api_key'}
+
+        # 2. Verify claim_token is still owned before spending VT quota, then reserve atomically.
+        with _pg_tx(db), db.cursor() as cur:
+            cur.execute(
+                """SELECT 1 FROM dokimasia.vt_deferred_lookup
+                    WHERE lookup_id = %s AND status = 'running' AND claim_token = %s""",
+                (lookup_id, claim_token),
+            )
+            if cur.fetchone() is None:
+                return {'lookup_id': lookup_id, 'status': 'lease_lost'}
+
+        reserve_status = _call_vt_reserve(
+            store,
+            now=now_f,
+            background=True,
+            delivery_key=(mailbox, uidvalidity, uid),
+            max_delivery_live=MAX_MAIL_LIVE_HOSTS,
+        )
+        if reserve_status in ('paced', 'reserved', 'disabled', 'quota'):
+            if reserve_status == 'paced':
+                delay_s = PACED_MIN_INTERVAL_S
+            elif reserve_status == 'reserved':
+                delay_s = 15.0
+            else:
+                dis_until = store.vt_quota_disabled_until() if hasattr(store, 'vt_quota_disabled_until') else 0.0
+                delay_s = max(15.0, min(3600.0, (dis_until - now_f) if dis_until > now_f else 60.0))
+            next_at = ts + timedelta(seconds=delay_s)
+            with _pg_tx(db), db.cursor() as cur:
+                cur.execute(
+                    """UPDATE dokimasia.vt_deferred_lookup
+                          SET status = 'queued',
+                              attempts = GREATEST(0, attempts - 1),
+                              claim_token = NULL,
+                              lease_until = NULL,
+                              next_attempt_at = %s,
+                              error_detail = %s,
+                              updated_at = %s
+                        WHERE lookup_id = %s AND status = 'running' AND claim_token = %s""",
+                    (next_at, reserve_status, ts, lookup_id, claim_token),
+                )
+            return {'lookup_id': lookup_id, 'status': 'deferred', 'reason': reserve_status}
+
+        if reserve_status == 'delivery_cap':
+            with _pg_tx(db), db.cursor() as cur:
+                cur.execute(
+                    """UPDATE dokimasia.vt_deferred_lookup
+                          SET status = 'skipped',
+                              error_detail = 'delivery_cap',
+                              claim_token = NULL,
+                              lease_until = NULL,
+                              updated_at = %s,
+                              finished_at = %s
+                        WHERE lookup_id = %s AND status = 'running' AND claim_token = %s""",
+                    (ts, ts, lookup_id, claim_token),
+                )
+                _clear_pending_if_done(cur, mailbox, uidvalidity, uid)
+            return {'lookup_id': lookup_id, 'status': 'skipped', 'reason': 'delivery_cap'}
+
+        if reserve_status != 'ok':
+            with _pg_tx(db), db.cursor() as cur:
+                cur.execute(
+                    """UPDATE dokimasia.vt_deferred_lookup
+                          SET status = 'queued',
+                              attempts = GREATEST(0, attempts - 1),
+                              claim_token = NULL,
+                              lease_until = NULL,
+                              next_attempt_at = %s + interval '30 seconds',
+                              error_detail = %s,
+                              updated_at = %s
+                        WHERE lookup_id = %s AND status = 'running' AND claim_token = %s""",
+                    (ts, str(reserve_status), ts, lookup_id, claim_token),
+                )
+            return {'lookup_id': lookup_id, 'status': 'deferred', 'reason': str(reserve_status)}
+
+        # 3. Live domain-only GET outside any DB lock.
+        runner = fetch_fn or fetch
+        try:
+            fetched = runner(host, key)
+            result = dict(fetched, host=host, cached=False) if isinstance(fetched, dict) else {'host': host, 'status': 'api_error', 'cached': False}
+        except Exception:
+            result = {'host': host, 'status': 'api_error', 'cached': False}
+
+        vt_st = str(result.get('status') or 'api_error')
+        with suppress(Exception):
+            store.vt_cache_put(
+                host,
+                {k: v for k, v in result.items() if k != 'cached'},
+                now=now_f,
+                ttl=HOST_TTL if vt_st == 'ok' else 300 if vt_st == 'unknown' else 60,
+            )
+            store.vt_metric(vt_st)
+            store.vt_record_outcome(vt_st, now=now_f)
+
+        if vt_st in ('timeout', 'api_error', 'quota', 'busy'):
+            if attempts < max_attempts:
+                backoff_s = DEFERRED_BACKOFF_BASE_S * (2 ** max(0, attempts - 1))
+                if vt_st == 'quota' and hasattr(store, 'vt_quota_disabled_until'):
+                    dis_until = store.vt_quota_disabled_until()
+                    if dis_until > now_f:
+                        backoff_s = max(backoff_s, min(3600.0, dis_until - now_f))
+                next_at = ts + timedelta(seconds=backoff_s)
+                with _pg_tx(db), db.cursor() as cur:
+                    cur.execute(
+                        """UPDATE dokimasia.vt_deferred_lookup
+                              SET status = 'queued',
+                                  claim_token = NULL,
+                                  lease_until = NULL,
+                                  next_attempt_at = %s,
+                                  result_status = %s,
+                                  error_detail = %s,
+                                  updated_at = %s
+                            WHERE lookup_id = %s AND status = 'running' AND claim_token = %s""",
+                        (next_at, vt_st, vt_st, ts, lookup_id, claim_token),
+                    )
+                    if cur.rowcount == 0:
+                        return {'lookup_id': lookup_id, 'status': 'lease_lost'}
+                return {'lookup_id': lookup_id, 'status': 'retry', 'vt_status': vt_st}
+            with _pg_tx(db), db.cursor() as cur:
+                cur.execute(
+                    """UPDATE dokimasia.vt_deferred_lookup
+                          SET status = 'failed',
+                              claim_token = NULL,
+                              lease_until = NULL,
+                              result_status = %s,
+                              error_detail = %s,
+                              updated_at = %s,
+                              finished_at = %s
+                        WHERE lookup_id = %s AND status = 'running' AND claim_token = %s""",
+                    (vt_st, vt_st, ts, ts, lookup_id, claim_token),
+                )
+                if cur.rowcount == 0:
+                    return {'lookup_id': lookup_id, 'status': 'lease_lost'}
+                _clear_pending_if_done(cur, mailbox, uidvalidity, uid)
+            return {'lookup_id': lookup_id, 'status': 'failed', 'vt_status': vt_st}
+
+    # 4. Atomic claim-fenced completion + delivery evaluation + durable late-hit escalation.
+    vt_st = str(result.get('status') or 'unknown')
+    malicious = max(0, int(result.get('malicious') or 0))
+    suspicious = max(0, int(result.get('suspicious') or 0))
+    total = max(0, int(result.get('total') or 0))
+    escalated = False
+    eval_reason = vt_st
+
+    with _pg_tx(db), db.cursor() as cur:
+        cur.execute(
+            """SELECT lookup_id FROM dokimasia.vt_deferred_lookup
+                WHERE lookup_id = %s AND status = 'running' AND claim_token = %s
+                FOR UPDATE""",
+            (lookup_id, claim_token),
+        )
+        if cur.fetchone() is None:
+            return {'lookup_id': lookup_id, 'status': 'lease_lost'}
+
+        from_addr = ''
+        from_domain = ''
+        eff_mid = message_id
+        ev: dict = {}
+        has_mail_row = False
+        cur.execute("SELECT to_regclass('dokimasia.mail') IS NOT NULL AS ok")
+        if _first_val(cur.fetchone()) is True:
+            cur.execute(
+                """SELECT from_addr, from_domain, message_id, decision_evidence
+                     FROM dokimasia.mail
+                    WHERE mailbox = %s AND uidvalidity = %s AND uid = %s
+                    FOR UPDATE""",
+                (mailbox, uidvalidity, uid),
+            )
+            mrow = cur.fetchone()
+            if mrow is not None:
+                has_mail_row = True
+                if isinstance(mrow, dict):
+                    from_addr = str(mrow.get('from_addr') or '').strip().lower()
+                    from_domain = str(mrow.get('from_domain') or '').strip().lower()
+                    eff_mid = eff_mid or str(mrow.get('message_id') or '').strip()
+                    ev = _load_json_dict(mrow.get('decision_evidence'))
+                else:
+                    from_addr = str(mrow[0] or '').strip().lower()
+                    from_domain = str(mrow[1] or '').strip().lower()
+                    eff_mid = eff_mid or str(mrow[2] or '').strip()
+                    ev = _load_json_dict(mrow[3])
+
+        facts_ev = ev.get('facts') if isinstance(ev.get('facts'), dict) else {}
+        if not from_addr:
+            from_addr = str(facts_ev.get('from_addr') or '').strip().lower()
+        if not from_domain:
+            from_domain = str(facts_ev.get('from_domain') or facts_ev.get('registrable_domain') or '').strip().lower()
+        relation_ev = ev.get('relation') if isinstance(ev.get('relation'), dict) else None
+
+        is_malicious, eval_reason = _evaluate_deferred_malicious(
+            store,
+            cfg,
+            mailbox,
+            host,
+            result,
+            from_addr=from_addr,
+            from_domain=from_domain,
+            relation=relation_ev,
+        )
+
+        cur.execute(
+            """UPDATE dokimasia.vt_deferred_lookup
+                  SET status = 'done',
+                      claim_token = NULL,
+                      lease_until = NULL,
+                      result_status = %s,
+                      malicious = %s,
+                      suspicious = %s,
+                      total = %s,
+                      error_detail = %s,
+                      updated_at = %s,
+                      finished_at = %s
+                WHERE lookup_id = %s AND status = 'running' AND claim_token = %s""",
+            (vt_st, malicious, suspicious, total, eval_reason, ts, ts, lookup_id, claim_token),
+        )
+
+        cur.execute(
+            """SELECT count(*) FROM dokimasia.vt_deferred_lookup
+               WHERE mailbox = %s AND uidvalidity = %s AND uid = %s
+                 AND status IN ('queued', 'running')""",
+            (mailbox, uidvalidity, uid),
+        )
+        remaining_pending = int(_first_val(cur.fetchone()) or 0)
+
+        vt_res_map = dict(ev.get('vt_deferred_results')) if isinstance(ev.get('vt_deferred_results'), dict) else {}
+        vt_res_map[host] = {
+            'host': host,
+            'status': vt_st,
+            'malicious': malicious,
+            'suspicious': suspicious,
+            'total': total,
+            'cached': bool(result.get('cached')),
+            'eval': eval_reason,
+        }
+        ev['vt_deferred_results'] = vt_res_map
+        ev['vt_deferred_pending'] = remaining_pending > 0
+
+        if is_malicious:
+            escalated = True
+            new_rev = int(ev.get('evidence_revision') or 0) + 1
+            cur_level = int(ev.get('effective_level') or 0)
+            target_level = max(cur_level, 2)
+            target_action = 'flag_only'
+            target_colour = 'red' if target_level >= 3 else 'orange'
+            ev['evidence_revision'] = new_rev
+            ev['hard'] = True
+            ev['vt_late_malicious'] = True
+            ev['deferred_learning_vetoed'] = True
+            ev['effective_level'] = target_level
+            hit_text = f"virustotal (deferred): {host} {malicious}/{total} malicious"
+            hard_hits = list(ev.get('hard_hits') or ())
+            if hit_text not in hard_hits:
+                hard_hits.append(hit_text)
+            ev['hard_hits'] = hard_hits
+            sig_codes = list(ev.get('signal_codes') or ())
+            if 'virustotal_malicious' not in sig_codes:
+                sig_codes.append('virustotal_malicious')
+            ev['signal_codes'] = sig_codes
+            ev['floor'] = 'suspicious' if ev.get('floor') in (None, '', 'safe', 'review') else ev['floor']
+
+            # Revoke any archive credit granted before the late VT hit arrived.
+            if eff_mid:
+                with suppress(Exception):
+                    from . import profile_behavior as _pb
+                    _pb.reverse_adverse_archive_credit(cur, mailbox, eff_mid, reason='vt_deferred_malicious')
+
+            # Optionally trigger a high-priority Stage-2 investigation if enabled and no job exists yet.
+            stage2_requested = False
+            cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL AS ok")
+            if _first_val(cur.fetchone()) is True:
+                cur.execute(
+                    """SELECT 1 FROM dokimasia.investigator_job
+                       WHERE mailbox = %s AND uidvalidity = %s AND uid = %s LIMIT 1""",
+                    (mailbox, uidvalidity, uid),
+                )
+                if cur.fetchone() is None and os.environ.get('DOKIMASIA_INVESTIGATOR', '1') != '0':
+                    cur.execute(
+                        """INSERT INTO dokimasia.investigator_job
+                            (mailbox, uidvalidity, uid, message_id, gate_reasons,
+                             phase1_level, phase1_verdict, phase1_confidence, hold_alert, payload)
+                        VALUES (%s, %s, %s, %s, %s, %s, 'suspicious', 0.9, false, %s)
+                        ON CONFLICT (mailbox, uidvalidity, uid) DO NOTHING""",
+                        (
+                            mailbox, uidvalidity, uid, eff_mid,
+                            ['virustotal_deferred_malicious'],
+                            target_level,
+                            json.dumps({
+                                'delivery_sha256': delivery_sha256,
+                                'raw_sha256': delivery_sha256,
+                                'facts': facts_ev or {'from_addr': from_addr, 'from_domain': from_domain},
+                                'signals': {'hard': True, 'hard_hits': hard_hits, 'signal_codes': sig_codes},
+                                'decision': {'level': target_level, 'action': target_action, 'reasons': [hit_text]},
+                                'evidence_revision': new_rev,
+                            }, ensure_ascii=False, default=str),
+                        ),
+                    )
+                    stage2_requested = cur.rowcount == 1
+
+            effect_key = f"vt_late:{uidvalidity}:{uid}:{host}"
+            cur.execute(
+                """INSERT INTO dokimasia.vt_late_escalation
+                    (mailbox, uidvalidity, uid, message_id, delivery_sha256,
+                     host, malicious, suspicious, total, revision, effect_key,
+                     target_level, target_action, target_colour, stage2_recheck_requested)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (mailbox, effect_key) DO NOTHING""",
+                (
+                    mailbox, uidvalidity, uid, eff_mid, delivery_sha256,
+                    host, malicious, suspicious, total, new_rev, effect_key,
+                    target_level, target_action, target_colour, stage2_requested,
+                ),
+            )
+
+        if has_mail_row:
+            cur.execute(
+                """UPDATE dokimasia.mail
+                      SET decision_evidence = %s
+                    WHERE mailbox = %s AND uidvalidity = %s AND uid = %s""",
+                (json.dumps(ev, ensure_ascii=False, default=str), mailbox, uidvalidity, uid),
+            )
+
+    return {
+        'lookup_id': lookup_id,
+        'status': 'done',
+        'vt_status': vt_st,
+        'escalated': escalated,
+        'reason': eval_reason,
+    }
+
+
+def has_pending_work(store, mailbox: str) -> bool:
+    """True when this mailbox has pending deferred VT lookups or queued late escalations."""
+    db = getattr(store, 'db', None)
+    mb = (mailbox or '').strip().lower()
+    if db is None or not mb:
+        return False
+    try:
+        with _pg_tx(db), db.cursor() as cur:
+            cur.execute("SELECT to_regclass('dokimasia.vt_late_escalation') IS NOT NULL AS ok")
+            if _first_val(cur.fetchone()) is True:
+                cur.execute(
+                    """SELECT 1 FROM dokimasia.vt_late_escalation
+                        WHERE mailbox = %s AND status = 'queued' LIMIT 1""",
+                    (mb,),
+                )
+                if cur.fetchone() is not None:
+                    return True
+            cur.execute("SELECT to_regclass('dokimasia.vt_deferred_lookup') IS NOT NULL AS ok")
+            if _first_val(cur.fetchone()) is True:
+                cur.execute(
+                    """SELECT 1 FROM dokimasia.vt_deferred_lookup
+                        WHERE mailbox = %s AND status IN ('queued', 'running')
+                          AND expires_at > now() LIMIT 1""",
+                    (mb,),
+                )
+                if cur.fetchone() is not None:
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def _release_clean_deferred_vt_deliveries(
+    store,
+    mailbox: str,
+    *,
+    cfg=None,
+    box=None,
+    limit: int = 20,
+) -> int:
+    """Commit deferred positive learning and stamp deferred Checked for clean deferred VT completions."""
+    db = getattr(store, 'db', None)
+    if db is None or not mailbox:
+        return 0
+    released = 0
+    try:
+        from . import investigator_worker as _iw
+        candidates: list[tuple[int, int, str, str, dict]] = []
+        with _pg_tx(db), db.cursor() as cur:
+            cur.execute(
+                """SELECT (to_regclass('dokimasia.mail') IS NOT NULL
+                           AND to_regclass('dokimasia.vt_deferred_lookup') IS NOT NULL) AS ok"""
+            )
+            if _first_val(cur.fetchone()) is not True:
+                return 0
+            cur.execute(
+                """SELECT DISTINCT q.uidvalidity, q.uid, m.message_id, m.from_addr, m.decision_evidence
+                     FROM dokimasia.vt_deferred_lookup q
+                     JOIN dokimasia.mail m
+                       ON m.mailbox = q.mailbox AND m.uidvalidity = q.uidvalidity AND m.uid = q.uid
+                    WHERE q.mailbox = %s
+                      AND q.status IN ('done', 'skipped', 'failed')
+                      AND q.finished_at >= now() - interval '24 hours'
+                      AND m.decision_evidence IS NOT NULL
+                      AND (
+                          m.decision_evidence::text LIKE '%%deferred_learning%%'
+                          OR m.decision_evidence::text LIKE '%%vt_checked_pending%%'
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM dokimasia.vt_deferred_lookup p
+                           WHERE p.mailbox = q.mailbox AND p.uidvalidity = q.uidvalidity AND p.uid = q.uid
+                             AND p.status IN ('queued', 'running') AND p.expires_at > now()
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM dokimasia.vt_late_escalation e
+                           WHERE e.mailbox = q.mailbox AND e.uidvalidity = q.uidvalidity AND e.uid = q.uid
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM dokimasia.investigator_job j
+                           WHERE j.mailbox = q.mailbox AND j.uidvalidity = q.uidvalidity AND j.uid = q.uid
+                             AND j.status IN ('queued', 'running')
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM dokimasia.investigator_outbox o
+                           WHERE o.mailbox = q.mailbox AND o.uidvalidity = q.uidvalidity AND o.uid = q.uid
+                             AND o.status = 'queued'
+                      )
+                    LIMIT %s""",
+                (mailbox, int(limit)),
+            )
+            for r in cur.fetchall() or ():
+                if isinstance(r, dict):
+                    uv_val = int(r['uidvalidity'])
+                    uid_val = int(r['uid'])
+                    mid_val = str(r.get('message_id') or '').strip()
+                    from_val = str(r.get('from_addr') or '').strip().lower()
+                    ev_val = _load_json_dict(r.get('decision_evidence'))
+                else:
+                    uv_val = int(r[0])
+                    uid_val = int(r[1])
+                    mid_val = str(r[2] or '').strip()
+                    from_val = str(r[3] or '').strip().lower()
+                    ev_val = _load_json_dict(r[4])
+                candidates.append((uv_val, uid_val, mid_val, from_val, ev_val))
+        for uv_val, uid_val, mid_val, from_val, ev_val in candidates:
+            if _iw._commit_deferred_learning(store, mailbox, uv_val, uid_val):
+                released += 1
+            if (
+                ev_val.get('vt_checked_pending')
+                and not ev_val.get('hard')
+                and not ev_val.get('vt_late_malicious')
+                and not ev_val.get('deferred_learning_vetoed')
+                and box is not None
+                and cfg is not None
+            ):
+                detail = _iw._checked_action(
+                    box, cfg, db, mailbox,
+                    uidvalidity=uv_val,
+                    uid=uid_val,
+                    expected_mid=mid_val,
+                    from_addr=from_val,
+                )
+                if detail != 'checked_vt_pending':
+                    with _pg_tx(db), db.cursor() as cur:
+                        cur.execute(
+                            """SELECT decision_evidence FROM dokimasia.mail
+                                WHERE mailbox = %s AND uidvalidity = %s AND uid = %s
+                                FOR UPDATE""",
+                            (mailbox, uv_val, uid_val),
+                        )
+                        mrow = cur.fetchone()
+                        if mrow is not None:
+                            cur_ev = _load_json_dict(
+                                mrow.get('decision_evidence') if isinstance(mrow, dict) else mrow[0]
+                            )
+                            cur_ev['vt_checked_pending'] = False
+                            cur_ev['vt_checked_result'] = detail
+                            if detail == 'checked':
+                                res_d = dict(cur_ev.get('result')) if isinstance(cur_ev.get('result'), dict) else {}
+                                res_d['checked'] = True
+                                cur_ev['result'] = res_d
+                            cur.execute(
+                                """UPDATE dokimasia.mail
+                                      SET decision_evidence = %s
+                                    WHERE mailbox = %s AND uidvalidity = %s AND uid = %s""",
+                                (json.dumps(cur_ev, ensure_ascii=False, default=str), mailbox, uv_val, uid_val),
+                            )
+                    if detail == 'checked':
+                        released += 1
+    except Exception as exc:
+        log.warning('vt_deferred clean release skipped (%s)', type(exc).__name__)
+    return released
+
+
+def drain_late_escalations(store, cfg, box, *, limit: int = 10) -> list[dict]:
+    """Drain queued late VT escalations for this mailbox ONLY (single writer, independent of Stage 2)."""
+    from psycopg2.extras import RealDictCursor
+    from . import actions as _actions
+    from . import investigator_worker as _iw
+    from . import profile_actions as _pa
+    from . import profile_behavior as _pb
+
+    db = getattr(store, 'db', None)
+    mailbox = str(getattr(getattr(cfg, 'imap', None), 'mailbox', '') or '').strip().lower()
+    if db is None or not getattr(store, 'dsn', None) or not mailbox:
+        return []
+
+    lock_key = f'vt-late-escalation:{mailbox}'
+    rows: list[dict] = []
+    try:
+        with _pg_tx(db), db.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT to_regclass('dokimasia.vt_late_escalation') IS NOT NULL AS ok")
+            if _first_val(cur.fetchone()) is not True:
+                return []
+            cur.execute('SELECT pg_try_advisory_lock(hashtextextended(%s, 0)) AS ok', (lock_key,))
+            if _first_val(cur.fetchone()) is not True:
+                return []
+            cur.execute(
+                """SELECT * FROM dokimasia.vt_late_escalation
+                    WHERE mailbox = %s AND status = 'queued'
+                    ORDER BY escalation_id ASC
+                    LIMIT %s""",
+                (mailbox, int(limit)),
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+    except Exception as exc:
+        log.warning('vt_late_escalation read unavailable (%s)', type(exc).__name__)
+        return []
+
+    results: list[dict] = []
+    opts = _actions.label_opts(cfg)
+    mode = str(getattr(getattr(cfg, 'actions', None), 'mode', 'dark') or 'dark').strip().lower()
+    try:
+        for row in rows:
+            esc_id = int(row['escalation_id'])
+            uv = int(row['uidvalidity'])
+            uid = int(row['uid'])
+            expected_mid = str(row.get('message_id') or '').strip()
+            snap_digest = str(row.get('delivery_sha256') or '').strip().lower()
+            has_valid_snap = len(snap_digest) == 64 and all(ch in '0123456789abcdef' for ch in snap_digest)
+            host = str(row.get('host') or '')
+            mal = int(row.get('malicious') or 0)
+            tot = int(row.get('total') or 0)
+            target_level = max(2, int(row.get('target_level') or 2))
+            target_action = str(row.get('target_action') or 'flag_only')
+            target_colour = str(row.get('target_colour') or ('red' if target_level >= 3 else 'orange'))
+
+            from_addr = ''
+            sender_name = ''
+            with _pg_tx(db), db.cursor() as cur:
+                cur.execute("SELECT to_regclass('dokimasia.mail') IS NOT NULL AS ok")
+                if _first_val(cur.fetchone()) is True:
+                    cur.execute(
+                        """SELECT from_addr, decision_evidence FROM dokimasia.mail
+                           WHERE mailbox = %s AND uidvalidity = %s AND uid = %s LIMIT 1""",
+                        (mailbox, uv, uid),
+                    )
+                    mrow = cur.fetchone()
+                    if mrow is not None:
+                        from_addr = str((mrow['from_addr'] if isinstance(mrow, dict) else mrow[0]) or '').strip().lower()
+                        ev = _load_json_dict(mrow['decision_evidence'] if isinstance(mrow, dict) else mrow[1])
+                        sender_name = str((ev.get('facts') or {}).get('display_name') or '')
+
+            imap_detail = 'no_imap_change'
+            final_status = 'applied'
+            stage2_action_id = None
+            alert_text = (
+                f"Late VirusTotal malicious detection: {host} ({mal}/{tot} engines) "
+                f"— sender {from_addr or 'unknown'}."
+            )
+
+            should_mutate = mode not in ('dark', 'card_only') and box is not None
+            defer_to_profile_outbox = bool(
+                should_mutate
+                and hasattr(box, 'profile_probe')
+                and has_valid_snap
+            )
+            if mode == 'dark':
+                imap_detail = 'dark_mode'
+            elif mode == 'card_only':
+                imap_detail = 'card_only'
+            elif defer_to_profile_outbox:
+                imap_detail = 'outbox_queued'
+            elif should_mutate:
+                try:
+                    cur_uv = box.select('INBOX', readonly=False)
+                    if cur_uv and uv and int(cur_uv) != uv:
+                        imap_detail = 'uidvalidity_mismatch'
+                    else:
+                        state = _iw._peek_inbox_state(box, uid)
+                        if state is None:
+                            imap_detail = 'message_not_in_inbox'
+                        elif expected_mid and (
+                            not state.get('message_id')
+                            or state['message_id'].strip().lower() != expected_mid.lower()
+                        ):
+                            imap_detail = 'message_id_mismatch'
+                        else:
+                            raw_flags = list(state.get('flags') or ())
+                            flags_low = {str(f).strip().lower() for f in raw_flags}
+                            supports_kw = getattr(box, 'supports_custom_keywords', True) is not False
+                            owned_flag = (
+                                '\\flagged' in flags_low
+                                and _actions.can_modify_existing_flag(raw_flags, supports_custom_keywords=supports_kw)
+                            )
+                            if '\\flagged' in flags_low and not owned_flag:
+                                imap_detail = 'preserved_existing_flag'
+                            else:
+                                flag_res = _iw._apply_flag_condstore(
+                                    box, uid, target_colour, esc_id, state.get('modseq'),
+                                    level=target_level, opts=opts,
+                                    current_flags=raw_flags,
+                                    allow_dokimasia_upgrade=owned_flag,
+                                )
+                                if flag_res in ('accepted', 'labelled'):
+                                    imap_detail = f"{'flagged' if flag_res == 'accepted' else 'labelled'}:{target_colour}"
+                                elif flag_res == 'modified':
+                                    imap_detail = 'condstore_modified'
+                                else:
+                                    imap_detail = 'flag_rejected'
+                                    final_status = 'uncertain'
+                except Exception as exc:
+                    imap_detail = f'imap_error:{type(exc).__name__}'
+                    final_status = 'uncertain'
+
+            emit_alert = mode != 'dark'
+            with _pg_tx(db), db.cursor() as cur:
+                if expected_mid:
+                    with suppress(Exception):
+                        _pb.reverse_adverse_archive_credit(cur, mailbox, expected_mid, reason='vt_deferred_malicious')
+                bound = False
+                if (emit_alert or defer_to_profile_outbox) and has_valid_snap:
+                    cur.execute('SAVEPOINT sp_vt_late_card')
+                    try:
+                        with db.cursor(cursor_factory=RealDictCursor) as pcur:
+                            res_pa = _pa.enqueue_stage2_action(
+                                pcur,
+                                mailbox=mailbox,
+                                uv=uv,
+                                uid=uid,
+                                snapshot=snap_digest,
+                                dossier={
+                                    'version': 1,
+                                    'level': target_level,
+                                    'hard': True,
+                                    'high_confidence_hard': bool(target_level >= 3),
+                                    'payment_change': False,
+                                    'shape': False,
+                                    'delta': False,
+                                    'protected': False,
+                                    'sender_unique': bool(_pa.sender_ok(from_addr)),
+                                },
+                                action=target_action,
+                                colour=target_colour,
+                                may_flag=bool(defer_to_profile_outbox),
+                                may_move=False,
+                                kind='suspicious',
+                                text=alert_text,
+                                sender_name=sender_name,
+                                suppress_push=False,
+                                emit_alert=bool(emit_alert),
+                            )
+                        bound = bool(res_pa.get('decision_id'))
+                        stage2_action_id = res_pa.get('action_id')
+                        cur.execute('RELEASE SAVEPOINT sp_vt_late_card')
+                    except Exception:
+                        with suppress(Exception):
+                            cur.execute('ROLLBACK TO SAVEPOINT sp_vt_late_card')
+                            cur.execute('RELEASE SAVEPOINT sp_vt_late_card')
+                if emit_alert and not bound and hasattr(store, 'add_decision_alert'):
+                    store.add_decision_alert(
+                        'suspicious',
+                        alert_text,
+                        uid=uid,
+                        addr=from_addr,
+                        mid=expected_mid,
+                        source_folder='INBOX',
+                        sender_name=sender_name,
+                        in_transaction=True,
+                    )
+                cur.execute(
+                    """UPDATE dokimasia.vt_late_escalation
+                          SET status = %s,
+                              detail = %s,
+                              updated_at = now(),
+                              applied_at = now()
+                        WHERE escalation_id = %s""",
+                    (final_status, imap_detail, esc_id),
+                )
+
+            if stage2_action_id is not None and box is not None and getattr(store, 'dsn', None):
+                with suppress(Exception):
+                    _pa.drain(store.dsn, cfg, box)
+
+            results.append({
+                'escalation_id': esc_id,
+                'status': final_status,
+                'detail': imap_detail,
+                'host': host,
+                'target_level': target_level,
+            })
+
+        _release_clean_deferred_vt_deliveries(store, mailbox, cfg=cfg, box=box)
+    finally:
+        with suppress(Exception):
+            with _pg_tx(db), db.cursor() as cur:
+                cur.execute('SELECT pg_advisory_unlock(hashtextextended(%s, 0))', (lock_key,))
+
+    return results
+
+
+def start_deferred_worker(
+    cfg,
+    dsn: str | None,
+    *,
+    api_key: str | None = None,
+    poll_seconds: float = DEFERRED_POLL_SECONDS,
+):
+    """Start independent background daemon thread draining paced deferred VT lookups for one mailbox."""
+    if not dsn:
+        return None
+    raw_key = os.environ.get('VIRUSTOTAL_API_KEY', '') if api_key is None else str(api_key or '')
+    key = raw_key.strip()
+    if not key:
+        return None
+    mailbox = str(getattr(getattr(cfg, 'imap', None), 'mailbox', '') or '').strip().lower()
+    if not mailbox:
+        return None
+
+    stop_event = threading.Event()
+    wake_event = threading.Event()
+
+    def _run():
+        from .store import Store as _Store
+        worker_store = None
+        try:
+            worker_store = _Store(dsn)
+            worker_store.mailbox = mailbox
+            while not stop_event.is_set():
+                try:
+                    row = claim_next_deferred_lookup(worker_store.db, mailbox)
+                    if row is None:
+                        wake_event.wait(timeout=max(1.0, float(poll_seconds)))
+                        wake_event.clear()
+                        continue
+                    res = process_one_deferred_lookup(worker_store, cfg, row, api_key=key)
+                    if res.get('status') == 'deferred':
+                        wake_event.wait(timeout=max(2.0, float(poll_seconds)))
+                        wake_event.clear()
+                except Exception as exc:
+                    log.warning('vt_deferred worker loop error (%s)', type(exc).__name__)
+                    stop_event.wait(timeout=max(5.0, float(poll_seconds)))
+        finally:
+            if worker_store is not None:
+                with suppress(Exception):
+                    worker_store.close()
+
+    thread = threading.Thread(
+        target=_run,
+        name=f'vt-deferred-{mailbox[:24]}',
+        daemon=True,
+    )
+    thread.start()
+    return stop_event, wake_event, thread
+
