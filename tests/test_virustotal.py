@@ -634,5 +634,101 @@ class VTTest(unittest.TestCase):
                     self.assertEqual(dec_ev['floor'], expect_floor)
                 s.close()
 
+    def test_pr3_polish_canonical_host_shared_domain_abused_saas_and_key_strip(self):
+        # 1. _canonical_host trims whitespace and handles scheme-relative URLs.
+        self.assertEqual(vt._canonical_host('  //Sub.Bad.Example/a?b=1  '), 'sub.bad.example')
+        self.assertEqual(vt._canonical_host('  HTTPS://Clean.Example.Org/path '), 'clean.example.org')
+
+        # 2. Shared hosting siblings are NOT demoted to familiar, and abused SaaS is NOT demoted to familiar.
+        self.assertEqual(
+            vt._candidate_priority(
+                'tenant-b.github.io',
+                mismatch_exact=set(),
+                qr_ocr_att_exact=set(),
+                sender_reg='github.io',
+                familiar_exact={'tenant-a.github.io'},
+                familiar_regs={'github.io'},
+                tracker_exact=set(),
+                tracker_regs=set(),
+                from_extra_only=False,
+            ),
+            vt.PRIORITY_NOVEL,
+        )
+        self.assertEqual(
+            vt._candidate_priority(
+                'forms.gle',
+                mismatch_exact=set(),
+                qr_ocr_att_exact=set(),
+                sender_reg='ordinary.example',
+                familiar_exact={'forms.gle'},
+                familiar_regs={'forms.gle'},
+                tracker_exact=set(),
+                tracker_regs=set(),
+                from_extra_only=False,
+            ),
+            vt.PRIORITY_NOVEL,
+        )
+
+        # 3. Whitespace-only api_key is treated as missing; padded api_key is stripped; warm cache preserves priority.
+        self.assertEqual(vt.lookup(mail('https://alpha.example'), self.s, api_key='   \t\n ', now=self.now), [])
+        self.s.vt_cache_put(
+            'bit.ly',
+            {'host': 'bit.ly', 'status': 'ok', 'malicious': 0, 'suspicious': 0, 'total': 90},
+            now=self.now,
+            ttl=vt.HOST_TTL,
+        )
+        seen_keys = []
+
+        def fake(host, key):
+            seen_keys.append((host, key))
+            return dict(self.fixtures['zero'], host=host)
+
+        with patch.object(vt, 'fetch', side_effect=fake):
+            rows = vt.lookup(
+                mail('https://bit.ly/abc https://fresh.example/x'),
+                self.s,
+                api_key='  TEST_KEY  ',
+                now=self.now,
+            )
+        self.assertEqual(seen_keys, [('fresh.example', 'TEST_KEY')])
+        by_host = {r['host']: r for r in rows}
+        self.assertTrue(by_host['bit.ly']['cached'])
+        self.assertEqual(by_host['bit.ly']['priority'], vt.PRIORITY_SHORTENER)
+
+    def test_pr3_vt_reserve_background_pacing_foreground_reserve_and_delivery_cap(self):
+        t = self.now
+        dk = ('robin@example.com', 101, 55)
+        # Background call 1 succeeds and starts the 16s pacing timer.
+        self.assertEqual(self.s.vt_reserve(now=t, background=True, delivery_key=dk), 'ok')
+        # Within 16s, a second background call is paced, while foreground intake is STILL allowed!
+        self.assertEqual(self.s.vt_reserve(now=t + 5, background=True, delivery_key=dk), 'paced')
+        self.assertEqual(self.s.vt_reserve(now=t + 5, background=False, delivery_key=dk), 'ok')
+        # After 16s, background succeeds (now 3 of 4 minute slots used).
+        self.assertEqual(self.s.vt_reserve(now=t + 16, background=True, delivery_key=dk), 'ok')
+        # At 3/4 used, background MUST preserve >=1 slot for foreground (`reserved`), while foreground takes slot 4!
+        self.assertEqual(self.s.vt_reserve(now=t + 33, background=True, delivery_key=dk), 'reserved')
+        self.assertEqual(self.s.vt_reserve(now=t + 33, background=False, delivery_key=dk), 'ok')
+
+        # Hard 10-live-request per-delivery cap across immediate + background requests.
+        s2 = Store(':memory:')
+        s2.mailbox = 'robin@example.com'
+        try:
+            dk_cap = ('robin@example.com', 101, 77)
+            for i in range(10):
+                # Space by 61s so rolling minute window never blocks.
+                res = s2.vt_reserve(now=t + i * 61, background=(i >= 3), delivery_key=dk_cap)
+                self.assertEqual(res, 'ok', f'call {i} should succeed')
+            # 11th request for the same delivery hits hard delivery_cap (both background and foreground).
+            self.assertEqual(s2.vt_reserve(now=t + 1000, background=True, delivery_key=dk_cap), 'delivery_cap')
+            self.assertEqual(s2.vt_reserve(now=t + 1000, background=False, delivery_key=dk_cap), 'delivery_cap')
+            # A different delivery still succeeds!
+            self.assertEqual(
+                s2.vt_reserve(now=t + 1000, background=True, delivery_key=('robin@example.com', 101, 78)),
+                'ok',
+            )
+        finally:
+            s2.close()
+
+
 from tests.instance_fixture import module_hooks as _inst_hooks
 setUpModule, tearDownModule = _inst_hooks()
