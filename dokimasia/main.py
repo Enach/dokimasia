@@ -306,7 +306,15 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     try:
         with telemetry.span("parse"):
             msg = features.parse_message(raw)
-            facts = features.sender_facts(msg, cfg.brands.names)
+            _brand_reg_cfg = getattr(cfg.brands, "registry", None)
+            if _brand_reg_cfg is not None:
+                facts = features.sender_facts(
+                    msg,
+                    _brand_reg_cfg.all_match_names,
+                    exact_case_acronyms=_brand_reg_cfg.exact_case_acronyms,
+                )
+            else:
+                facts = features.sender_facts(msg, cfg.brands.names)
             message_id = (msg.get("Message-ID") or "").strip()
             if unified_outbox and (len(msg.get_all('Message-ID', [])) != 1 or not mid_digest(message_id)):
                 message_id = ''  # ambiguous or missing identities cannot get an IMAP write
@@ -549,7 +557,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                    if od_status else ())
     recent = store.own_domain_floor_recent(thread_keys) if thread_keys else False
     from . import brand_candidates
-    brand_sets = brand_candidates.approved_sets(store, cfg.brands.domains)
+    brand_base = getattr(cfg.brands, 'registry', None) or cfg.brands.domains
+    brand_sets = brand_candidates.approved_registry(store, brand_base)
     gate_args = dict(sets=brand_sets, authserv=cfg.imap.authserv_id,
                      history_hits=known['heard_from'], relation=relation, mailbox=cfg.imap.mailbox)
     domain = facts['registrable_domain']
@@ -869,12 +878,19 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     domain_relation = None
     if (baseline is not None and hasattr(baseline, 'lookup_domain_relation')
             and auth.get('dmarc') == 'pass' and domain):
-        raw_dom_rel = baseline.lookup_domain_relation(cfg.imap.mailbox, domain)
-        domain_relation = baseline_mod.eligible_domain_relation(raw_dom_rel, auth=auth, from_dom=domain)
+        try:
+            raw_dom_rel = baseline.lookup_domain_relation(
+                cfg.imap.mailbox, domain, brand_registry=brand_sets,
+            )
+        except TypeError:
+            raw_dom_rel = baseline.lookup_domain_relation(cfg.imap.mailbox, domain)
+        domain_relation = baseline_mod.eligible_domain_relation(
+            raw_dom_rel, auth=auth, from_dom=domain, brand_registry=brand_sets,
+        )
     link_summary = features.summarize_link_roles(
         ordered_summary_links or all_links,
         from_domain=facts.get("from_domain") or "",
-        ownership_sets=brand_sets if isinstance(brand_sets, dict) else None,
+        ownership_sets=brand_sets,
     )
     with telemetry.span("prompt"):
         prompt = classify.build_prompt(facts, sig["auth"], sig, body, links, attachments,
@@ -1090,10 +1106,15 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         trace.check("shape_relaxation", "suppressed", "new_indicators")
     else:
         trace.check("shape_relaxation", "skipped", "not_applicable")
-    from .brand_domains import flatten as _flatten_brands
-    brand_verified = bool(
-        domain and domain in {d.strip().lower() for d in _flatten_brands(brand_sets) if d}
-    )
+    from .brand_domains import BrandRegistry as _BrandRegistry, flatten as _flatten_brands
+    if isinstance(brand_sets, _BrandRegistry):
+        brand_verified = bool(
+            brand_sets.owners(facts.get('from_domain') or domain, exclusive=True)
+        )
+    else:
+        brand_verified = bool(
+            domain and domain in {d.strip().lower() for d in _flatten_brands(brand_sets) if d}
+        )
     has_any_bill_link = bool(all_links) or ('http://' in (body or '').lower() or 'https://' in (body or '').lower())
     bill_link_history = (
         store.shape_link_history(facts['from_addr'], message_id)

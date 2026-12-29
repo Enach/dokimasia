@@ -1257,6 +1257,11 @@ def learning(
     def _fmt_dt(val) -> str:
         if isinstance(val, datetime):
             return dp.stamp(val)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            try:
+                return dp.stamp(datetime.fromtimestamp(float(val), tz=timezone.utc))
+            except (OverflowError, OSError, ValueError):
+                pass
         if val:
             return escape(str(val))
         return '—'
@@ -1337,6 +1342,31 @@ def learning(
         content.append(
             f'<section class="panel"><h3>{escape(i18n.t("portal.learning.sister_domains_heading"))}</h3>'
             f'<p class="muted">{escape(i18n.t("portal.learning.sister_domains_empty"))}</p></section>'
+        )
+
+    brand_doms = data.get('approved_brand_domains') or []
+    if brand_doms:
+        bd_rows = []
+        for row in brand_doms:
+            bd_rows.append(
+                f'<tr><td><strong>{escape(str(row.get("brand") or "-"))}</strong><br>'
+                f'<small>{dp.label(row["mailbox"])}</small></td>'
+                f'<td><code>{escape(str(row.get("domain") or "-"))}</code></td>'
+                f'<td>{_fmt_dt(row.get("approved_at"))}</td></tr>'
+            )
+        content.append(
+            f'<section class="panel"><h3>{escape(i18n.t("portal.learning.brand_domains_heading"))}</h3>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.brand_domains_note"))}</p>'
+            '<div class="table-wrap"><table><thead><tr>'
+            f'<th>{escape(i18n.t("portal.learning.col.brand"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.domain"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.verified_at"))}</th>'
+            '</tr></thead><tbody>' + ''.join(bd_rows) + '</tbody></table></div></section>'
+        )
+    else:
+        content.append(
+            f'<section class="panel"><h3>{escape(i18n.t("portal.learning.brand_domains_heading"))}</h3>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.brand_domains_empty"))}</p></section>'
         )
 
     # Context folders (A2 Phase 2B — PR 4B: Context only / Context + Learning / Exclude / Reset)

@@ -707,7 +707,8 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
         return {'contacts': [], 'has_more_contacts': False, 'infra': [], 'profiles': [],
                 'flood_status': [], 'flood_history': [], 'domain_style_profiles': [],
                 'personal_tactics': [], 'public_tactics': [], 'payment_anchors': [],
-                'trusted_link_hosts': [], 'trusted_sister_domains': [], 'context_folders': [],
+                'trusted_link_hosts': [], 'trusted_sister_domains': [], 'approved_brand_domains': [],
+                'context_folders': [],
                 'conversation_summary': {'available': False, 'maturity_counts': {}, 'threads': {}},
                 'backfill': [], 'inbox_catchup': [], 'detection_packs': _load_detection_packs_summary(), 'summary': {}}
     q_clean = (query or '').strip()[:80]
@@ -884,6 +885,42 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
             (scope,),
         ) or ())]
 
+        scope_set = {str(m).strip().lower() for m in scope if m}
+        approved_brand_domains: list[dict] = []
+        if scope_set:
+            for r in (_safe_query(
+                cur,
+                "SELECT k, v FROM meta "
+                "WHERE k LIKE %s AND lower(split_part(k, ':', 2)) = ANY(%s) "
+                "ORDER BY k LIMIT 500",
+                ('brand-approved:%', sorted(scope_set)),
+            ) or ()):
+                try:
+                    parts = str(r['k'] or '').split(':', 2)
+                    key_mb = parts[1].strip().lower() if len(parts) >= 2 else ''
+                    p = json.loads(r['v'])
+                    if not isinstance(p, dict) or p.get('source') != 'human_post':
+                        continue
+                    mb = str(p.get('mailbox') or '').strip().lower()
+                    brand = str(p.get('brand') or '').strip()
+                    dom = str(p.get('domain') or '').strip().lower()
+                    if not mb or mb != key_mb or mb not in scope_set or not brand or not dom:
+                        continue
+                    approved_brand_domains.append({
+                        'mailbox': mb,
+                        'brand': brand,
+                        'domain': dom,
+                        'approved_at': p.get('approved_at'),
+                        'source': 'human_post',
+                    })
+                except (ValueError, TypeError, KeyError):
+                    continue
+        approved_brand_domains.sort(
+            key=lambda row: (float(row.get('approved_at') or 0.0), row['brand'].casefold(), row['domain']),
+            reverse=True,
+        )
+        approved_brand_domains = approved_brand_domains[:100]
+
         context_folders = [dict(r) for r in (_safe_query(
             cur,
             '''SELECT folder_id, mailbox, folder_name, folder_uidvalidity, status, revision,
@@ -926,6 +963,7 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
             'payment_anchors': payment_anchors,
             'trusted_link_hosts': trusted_link_hosts,
             'trusted_sister_domains': trusted_sister_domains,
+            'approved_brand_domains': approved_brand_domains,
             'context_folders': context_folders,
             'conversation_summary': conv_summary,
             'backfill': backfill,
