@@ -141,8 +141,11 @@ class CandidateGates(unittest.TestCase):
             s = Store(str(pathlib.Path(tmp)/'test.db')); s.mailbox = MAILBOX
             with patch.object(virustotal, 'fetch', side_effect=result) as fetch:
                 out = virustotal.lookup(msg, s, api_key='TEST', extra_hosts=(CAND,), now=100)
-                self.assertEqual({v['host'] for v in out},
+                by_host = {v['host']: v for v in out}
+                self.assertEqual({h for h, v in by_host.items() if v['status'] == 'ok'},
                                  {'first.example.com', 'second.example.com', 'third.example.com'})
+                self.assertEqual(by_host[CAND]['status'], 'unknown')
+                self.assertEqual(by_host[CAND]['reason'], 'live_budget')
                 self.assertEqual(fetch.call_count, 3)
             self.assertEqual(gates(msg, vt=out), [])
             sig = signals.rule_signals(msg, brands=tuple(SETS), brand_domains=SETS,

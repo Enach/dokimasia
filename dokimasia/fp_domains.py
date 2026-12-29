@@ -70,6 +70,24 @@ PROVIDER_COLLISIONS = frozenset({
     ("posteo.net", "postnl.nl"),
 })
 
+TRACKER_DOMAINS = frozenset({
+    "exct.net", "exacttarget.com",           # Salesforce Marketing Cloud (PlayStation, …)
+    "awstrack.me",                            # Amazon SES click tracking
+    "sendgrid.net", "mandrillapp.com",        # Twilio SendGrid / Mandrill
+    "mailchimpapp.net", "list-manage.com",    # Mailchimp
+    "rs6.net",                                # Constant Contact
+    "spgo.io", "sparkpostmail.com",           # SparkPost
+    "cmail19.com", "createsend.com",          # Campaign Monitor
+    "klclick.com", "klclick1.com",            # Klaviyo
+    "icptrack.com",                           # iContact
+})
+
+KNOWN_TRACKER_DOMAINS = frozenset({
+    *TRACKER_DOMAINS,
+    *CLICK_PATHS.keys(),
+    *LEGACY_CLICK_PATHS.keys(),
+})
+
 TRACKER_DECISIONS = frozenset({
     "provider", "approved_host", "unverified", "auth", "foreign_anchor",
     "brand_claim", "conflicting_target", "incomplete", "threat", "shortener",

@@ -134,6 +134,71 @@ class TrackingComparisons(unittest.TestCase):
         self.assert_rejected(message(href=href + "?url=https://evil.org"), "conflicting_target",
                              trusted_link_hosts=approved)
 
+    def test_live_budget_deferred_footers_and_exact_tracker_vt_coverage(self):
+        clean_brevo = {"host": "news.r.af.d.sendibt2.com", "status": "ok",
+                       "malicious": 0, "suspicious": 0, "total": 90}
+        deferred_footer = {"host": "footer-social.example", "status": "unknown",
+                           "reason": "live_budget", "priority": 3}
+        msg_with_footer = message(extra=' <a href="https://footer-social.example/follow">Follow</a>')
+
+        # 1. Clean exact tracker + unrelated live_budget deferred footer -> zero false alarm (strict path).
+        sig_ok = check(msg_with_footer, virustotal=[clean_brevo, deferred_footer], vt_mode="enabled")
+        self.assertEqual(sig_ok["tracker_decisions"], ["provider"])
+        self.assertEqual(sig_ok["floor"], "safe")
+        self.assertFalse(sig_ok["hard"])
+
+        # 2. Same newsletter when the tracker itself is live_budget deferred -> fail closed ('incomplete').
+        deferred_brevo = {"host": "news.r.af.d.sendibt2.com", "status": "unknown",
+                          "reason": "live_budget", "priority": 5}
+        self.assert_rejected(msg_with_footer, "incomplete",
+                             virustotal=[deferred_brevo, {"host": "footer-social.example", "status": "ok",
+                                                          "malicious": 0, "suspicious": 0, "total": 90}],
+                             vt_mode="enabled")
+
+        # 3. Tracker outside the 12-host pool (absent from VT rows while VT is active) -> fail closed.
+        self.assert_rejected(msg_with_footer, "incomplete",
+                             virustotal=[{"host": "footer-social.example", "status": "ok",
+                                          "malicious": 0, "suspicious": 0, "total": 90}],
+                             vt_mode="enabled")
+        self.assert_rejected(msg_with_footer, "incomplete",
+                             virustotal=[deferred_footer])
+
+        # 4. Enabled VT returning [] cannot masquerade as disabled VT; disabled/dry_run preserve v23 checks.
+        self.assert_rejected(msg_with_footer, "incomplete", virustotal=[], vt_mode="enabled")
+        self.assertEqual(check(msg_with_footer, virustotal=[], vt_mode="disabled")["floor"], "safe")
+        self.assertEqual(check(msg_with_footer, virustotal=[], vt_mode="dry_run")["floor"], "safe")
+
+        # 5. Real VT-404 unknown (without reason='live_budget') or busy/quota STILL rejects as incomplete.
+        for bad_row in (
+            {"host": "footer-social.example", "status": "unknown"},
+            {"host": "footer-social.example", "status": "busy"},
+            {"host": "footer-social.example", "status": "quota"},
+        ):
+            with self.subTest(bad_row=bad_row):
+                self.assert_rejected(msg_with_footer, "incomplete",
+                                     virustotal=[clean_brevo, bad_row], vt_mode="enabled")
+
+        # 6. Soft opaque_click_wrapper path: clean exact wrapper + unrelated live_budget footer stays soft review;
+        #    unchecked/deferred wrapper hardens to link_text_mismatch with coverage_incomplete.
+        soft_msg = message(href="https://clicks.partner-esp.org/c/abc123",
+                           extra=' <a href="https://footer-social.example/follow">Follow</a>')
+        soft_msg["List-Unsubscribe"] = "<mailto:unsub@acme-news.org>"
+        clean_wrapper = {"host": "clicks.partner-esp.org", "status": "ok",
+                         "malicious": 0, "suspicious": 0, "total": 85}
+        sig_soft_ok = check(soft_msg, virustotal=[clean_wrapper, deferred_footer], vt_mode="enabled")
+        self.assertIn("opaque_click_wrapper", sig_soft_ok["signal_codes"])
+        self.assertEqual(sig_soft_ok["floor"], "review")
+        self.assertFalse(sig_soft_ok["hard"])
+
+        sig_soft_deferred = check(
+            soft_msg,
+            virustotal=[{"host": "clicks.partner-esp.org", "status": "unknown", "reason": "live_budget"}],
+            vt_mode="enabled",
+        )
+        self.assertIn("link_text_mismatch", sig_soft_deferred["signal_codes"])
+        self.assertTrue(sig_soft_deferred["hard"])
+        self.assertIn("coverage_incomplete", sig_soft_deferred["link_mismatch_reasons"])
+
 
 class SenderComparisons(unittest.TestCase):
     def test_reviewed_pair_and_unverified_organization(self):

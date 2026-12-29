@@ -1065,5 +1065,339 @@ class GmailAllMailContextTest(unittest.TestCase):
         self.assertIn("Pay 900 EUR in Bitcoin", excerpt_append)
 
 
+class ContextScopeHardeningTest(unittest.TestCase):
+    def test_empty_folder_list_executes_zero_imap_reads_or_list(self):
+        conn = _RecordingIMAPConn({"INBOX": {1: _make_raw_mail(message_id="<m1@acme.example>")}})
+        box = _make_box(conn, selected="INBOX")
+        self.assertEqual(imap_context.resolve_context_folders(box, preferred=()), ())
+        res = imap_context.fetch_thread_context(
+            box,
+            refs=["<m1@acme.example>"],
+            subject_key_text="invoice",
+            folders=(),
+        )
+        self.assertEqual(res, [])
+        self.assertEqual(conn.select_calls, [])
+        self.assertEqual(conn.uid_calls, [])
+        self.assertNotIn(("LIST",), conn.commands)
+
+    def test_hard_exclusions_context_exclude_and_top5_cap(self):
+        class _ListBox:
+            def __init__(self):
+                self.conn = object()
+                self.supports_gmail_labels = False
+
+            def list_all_folders(self):
+                return (
+                    (frozenset(), "INBOX"),
+                    (frozenset({r"\sent"}), "Sent"),
+                    (frozenset({r"\archive"}), "Archive"),
+                    (frozenset({r"\drafts"}), "Concepten"),
+                    (frozenset({r"\noselect"}), "Virtual/Container"),
+                    (frozenset(), "Clients/Alpha"),
+                    (frozenset(), "Clients/Beta"),
+                    (frozenset(), "Clients/Gamma"),
+                    (frozenset(), "Clients/Delta"),
+                    (frozenset(), "Clients/Epsilon"),
+                    (frozenset(), "Clients/Zeta"),
+                    (frozenset(), "Private/Medical"),
+                    (frozenset(), "Private.Tax"),
+                )
+
+            def is_special_use(self, folder: str, attr: str) -> bool:
+                for flags, name in self.list_all_folders():
+                    if name == folder:
+                        return attr.lower() in flags
+                return False
+
+            def discover_special_use(self):
+                return {r"\sent": "Sent", r"\archive": "Archive"}
+
+            def resolve_sent_folder(self, configured: str = ""):
+                return configured or "Sent"
+
+            def resolve_archive_folder(self, configured: str = ""):
+                return (configured or "Archive", False)
+
+        box = _ListBox()
+        scope = imap_context.resolve_context_scope(
+            box,
+            review_folder="AI Quarantine",
+            spam_folder="Spam",
+            context_extra=(
+                "Concepten",
+                "Virtual/Container",
+                "AI Quarantine",
+                "Private/Medical",
+                "Private.Tax",
+                "Trash",
+                "Clients/Alpha",
+                "Clients/Beta",
+                "Clients/Gamma",
+                "Clients/Delta",
+                "Clients/Epsilon",
+                "Clients/Zeta",
+            ),
+            context_exclude=("Private",),
+        )
+        self.assertEqual(
+            scope.folders,
+            (
+                "Sent",
+                "INBOX",
+                "Archive",
+                "Clients/Alpha",
+                "Clients/Beta",
+                "Clients/Gamma",
+                "Clients/Delta",
+                "Clients/Epsilon",
+            ),
+        )
+        self.assertEqual(scope.sent_folder, "Sent")
+        self.assertEqual(scope.folder_roles["Clients/Alpha"], "custom_1")
+        self.assertEqual(scope.folder_roles["Clients/Epsilon"], "custom_5")
+        self.assertNotIn("Clients/Zeta", scope.folders)
+        self.assertNotIn("Private/Medical", scope.folders)
+        self.assertNotIn("Private.Tax", scope.folders)
+
+        # Excluding Sent removes it from scope and clears sent_folder
+        scope_no_sent = imap_context.resolve_context_scope(
+            box,
+            context_exclude=("Sent",),
+        )
+        self.assertEqual(scope_no_sent.sent_folder, "")
+        self.assertNotIn("Sent", scope_no_sent.folders)
+
+    def test_projects_sent_lookalike_never_proves_user_solicitation(self):
+        fake_sent = _make_raw_mail(
+            from_addr="user@mailbox.example",
+            to_addrs="billing@partner.example",
+            subject="Wire request",
+            date="Mon, 01 Dec 2025 09:00:00 +0000",
+            message_id="<fake-sent-root@mailbox.example>",
+            body_plain="Please send me your new bank details.",
+        )
+        cur_raw = _make_raw_mail(
+            from_addr="billing@partner.example",
+            to_addrs="user@mailbox.example",
+            subject="Re: Wire request",
+            date="Tue, 02 Dec 2025 10:00:00 +0000",
+            message_id="<reply-to-fake@partner.example>",
+            in_reply_to="<fake-sent-root@mailbox.example>",
+            references="<fake-sent-root@mailbox.example>",
+            body_plain="Here is our new IBAN.",
+        )
+        conn = _RecordingIMAPConn({
+            "INBOX": {1: cur_raw},
+            "Sent": {},
+            "Archive": {},
+            "Projects/Sent": {7: fake_sent},
+        })
+        box = _make_box(conn, selected="INBOX")
+        cur_msg = features.parse_message(cur_raw)
+        facts = features.sender_facts(cur_msg)
+
+        res = imap_context.gather_doubt_context(
+            box,
+            msg=cur_msg,
+            facts=facts,
+            refs=features.thread_refs(cur_msg),
+            subject_key_text=features.subject_key(cur_msg["Subject"]),
+            exclude_uid=1,
+            exclude_mid="<reply-to-fake@partner.example>",
+            own_mailbox="user@mailbox.example",
+            context_extra=("Projects/Sent",),
+        )
+        self.assertFalse(res["sent_solicitation_proof"]["verified"])
+        for item in res["thread_messages"]:
+            self.assertNotEqual(item.get("direction"), "sent")
+        # Custom folder name must not appear in LLM prompt block
+        self.assertNotIn("Projects/Sent", res["prompt_block"])
+        if res["thread_messages"]:
+            self.assertIn("custom_1", res["prompt_block"])
+
+    def test_gmail_all_mail_skips_redundant_labels_and_fails_closed_on_excluded_label(self):
+        raw_excluded = _make_raw_mail(
+            from_addr="doctor@clinic.example",
+            to_addrs="alice@gmail.com",
+            subject="Lab results",
+            date="Mon, 01 Dec 2025 09:00:00 +0000",
+            message_id="<med-1@clinic.example>",
+            body_plain="Private lab report.",
+        )
+        raw_ok = _make_raw_mail(
+            from_addr="doctor@clinic.example",
+            to_addrs="alice@gmail.com",
+            subject="Appointment reminder",
+            date="Sun, 30 Nov 2025 09:00:00 +0000",
+            message_id="<ok-1@clinic.example>",
+            body_plain="See you Monday.",
+        )
+
+        class _GmailConn(_RecordingIMAPConn):
+            def list(self):
+                self.commands.append(("LIST",))
+                return "OK", [
+                    b'(\\HasNoChildren) "/" "INBOX"',
+                    b'(\\HasNoChildren \\Sent) "/" "[Gmail]/Sent Mail"',
+                    b'(\\All \\HasNoChildren) "/" "[Gmail]/All Mail"',
+                    b'(\\HasNoChildren) "/" "Work"',
+                    b'(\\HasNoChildren) "/" "Medical"',
+                ]
+
+        conn = _GmailConn({
+            "INBOX": {},
+            "[Gmail]/Sent Mail": {},
+            "[Gmail]/All Mail": {10: raw_excluded, 11: raw_ok},
+            "Work": {20: raw_ok},
+        })
+        box = _make_box(conn, selected="INBOX")
+        box.supports_gmail_labels = True
+        box.current_gmail_labels_checked = lambda uid: (True, ["Medical"]) if uid == 10 else (True, ["Work"])
+
+        scope = imap_context.resolve_context_scope(
+            box,
+            context_extra=("Work",),
+            context_exclude=("Medical",),
+        )
+        # Redundant user label Work skipped because All Mail is active
+        self.assertNotIn("Work", scope.folders)
+        self.assertIn("[Gmail]/All Mail", scope.folders)
+
+        items = imap_context.fetch_sender_history(
+            box,
+            from_addr="doctor@clinic.example",
+            folders=scope.folders,
+            sent_folder=scope.sent_folder,
+            context_exclude=scope.context_exclude,
+            folder_roles=scope.folder_roles,
+        )
+        self.assertEqual([i["message_id"] for i in items], ["<ok-1@clinic.example>"])
+
+        # Unverifiable labels on All Mail with active exclusions fail closed
+        box.current_gmail_labels_checked = lambda _uid: (False, [])
+        items_fail_closed = imap_context.fetch_sender_history(
+            box,
+            from_addr="doctor@clinic.example",
+            folders=scope.folders,
+            sent_folder=scope.sent_folder,
+            context_exclude=scope.context_exclude,
+            folder_roles=scope.folder_roles,
+        )
+        self.assertEqual(items_fail_closed, [])
+
+    def test_pre_delivery_internaldate_guard_rejects_backdated_post_delivery_message(self):
+        backdated_later = _make_raw_mail(
+            from_addr="alice@acme.example",
+            to_addrs="user@mailbox.example",
+            subject="Backdated lure",
+            date="Mon, 01 Jan 2024 09:00:00 +0000",
+            message_id="<backdated@acme.example>",
+            body_plain="Claims old date but arrived after delivery.",
+        )
+
+        class _InternalDateConn(_RecordingIMAPConn):
+            def uid(self, cmd, *args):
+                if cmd.upper() == "FETCH" and len(args) >= 2 and "INTERNALDATE" in str(args[1]).upper():
+                    return "OK", [b'1 (INTERNALDATE "20-Dec-2026 12:00:00 +0000")']
+                return super().uid(cmd, *args)
+
+        conn = _InternalDateConn({"Archive": {1: backdated_later}})
+        box = _make_box(conn, selected="INBOX")
+        # Cutoff is 2026-12-19T00:00:00Z -> INTERNALDATE 20-Dec-2026 must be rejected
+        cutoff_ts = 1797638400.0
+        items = imap_context.fetch_sender_history(
+            box,
+            from_addr="alice@acme.example",
+            folders=("Archive",),
+            before_ts=cutoff_ts,
+        )
+        self.assertEqual(items, [])
+
+    def test_internaldate_parser_is_tz_invariant_across_process_timezones(self):
+        import os
+        import time as _time
+        from datetime import datetime, timezone
+
+        # 5-Dec-2026 09:00:00 +0200 == 2026-12-05T07:00:00Z
+        expected_utc = datetime(2026, 12, 5, 7, 0, 0, tzinfo=timezone.utc).timestamp()
+        old_tz = os.environ.get("TZ")
+        try:
+            for tz_name in ("UTC", "America/Los_Angeles", "Europe/Amsterdam"):
+                os.environ["TZ"] = tz_name
+                if hasattr(_time, "tzset"):
+                    _time.tzset()
+                got = imap_context._parse_imap_internaldate(" 5-Dec-2026 09:00:00 +0200")
+                self.assertEqual(got, expected_utc, msg=f"TZ={tz_name} shifted INTERNALDATE")
+        finally:
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            if hasattr(_time, "tzset"):
+                _time.tzset()
+
+    def test_gmail_all_mail_excludes_quarantine_and_draft_labels_even_without_context_exclude(self):
+        raw_quar = _make_raw_mail(
+            from_addr="phish@vendor.example",
+            to_addrs="alice@gmail.com",
+            subject="Quarantined lure",
+            date="Mon, 01 Dec 2025 09:00:00 +0000",
+            message_id="<quar-1@vendor.example>",
+            body_plain="Click here.",
+        )
+        raw_draft = _make_raw_mail(
+            from_addr="alice@gmail.com",
+            to_addrs="phish@vendor.example",
+            subject="Unsent draft",
+            date="Mon, 01 Dec 2025 08:00:00 +0000",
+            message_id="<draft-1@gmail.com>",
+            body_plain="Draft text.",
+        )
+        raw_clean = _make_raw_mail(
+            from_addr="phish@vendor.example",
+            to_addrs="alice@gmail.com",
+            subject="Clean old mail",
+            date="Sun, 30 Nov 2025 08:00:00 +0000",
+            message_id="<clean-1@vendor.example>",
+            body_plain="Normal message.",
+        )
+
+        class _GmailAllConn(_RecordingIMAPConn):
+            def list(self):
+                self.commands.append(("LIST",))
+                return "OK", [
+                    b'(\\HasNoChildren) "/" "INBOX"',
+                    b'(\\HasNoChildren \\Sent) "/" "[Gmail]/Sent Mail"',
+                    b'(\\All \\HasNoChildren) "/" "[Gmail]/All Mail"',
+                ]
+
+        conn = _GmailAllConn({
+            "INBOX": {},
+            "[Gmail]/Sent Mail": {},
+            "[Gmail]/All Mail": {10: raw_quar, 11: raw_draft, 12: raw_clean},
+        })
+        box = _make_box(conn, selected="INBOX")
+        box.supports_gmail_labels = True
+        label_map = {
+            10: (True, ["AI Quarantine"]),
+            11: (True, [r"\Draft"]),
+            12: (True, ["Work"]),
+        }
+        box.current_gmail_labels_checked = lambda uid: label_map[uid]
+
+        # Even with context_exclude=(), Quarantine and \Draft labels are filtered out of All Mail!
+        items = imap_context.fetch_sender_history(
+            box,
+            from_addr="phish@vendor.example",
+            folders=("[Gmail]/All Mail",),
+            review_folder="AI Quarantine",
+            context_exclude=(),
+        )
+        self.assertEqual([i["message_id"] for i in items], ["<clean-1@vendor.example>"])
+
+
 if __name__ == "__main__":
     unittest.main()
+
+

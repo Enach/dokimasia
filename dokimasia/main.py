@@ -33,7 +33,7 @@ from .imap_client import Mailbox
 from .store import Store
 from .profile_observation import Collector as ProfileCollector, PILOT as PROFILE_PILOT, mid_digest
 from . import profile_actions, profile_behavior, profile_learning
-from . import pipeline_metrics, relation_live, telemetry
+from . import pipeline_metrics, relation_live, telemetry, virustotal
 
 log = logging.getLogger("dokimasia")
 
@@ -548,24 +548,69 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     thread_keys = (baseline_mod.own_domain_thread_keys(msg, facts["from_addr"])
                    if od_status else ())
     recent = store.own_domain_floor_recent(thread_keys) if thread_keys else False
-    from . import virustotal
     from . import brand_candidates
     brand_sets = brand_candidates.approved_sets(store, cfg.brands.domains)
     gate_args = dict(sets=brand_sets, authserv=cfg.imap.authserv_id,
                      history_hits=known['heard_from'], relation=relation, mailbox=cfg.imap.mailbox)
     domain = facts['registrable_domain']
+    trusted_link_hosts = store.trusted_link_hosts() if hasattr(store, 'trusted_link_hosts') else frozenset()
+    trusted_sister_domains = store.trusted_sister_domains() if hasattr(store, 'trusted_sister_domains') else frozenset()
+    att_link_hosts_all = list(attachment_findings.get('link_hosts') or ())
+    approved_trackers_for_sender = tuple(
+        h for s, h in trusted_link_hosts if str(s).strip().lower() == domain and h
+    )
+    familiar_hosts_for_sender = tuple(dict.fromkeys(
+        [*(b for a, b in trusted_sister_domains if str(a).strip().lower() == domain and b),
+         *(a for a, b in trusted_sister_domains if str(b).strip().lower() == domain and a)]
+    ))
+    qr_ocr_att_hosts = tuple(dict.fromkeys([*qr_hosts, *ocr_link_hosts, *att_link_hosts_all]))
     # Run four cheap gates before spending one shared VT host slot.
     possible = brand_candidates.eligible(msg, vt=[], require_vt=False, **gate_args)
     extra = {'extra_hosts': (domain,)} if possible else {}
+    vt_api_key_set = bool(os.environ.get("VIRUSTOTAL_API_KEY", "").strip())
+    vt_uv = 0
+    if hasattr(store, "uidvalidity"):
+        try:
+            vt_uv = int(store.uidvalidity(cfg.imap.mailbox) or 0)
+        except Exception:
+            vt_uv = 0
+    vt_follow_up_enabled = bool(
+        not dry_run
+        and cfg.actions.mode != 'dark'
+        and vt_api_key_set
+        and isinstance(store, Store)
+        and vt_uv > 0
+        and virustotal.deferred_queue_installed(store)
+    )
+    vt_delivery_key = (cfg.imap.mailbox, vt_uv, uid) if (vt_uv > 0 and uid > 0) else None
     with telemetry.span("virustotal") as step:
-        vt = virustotal.lookup(msg, store, own_domain=own_domain(cfg), **extra) if not dry_run else []
+        vt = (
+            virustotal.lookup(
+                msg,
+                store,
+                own_domain=own_domain(cfg),
+                links=all_links,
+                qr_ocr_att_hosts=qr_ocr_att_hosts,
+                sender_domain=domain,
+                familiar_hosts=familiar_hosts_for_sender,
+                approved_tracker_hosts=approved_trackers_for_sender,
+                follow_up_enabled=vt_follow_up_enabled,
+                delivery_key=vt_delivery_key,
+                **extra,
+            )
+            if not dry_run
+            else []
+        )
         failures = sum(item.get("status") not in {"ok", "unknown"} for item in vt)
         step.finish("partial" if failures else "ok" if vt else "skipped",
                     lookup_count=len(vt), cache_hits=sum(bool(item.get("cached")) for item in vt),
                     failures=failures)
+    vt_deferred_candidates = (
+        virustotal.deferred_candidates_from_lookup(vt) if vt_follow_up_enabled else []
+    )
+    vt_mode = "dry_run" if dry_run else ("enabled" if (vt_api_key_set or vt) else "disabled")
     candidates = brand_candidates.eligible(msg, vt=vt, **gate_args)
     link_hosts_local = list(dict.fromkeys(h for h in (features.safe_url_hostname(l["href"]) for l in all_links) if h))
-    att_link_hosts_all = list(attachment_findings.get('link_hosts') or ())
     with telemetry.span("public_intel") as step:
         pub_intel = public_intel.check_local(
             store, domain, link_hosts_local + list(qr_hosts) + att_link_hosts_all + ocr_link_hosts,
@@ -595,8 +640,6 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     has_attachments_pre = bool(
         attachments or any(part.get_content_disposition() == 'attachment' for part in msg.walk())
     )
-    trusted_link_hosts = store.trusted_link_hosts() if hasattr(store, 'trusted_link_hosts') else frozenset()
-    trusted_sister_domains = store.trusted_sister_domains() if hasattr(store, 'trusted_sister_domains') else frozenset()
     identity_ctx = None
     style_drift = None
     domain_style = None
@@ -718,7 +761,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                   sender_ask_novel=sender_ask_novel if ask_novel is None else bool(ask_novel),
                                   composite_drift=composite_drift,
                                   provider_collision_allowed=provider_collision_allowed,
-                                  provider_collision_soft_allowed=provider_collision_soft_allowed)
+                                  provider_collision_soft_allowed=provider_collision_soft_allowed,
+                                  vt_mode=vt_mode)
             step.finish("ok", floor=result["floor"], hard=bool(result.get("hard")),
                         hits=len(result["hits"]), signals=result.get("signal_codes") or [],
                         tracker_decisions=result.get("tracker_decisions"),
@@ -1906,9 +1950,80 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             and decision.level == 1
             and _maturity_now in ('cold', 'inbound_only')
         )
+        vt_deferred_pending = False
+        if vt_follow_up_enabled and vt_deferred_candidates and vt_uv > 0:
+            vt_queued_n = virustotal.enqueue_deferred_lookups(
+                store,
+                mailbox=cfg.imap.mailbox,
+                uidvalidity=vt_uv,
+                uid=uid,
+                message_id=message_id,
+                delivery_sha256=raw_sha256,
+                candidates=vt_deferred_candidates,
+                in_transaction=True,
+            )
+            if vt_queued_n > 0:
+                vt_deferred_pending = True
+                evidence['vt_deferred_pending'] = True
+                evidence['vt_deferred_hosts'] = [c['host'] for c in vt_deferred_candidates]
+                if (
+                    not sig.get('hard')
+                    and (sig.get('auth') or {}).get('dmarc') != 'fail'
+                    and not (thread_pivot or {}).get('participant_shift')
+                    and 'thread_turn_snapshot' not in evidence
+                ):
+                    evidence['thread_turn_snapshot'] = {
+                        'message_id': message_id,
+                        'refs': list(refs or ())[:10],
+                        'subject_key_text': subj_key[:120],
+                        'from_addr': facts['from_addr'],
+                        'reply_to_domain': facts['reply_domain'],
+                        'cc_addrs': list(cc_list or ())[:10],
+                        'asks_for': dict(verdict.asks_for or {}),
+                        'initiated_by': (
+                            'user_sent' if (thread_pivot or {}).get('initiated_by') == 'user_sent' else 'external'
+                        ),
+                        'has_external_links': bool(has_ext_links_pre),
+                        'has_attachments': bool(has_attachments_pre),
+                        'origin_pretext_flags': (
+                            ['claimed_prior_encounter'] if getattr(verdict, 'claimed_prior_encounter', False) else []
+                        ),
+                        'dmarc': str((sig.get('auth') or {}).get('dmarc') or ''),
+                        'participant_shift': False,
+                    }
+                if (
+                    'deferred_learning' not in evidence
+                    and not dry_run
+                    and not (inspection - {'inspection_disabled'})
+                    and decision.level == 0
+                    and not sig.get('hard')
+                    and verdict.verdict == 'safe'
+                ):
+                    _vt_def_auth = sig.get('auth') or {}
+                    _vt_def_auth_ok = bool(
+                        _vt_def_auth.get('dmarc') == 'pass'
+                        or _vt_def_auth.get('dkim') == 'pass'
+                        or _vt_def_auth.get('local_submission')
+                        or _vt_def_auth.get('local_mta_injected')
+                    )
+                    if _vt_def_auth_ok:
+                        evidence['deferred_learning'] = {
+                            'message_id': message_id,
+                            'from_addr': facts['from_addr'],
+                            'from_domain': str(facts.get('from_domain') or ''),
+                            'domain': str(domain or ''),
+                            'display_name': str(facts.get('display_name') or '')[:120],
+                            'auth_ok': True,
+                            'dmarc_pass': bool(_vt_def_auth.get('dmarc') == 'pass'),
+                            'established_contact': bool(established_contact),
+                            'intent': str(verdict.category or ''),
+                            'asks_for': dict(verdict.asks_for or {}),
+                            'lang': str((infra_drift or {}).get('lang') or ''),
+                            'infra': tone_mod.extract_infra(msg, facts),
+                            'style_feats': dict(style_feats) if isinstance(style_feats, dict) else {},
+                        }
         if flood_suppress_push:
             evidence['flood_suppressed_push'] = True
-        store.record_decision_evidence(uid, evidence)
         lowered = False if required_fail_closed_level0 else lowered_inline
         if required_fail_closed_level0 and report and report.get('outcome') == 'verlaagd':
             report = None
@@ -1916,6 +2031,19 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         send_notice = False if (held_ok or flood_suppress_push) else bool(
             bill_warning or (decision.alert and (report or cfg.actions.mode != 'dark' or blocked_alert))
         )
+        if (
+            vt_deferred_pending
+            and not unscheduled_required_investigation
+            and _final_clean_for_checked(
+                cfg, decision=decision, effective_apply_imap=effective_apply_imap,
+                inv_job_id=inv_job_id, send_notice=send_notice,
+                lowered=lowered, model_verdict=verdict.verdict,
+                hard=bool(sig.get('hard') or sig.get('hard_hits')),
+                payment_changed=bool(payment.get('changed')),
+            )
+        ):
+            evidence['vt_checked_pending'] = True
+        store.record_decision_evidence(uid, evidence)
         profile_decision = None
         if unified_outbox and not held_ok:
             from psycopg2.extras import RealDictCursor
@@ -1984,7 +2112,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         done = apply_action()
         evidence['result'] = done
         store.record_decision_evidence(uid, evidence)
-    elif (not unified_outbox or profile_decision is None) and not unscheduled_required_investigation and _final_clean_for_checked(
+    elif (not unified_outbox or profile_decision is None) and not unscheduled_required_investigation and not vt_deferred_pending and _final_clean_for_checked(
             cfg, decision=decision, effective_apply_imap=effective_apply_imap,
             inv_job_id=inv_job_id, send_notice=send_notice,
             lowered=lowered, model_verdict=verdict.verdict,
@@ -2020,7 +2148,11 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         or _auth_dict.get("local_submission")
         or _auth_dict.get("local_mta_injected")
     )
-    _defer_learning = bool(pending_required_investigation or unscheduled_required_investigation)
+    _defer_learning = bool(
+        pending_required_investigation
+        or unscheduled_required_investigation
+        or vt_deferred_pending
+    )
     _learning_eligible = bool(
         not dry_run
         and complete
@@ -2522,6 +2654,7 @@ def run_once(cfg: Config, *, dry_run: bool = False) -> int:
                     profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
                 if _investigator_harness_enabled():
                     investigator_worker.drain_outbox(store, cfg, box)
+                virustotal.drain_late_escalations(store, cfg, box)
         uv = box.select("INBOX", readonly=dry_run)
         _set_inbox_generation(cfg, store, uv)
         if not dry_run and cfg.actions.mode == "move":
@@ -2550,8 +2683,10 @@ def run_once(cfg: Config, *, dry_run: bool = False) -> int:
             print(f"niets nieuws (last_uid={last})")
         if not dry_run and pilot:
             profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
-        if not dry_run and isinstance(store, Store) and _investigator_harness_enabled():
-            investigator_worker.drain_outbox(store, cfg, box)
+        if not dry_run and isinstance(store, Store):
+            if _investigator_harness_enabled():
+                investigator_worker.drain_outbox(store, cfg, box)
+            virustotal.drain_late_escalations(store, cfg, box)
             if pilot:
                 profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
         return 0
@@ -2597,6 +2732,11 @@ def run_forever(cfg: Config) -> int:
         )
         if started is not None:
             inv_stop, inv_wake, _inv_thread = started
+    vt_stop = vt_wake = None
+    if cfg.actions.mode != "dark" and isinstance(store, Store):
+        vt_started = virustotal.start_deferred_worker(cfg, getattr(store, 'dsn', None))
+        if vt_started is not None:
+            vt_stop, vt_wake, _vt_thread = vt_started
     maint_stop = None
     if isinstance(store, Store):
         from . import worker_jobs as _worker_jobs
@@ -2668,6 +2808,7 @@ def run_forever(cfg: Config) -> int:
                     profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
                 if _investigator_harness_enabled():
                     investigator_worker.drain_outbox(store, cfg, box)
+                virustotal.drain_late_escalations(store, cfg, box)
             uv = box.select("INBOX", readonly=False)
             _set_inbox_generation(cfg, store, uv)
             if isinstance(store, Store):
@@ -2678,6 +2819,8 @@ def run_forever(cfg: Config) -> int:
             has_live_backlog = len(live_all) > len(uids)
             _judge_backlog(cfg, store, box, uids, baseline, dry_run=False, card_guard=pilot,
                            investigator_wake=inv_wake, uid_errors=live_uid_errors, uv=uv)
+            if vt_wake is not None and uids:
+                vt_wake.set()
             if isinstance(store, Store):
                 catchup.process_pending_command(store, cfg, box, uv=uv)
                 if not has_live_backlog and not stop["flag"]:
@@ -2697,14 +2840,18 @@ def run_forever(cfg: Config) -> int:
                         ),
                     )
                     if catchup_res.get("processed") or catchup_res.get("skipped"):
+                        if vt_wake is not None and catchup_res.get("processed"):
+                            vt_wake.set()
                         log.info(
                             "catchup processed=%d skipped=%d status=%s",
                             catchup_res["processed"], catchup_res["skipped"], catchup_res["status"],
                         )
             if pilot:
                 profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
-            if isinstance(store, Store) and _investigator_harness_enabled():
-                investigator_worker.drain_outbox(store, cfg, box)
+            if isinstance(store, Store):
+                if _investigator_harness_enabled():
+                    investigator_worker.drain_outbox(store, cfg, box)
+                virustotal.drain_late_escalations(store, cfg, box)
                 if pilot:
                     profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
             if isinstance(store, Store) and _sent_watch_enabled():
@@ -2740,7 +2887,8 @@ def run_forever(cfg: Config) -> int:
             if stop["flag"]:
                 break
             has_inv_work = bool(
-                inv_wake is not None and investigator_worker.has_pending_work(store, cfg.imap.mailbox)
+                (inv_wake is not None and investigator_worker.has_pending_work(store, cfg.imap.mailbox))
+                or (isinstance(store, Store) and virustotal.has_pending_work(store, cfg.imap.mailbox))
             )
             skip_idle, idle_s = catchup.idle_policy(
                 store, cfg.imap.mailbox,
@@ -2777,6 +2925,8 @@ def run_forever(cfg: Config) -> int:
         behavior_stop.set()
     if inv_stop is not None:
         inv_stop.set()
+    if vt_stop is not None:
+        vt_stop.set()
     if maint_stop is not None:
         maint_stop.set()
     box.close()

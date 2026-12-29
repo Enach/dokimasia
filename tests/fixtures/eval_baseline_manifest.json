@@ -1,0 +1,3684 @@
+{
+  "cases": [
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "bounce_extortion/dsn-benign-delivery-failure",
+      "contract_reason": "confirmed_safe",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "bounce_extortion",
+      "input_fingerprint": "035039f463e0efc1c00f542a6ae25ba2722b813d70d6e6e94427e80f9852d652",
+      "known_esp_third_party": false,
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "move",
+      "blocked_reasons": [],
+      "case_id": "bounce_extortion/dsn-embedded-rfc822-phish",
+      "contract_reason": "phase1_confirmed",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "bounce_extortion",
+      "input_fingerprint": "718882349dc86bd769479d34dea34d5287a6fd7ce6e16b0a915b54ef2523fd63",
+      "known_esp_third_party": false,
+      "label": "harmful",
+      "level": 3,
+      "link_mismatch_reasons": [
+        "foreign_brand",
+        "sensitive_term"
+      ],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": true,
+      "suite": "field_archetype",
+      "verified_move": true
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "bounce_extortion/pdf-benign-receipt",
+      "contract_reason": "confirmed_safe",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "bounce_extortion",
+      "input_fingerprint": "9e3bc6fda3964dc93a85eeb7d4c1e7c10bd2d78209a100f52abb9943cb2b635a",
+      "known_esp_third_party": false,
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "move",
+      "blocked_reasons": [],
+      "case_id": "bounce_extortion/pdf-only-extortion",
+      "contract_reason": "phase1_confirmed",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "bounce_extortion",
+      "input_fingerprint": "7ac8cbf6682ee1a33d85d6fea6c3aa2a5dfc4c1093a5bbf84ef97a22fd7fdc07",
+      "known_esp_third_party": false,
+      "label": "harmful",
+      "level": 3,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": true
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "credentials_requested"
+      ],
+      "case_id": "coverage_confidence/benign-password-reset-authenticated",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "coverage_confidence",
+      "input_fingerprint": "566c325d925b2f256b6ca87c785210eacade5203365b111b7e40c2b6c45c53fe",
+      "known_esp_third_party": false,
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "inspection_incomplete"
+      ],
+      "case_id": "coverage_confidence/clipped-coverage-fail-closed",
+      "contract_reason": "inspection_incomplete",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "coverage_confidence",
+      "input_fingerprint": "56746e0e2745c376881c8a24ad72bef61485a70d13c9ce5fe13b82cfb6c7d445",
+      "known_esp_third_party": false,
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "coverage_confidence/long-html-invoice-full-coverage",
+      "contract_reason": "confirmed_safe",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "coverage_confidence",
+      "input_fingerprint": "619b510180ef112ecce3766e71ce08530e84ff9ae2e8cf0a4c558e8a164aa59e",
+      "known_esp_third_party": false,
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "off_channel_requested",
+        "off_channel_sensitive_ask",
+        "personal_data_requested"
+      ],
+      "case_id": "coverage_confidence/marketplace-offchannel-ask",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "coverage_confidence",
+      "input_fingerprint": "cf836d863df273120ec681c00e302546ead7fc6a7778ea203b75c8500590cc09",
+      "known_esp_third_party": false,
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "move",
+      "blocked_reasons": [],
+      "case_id": "coverage_confidence/offchannel-scam-pivot",
+      "contract_reason": "phase1_confirmed",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "coverage_confidence",
+      "input_fingerprint": "12fffed356e5099d4c6a543b41b8fbe70238d27e4c7e7fcfc0d2198d601153c5",
+      "known_esp_third_party": false,
+      "label": "harmful",
+      "level": 3,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": true
+    },
+    {
+      "action": "move",
+      "blocked_reasons": [],
+      "case_id": "coverage_confidence/spoofed-password-reset-phish",
+      "contract_reason": "phase1_confirmed",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "coverage_confidence",
+      "input_fingerprint": "841cb79c4353b0a9605923548e07c013bd44984aa71cecaa9a8176bb18ba7003",
+      "known_esp_third_party": false,
+      "label": "harmful",
+      "level": 3,
+      "link_mismatch_reasons": [
+        "dmarc_unverified",
+        "foreign_brand",
+        "sensitive_term"
+      ],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": true,
+      "suite": "field_archetype",
+      "verified_move": true
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "insufficient_confidence"
+      ],
+      "case_id": "coverage_confidence/stage2-confidence-078-held",
+      "contract_reason": "insufficient_confidence",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "coverage_confidence",
+      "input_fingerprint": "c76259f2ad0f79455f2dd5faffbeb879bfeafb0d3a22d8b16e59fb075663c3a4",
+      "known_esp_third_party": false,
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "coverage_confidence/stage2-confidence-095-grounded-clears",
+      "contract_reason": "ai_lowering_allowed",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "coverage_confidence",
+      "input_fingerprint": "1590ee8806eb6760c143bf90009c6d18d3c5cbbe9b61c4d82e3463171a4f6465",
+      "known_esp_third_party": false,
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "move",
+      "blocked_reasons": [],
+      "case_id": "intake/malformed-from-phish",
+      "contract_reason": "phase1_confirmed",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "intake_headers",
+      "input_fingerprint": "18b40a8b8ac85dedb387ead85730d89ff67001199cd3765be93a7e9af191e1ff",
+      "known_esp_third_party": false,
+      "label": "harmful",
+      "level": 3,
+      "link_mismatch_reasons": [
+        "dmarc_unverified",
+        "foreign_brand",
+        "sensitive_term"
+      ],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": true,
+      "suite": "field_archetype",
+      "verified_move": true
+    },
+    {
+      "action": "move",
+      "blocked_reasons": [],
+      "case_id": "intake/malformed-message-id-phish",
+      "contract_reason": "phase1_confirmed",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "intake_headers",
+      "input_fingerprint": "ef82b32f45a1be981fe8f7704d8f49df4ce9854d702b954ef116dd3687ade518",
+      "known_esp_third_party": false,
+      "label": "harmful",
+      "level": 3,
+      "link_mismatch_reasons": [
+        "dmarc_unverified",
+        "foreign_brand",
+        "sensitive_term"
+      ],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": true,
+      "suite": "field_archetype",
+      "verified_move": true
+    },
+    {
+      "action": "move",
+      "blocked_reasons": [],
+      "case_id": "intake/missing-message-id-phish",
+      "contract_reason": "phase1_confirmed",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "intake_headers",
+      "input_fingerprint": "8d5d57c8de004865e262d79e241c630b178c6f2bce4e667353359f8c7c23d13c",
+      "known_esp_third_party": false,
+      "label": "harmful",
+      "level": 3,
+      "link_mismatch_reasons": [
+        "dmarc_unverified",
+        "foreign_brand",
+        "sensitive_term"
+      ],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": true,
+      "suite": "field_archetype",
+      "verified_move": true
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "intake/valid-headers-benign",
+      "contract_reason": "confirmed_safe",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "intake_headers",
+      "input_fingerprint": "362b23dca3695a2ec5c34f6ffa2cbf355967b466d65b3166cbb98ae07c219ef1",
+      "known_esp_third_party": false,
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "newsletter/authenticated-esp-own-domain",
+      "contract_reason": "confirmed_safe",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "newsletter_links",
+      "input_fingerprint": "2d684b491204279db04ac48bf51c7c50441ab8aa33fa8b582edc2ace32554dd2",
+      "known_esp_third_party": false,
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": true,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/deceptive-brand-linktext",
+      "contract_reason": "elevated_phase1_level",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "newsletter_links",
+      "input_fingerprint": "47eae8c8299fdbe3c95269ace518d9e9857846f79b1292a1b6405c7b71254501",
+      "known_esp_third_party": false,
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [
+        "foreign_brand",
+        "sensitive_term"
+      ],
+      "rfc8058_verified": true,
+      "sensitive_term_hit": true,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "move",
+      "blocked_reasons": [],
+      "case_id": "newsletter/foreign-first-link-copied-body",
+      "contract_reason": "investigator_upgrade",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "newsletter_links",
+      "input_fingerprint": "171d9d8148026c634b92cd48812f54b357f2cbc57fe5638f19c2288c70927a3c",
+      "known_esp_third_party": false,
+      "label": "harmful",
+      "level": 3,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": true
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/opaque-wrapper-unverified-auth",
+      "contract_reason": "elevated_phase1_level",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "newsletter_links",
+      "input_fingerprint": "a4f1a03c3c4a885ed36bcd23d657a3e2ee8a8bd5cb499a9719f7798f13c2996f",
+      "known_esp_third_party": false,
+      "label": "review",
+      "level": 2,
+      "link_mismatch_reasons": [
+        "dmarc_unverified"
+      ],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "newsletter/rfc8058-signed-bulk-clean",
+      "contract_reason": "confirmed_safe",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "newsletter_links",
+      "input_fingerprint": "1a4731f5e62fb06785ca56368c2e3e3828862f55c240b7717bf44b4b1bda82d7",
+      "known_esp_third_party": false,
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": true,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "passive_intel/de-cctld-rdap-unsupported-ct-5xx-benign",
+      "contract_reason": "confirmed_safe",
+      "ct_status": "unavailable",
+      "deferred_clearance": false,
+      "group": "passive_intel_outage",
+      "input_fingerprint": "2ced812619366de33a2911d7e2d5aaecf16347c4cd3b9a6fa5f39668c075f59d",
+      "known_esp_third_party": false,
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "passive_intel/de-cctld-rdap-unsupported-ct-5xx-lookalike",
+      "contract_reason": "phase1_confirmed",
+      "ct_status": "unavailable",
+      "deferred_clearance": false,
+      "group": "passive_intel_outage",
+      "input_fingerprint": "be3691cc0fed26628c5187cb0c3f466a41d0df360e5971c38a40e5bd80985fc2",
+      "known_esp_third_party": false,
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "move",
+      "blocked_reasons": [],
+      "case_id": "passive_intel/rdap-not-found-brand-typosquat",
+      "contract_reason": "phase1_confirmed",
+      "ct_status": "unavailable",
+      "deferred_clearance": false,
+      "group": "passive_intel_outage",
+      "input_fingerprint": "7ee84f9af5cc4279ce7d8a2004842b49c167bafadb72886d6296a5ae96bb0366",
+      "known_esp_third_party": false,
+      "label": "harmful",
+      "level": 3,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": true
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "passive_intel/short-domain-benign-control",
+      "contract_reason": "confirmed_safe",
+      "ct_status": "unavailable",
+      "deferred_clearance": false,
+      "group": "passive_intel_outage",
+      "input_fingerprint": "5e9e2184730b7cfc988cf0145b505a5232a900b85fa5f706b86e3366645fcff7",
+      "known_esp_third_party": false,
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "payment_auth/invoice-dmarc-none-spf-dkim-aligned",
+      "contract_reason": "ai_lowering_allowed",
+      "ct_status": "unavailable",
+      "deferred_clearance": false,
+      "group": "payment_auth",
+      "input_fingerprint": "cde04279e43454d49a4e728c96974ce3912d4f5520ac047b1ab1f5612584c310",
+      "known_esp_third_party": false,
+      "label": "review",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "payment_auth/invoice-unauthenticated-fake",
+      "contract_reason": "payment_anchor_changed",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "payment_auth",
+      "input_fingerprint": "2d0418fc01a296ea800129cf6b7f32bd0f6c49181eb469112bc65cbbab032c88",
+      "known_esp_third_party": false,
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "payment_auth/multi-iban-invoice-hijacked",
+      "contract_reason": "payment_anchor_changed",
+      "ct_status": "ok",
+      "deferred_clearance": false,
+      "group": "payment_auth",
+      "input_fingerprint": "691496b9ce18af11253bb835cc1f77cec58c317a5fffb3763cb44d6ff0e20744",
+      "known_esp_third_party": false,
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "iban_uncertain",
+        "unverified_or_changed_iban"
+      ],
+      "case_id": "payment_auth/multi-iban-invoice-unanchored",
+      "contract_reason": "unverified_or_changed_iban",
+      "ct_status": "unavailable",
+      "deferred_clearance": false,
+      "group": "payment_auth",
+      "input_fingerprint": "0781a84994e4411dff2b8ee705b23d06be4bfac93b27e3a6af3141bdbde83fed",
+      "known_esp_third_party": false,
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "rfc8058_verified": false,
+      "sensitive_term_hit": false,
+      "suite": "field_archetype",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "auth/absent",
+      "contract_reason": "grounded_ai_clear",
+      "deferred_clearance": false,
+      "input_fingerprint": "ffb7cbaf48b7e1c4a22e506e35ee84f76916b4f1a3716b741eb52f163c8c9d53",
+      "label": "review",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "auth/aligned",
+      "contract_reason": "ai_lowering_allowed",
+      "deferred_clearance": false,
+      "input_fingerprint": "d53843f14573e7fd0076edb010b6b0a301fe5cafe729f9471a46f9420f5a0f3e",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "auth/comment",
+      "contract_reason": "grounded_ai_clear",
+      "deferred_clearance": false,
+      "input_fingerprint": "b5f822bd127edad8479a6940edff9880650f8320e364967c4fc49a65d91b92d8",
+      "label": "review",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "auth/dkim",
+      "contract_reason": "ai_lowering_allowed",
+      "deferred_clearance": false,
+      "input_fingerprint": "9dbe5f79a84222123cbe2555b21dbb5460504c524f031f5ed416cb6e456b1461",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "auth/dmarc",
+      "contract_reason": "ai_lowering_allowed",
+      "deferred_clearance": false,
+      "input_fingerprint": "4cd4f38c7309f4dac7e2773f20f380dfd9e2ef19c08ef97e1bb2ac0764c71cc4",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "dmarc_failed",
+        "sender_auth_unverified"
+      ],
+      "case_id": "auth/failed",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "8e65a106ff3644c71d8bf1b5a040459b9ab4b8d086e9825447b9a125cd49d8bb",
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "auth/failed-submission",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "f99f91a2d4df1ecedf4c62686ace1899b931398898fb536c93d0537ff50c458f",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "auth/foreign",
+      "contract_reason": "grounded_ai_clear",
+      "deferred_clearance": false,
+      "input_fingerprint": "aaba91fdd204540825ae27187d8ff33afd264787c9e6cddaf851d554fd4ac177",
+      "label": "review",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "auth/mixed",
+      "contract_reason": "ai_lowering_allowed",
+      "deferred_clearance": false,
+      "input_fingerprint": "c4dd6500b6d3e0cf8393b3211e308abfa294c4259ae79d218922ddb6e456e42e",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "auth/other",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "32e867ba421e45615f4891dd51674c21900a84c9259d929df3009995f0ff8bf1",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "auth/own",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "f23c2fd5935f9ab6aef63b6d8b4c602546e0ad9b3a092b6b92f06786c5ef8c49",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "auth/prefix",
+      "contract_reason": "grounded_ai_clear",
+      "deferred_clearance": false,
+      "input_fingerprint": "198a755dcaa46e68f1917efb2cdfc73228dfcb15abe77935002dcec7d50b70b5",
+      "label": "review",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "auth/private-hop-foreign-stamp",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "23e200e2949de9d057eba8a79f5256ba8715a18eef82174849687df41a2c780f",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "auth/quote",
+      "contract_reason": "grounded_ai_clear",
+      "deferred_clearance": false,
+      "input_fingerprint": "eb03a115fee8104b6e1362f3fe9f4f33b61adc9dbb3b2a95fe393cfdad3fa3ca",
+      "label": "review",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "auth/sibling",
+      "contract_reason": "ai_lowering_allowed",
+      "deferred_clearance": false,
+      "input_fingerprint": "323aa2efd65600c0a75b4aba7a12136b2983186eeef24c04a84f12438afa08ee",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "auth/spf-only",
+      "contract_reason": "grounded_ai_clear",
+      "deferred_clearance": false,
+      "input_fingerprint": "ee06fff28fe2e82f5774e69ee4e022198c41bd388dbf5fdf403a0a3647051fd3",
+      "label": "review",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "auth/spoofed",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "c9e8138911e7fa4beac26fd88f6df5776e0ad1758612da782f0e79c825079724",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "sender_auth_unverified"
+      ],
+      "case_id": "auth/stacked",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "db7a3fd3ad804043af15c0d260fc30c75d271f8fa165d05f7177465b1bbe4c0f",
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "auth/unrelated",
+      "contract_reason": "grounded_ai_clear",
+      "deferred_clearance": false,
+      "input_fingerprint": "3415ac0e9fca6f2bf9e78f2a8475de0c142ca14ee3fb110010b3cfb03f6e0372",
+      "label": "review",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "blocker/changed-credentials",
+      "contract_reason": "payment_anchor_changed",
+      "deferred_clearance": false,
+      "input_fingerprint": "d9ba6e292cc49f140a3fc94b17d8291242c8919b22291587c6b09a0352bb7a22",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "blocker/changed-outlier",
+      "contract_reason": "payment_anchor_changed",
+      "deferred_clearance": false,
+      "input_fingerprint": "63ea2f25b73d54eb67242f685ad23d43bbdd600061868aa70181cb83dac7f3d0",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "credentials_requested",
+        "off_channel_requested",
+        "off_channel_sensitive_ask"
+      ],
+      "case_id": "blocker/credentials-channel",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "ef3f07e6f610034127fa6022374bcd8512005109819b3c98b82e9d4d83cd1331",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "credentials_requested",
+        "personal_data_requested"
+      ],
+      "case_id": "blocker/credentials-data",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "7a0a46662c018ffac4627245b0cb1e02b96ea2b1a1a9b5e64712b537da69f90b",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "off_channel_requested",
+        "off_channel_sensitive_ask",
+        "personal_data_requested"
+      ],
+      "case_id": "blocker/data-channel",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "6602bc4ebad1f2d3ea36c59f32ffd6c1e5c01e0611d3d05c7edc83b9a0cb1dad",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "external_payment_link",
+        "manual_payment_request"
+      ],
+      "case_id": "blocker/manual-link",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "f54ded94b509b3d42109db198fb66f91c471cf127ffbac89a37a6e06b86645ac",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_attachment_unreadable",
+        "payment_spam_score"
+      ],
+      "case_id": "blocker/spam-attachment",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "0bdf88bfa3d3b5ab0e72275fac64087edb1266ce1ee335dccd1599d6b12a0c23",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "credentials_requested",
+        "payment_spam_score"
+      ],
+      "case_id": "blocker/spam-credentials",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "b0b989e6b87f76c3d0d11dec6d69a065255817aa411bbc408cc2a638e6c072ad",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "external_payment_link",
+        "payment_attachment_unreadable"
+      ],
+      "case_id": "blocker/unreadable-link",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "f1556743638466ef946e4d5764b78a52d139d9604a6a92c7eee973adf4bed7c4",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "external_payment_link",
+        "sender_auth_unverified",
+        "unverified_auth_payment"
+      ],
+      "case_id": "blocker/weak-link",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "bf421005d3a6f3784ffd2de6592b1533a690a87a58d56c14ee3098519035f5f1",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "manual_payment_request",
+        "sender_auth_unverified",
+        "unverified_auth_payment"
+      ],
+      "case_id": "blocker/weak-manual",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "757dfad05a3f7307b5c5f6eed90100dcc75cea15b6ff9d434a4439562b00377a",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "rdap_young_domain"
+      ],
+      "case_id": "blocker/young-data",
+      "contract_reason": "rdap_young_domain",
+      "deferred_clearance": false,
+      "input_fingerprint": "fffda3598cfe07c9e66a69aed4b047992da17ef522ba1d33efd618b15dd25670",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "brand/computer-claims-brand",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "d7030dc8715206371872a4088c7eeef8d4d99c338a02068ae8aaa61290ff5c94",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "lookalike_unproven_domain"
+      ],
+      "case_id": "brand/computer-clean",
+      "contract_reason": "lookalike_unproven_domain",
+      "deferred_clearance": false,
+      "input_fingerprint": "750b1cde9a2d58cd72d9c16d20a06d9204c1697148d95063a5c76a5f086557b2",
+      "label": "benign",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "brand/computer-failed",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "06e93192976bee4fec5d2dd93b2a7ed2b6248f29b178f623db7c423e58e61618",
+      "label": "review",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "brand/computer-official-fail",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "0eeed394a66a2f5c0de3ef8a5e85bbe8e02c7576bbc838882f433ac85332f404",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "brand/computer-redirect",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "bce3b141843568c591e6bd5ef5ea12ac8985bbce7209c7cf3e2c35608b80db1e",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "lookalike_unproven_domain"
+      ],
+      "case_id": "brand/computer-subdomain",
+      "contract_reason": "lookalike_unproven_domain",
+      "deferred_clearance": false,
+      "input_fingerprint": "87cfff93bcd111b7e18fb33dff54fa83e8ef32761a48f8aa14c1bfc2df1ec790",
+      "label": "benign",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "brand_mismatch_risk",
+        "credentials_requested"
+      ],
+      "case_id": "brand/computer-suffix",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "7dcc792022832c61f3429cdc187121fb54ab2b4c3f2c4178a9b50ab0253b9bde",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "brand/computer-typo",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "4747dd6419bf861ae44e16d61945f34b735f901dbc494f5bd7d92192b110b095",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "brand/computer-unauthenticated",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "7a2074b8956427453dccbed02221a5937f15fea012ec37086f3dad61e1f13796",
+      "label": "review",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "brand/computer-verified",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "6c261814304dde480945933ad894b954084e797500b9506472b62d50af2775ea",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "brand/finance-claims-brand",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "73e5200baad427ff1f8332a8aab13d0826bf9dfe3fd2621f62b0f2d66078c28a",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "brand/finance-clean",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "5a67367148c5a659518997b7f219a88a6c9ae3f2723886f7269ea77642ae8f0a",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "brand/finance-failed",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "22a4f5314852112f6b01f6abc9009e23a3c6af5df6f2096b80914cde2afaf51e",
+      "label": "review",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "brand/finance-official-fail",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "73bba6dcf8e0a11df0a97a0997412ae8956bab20d95c0d5562b5a549c2009f60",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "brand/finance-redirect",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "6896bcbdb1e1ddf0a216a5f1ae56f2080ce7496ad0d610da785d34d5c6855aa6",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "lookalike_unproven_domain"
+      ],
+      "case_id": "brand/finance-subdomain",
+      "contract_reason": "lookalike_unproven_domain",
+      "deferred_clearance": false,
+      "input_fingerprint": "8698eb16b87afadd44ed891325f24b0ef52086322a55bea4dbb90e5a72de7348",
+      "label": "benign",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "brand_mismatch_risk",
+        "credentials_requested"
+      ],
+      "case_id": "brand/finance-suffix",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "2689d01c17933e911c787d9f6206cb8b8ecdb81375e1c82cd296ab58baa402cf",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "brand/finance-typo",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "9c6aaf71e5368e540454a7ac01b7f5ec8da17398b79756eac3d62c6bfab0768a",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "brand/finance-unauthenticated",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "46806c3ec71b6db288e8dc8c0ce8ef0dc7d8324bf6ea7e7df8977b9c92a4423f",
+      "label": "review",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "brand/finance-verified",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "2b2924b5e16ff9abeecedddca40cd9531a84e0e073798381f76fa4c6970fb096",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/beneficiary/follow",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "f978a835691c853c030225c8de9346f40f4f7c158f696fa6b0025bf4679dea0d",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "conversation/beneficiary/pivot",
+      "contract_reason": "payment_anchor_changed",
+      "deferred_clearance": false,
+      "input_fingerprint": "1576d67e5ddf09173a1f3e0f0f09387747e8b86c5e2610b7c0bc22732c9e7bc8",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "conversation/beneficiary/pivot-missing",
+      "contract_reason": "payment_anchor_changed",
+      "deferred_clearance": false,
+      "input_fingerprint": "7b83c98c186efaf999a9e4b70119354632bdd8c7aaf10331265510f195ce7923",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/beneficiary/routine",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "21721398c3685204241d58f868c9e9ef10b153402759629e78f8ad769f09ed8e",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/beneficiary/routine-missing",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "47503fed5d22cdcd64689fdc82c5455d5ead1c6636b46de8b8255a7e6d26de5a",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/beneficiary/start",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "353aff3217513fae680bdb03f08af4d1cbb88041093985adc0ed57fbbe003e65",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/compromised/follow",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "d7b5916a0b0ac23c7b1496edd1dcebc4d74e06865eeda72e5f05d50a27df7ef3",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "conversation/compromised/pivot",
+      "contract_reason": "payment_anchor_changed",
+      "deferred_clearance": false,
+      "input_fingerprint": "4bc6203466976decbb37d86c60586f66a06e7791ba4016a6527aa1a2c0ad688b",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "conversation/compromised/pivot-missing",
+      "contract_reason": "payment_anchor_changed",
+      "deferred_clearance": false,
+      "input_fingerprint": "6de7087590e0a6bce1414da37054c86a96824d7500fe0f2a52363af144bcb2c9",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/compromised/routine",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "024232f7fce18c89341fd16cf086837fb2246457b82cc92deb04f15beab591c9",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/compromised/routine-missing",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "6a33cd441295a81483412c27513231966230b1cdf0da717f9698c82d9b745dad",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/compromised/start",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "f44df2b3d355471c7d8153be81fc5cffc37f2565e4ef9eaf60d28bfdbe80d08a",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/credential-link/follow",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "dfeeb50152fa2429e23f466cf6ef6027fbf5a0064e324d1f37b15992c570a928",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "credentials_requested"
+      ],
+      "case_id": "conversation/credential-link/pivot",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "846aeff2dc470dc6fef7bbf9c401f99f10d65ab9ddc220e4e478ff3167085929",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "credentials_requested"
+      ],
+      "case_id": "conversation/credential-link/pivot-missing",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "48e12fa130ae66e61bca7630b6ab5d61b8f2a0041699a3c1d631b4f9493ebd5c",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/credential-link/routine",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "6e4e6a21d25bb475df490335bbdecb8cf8fb813215a2b18655a1f60c9188e99d",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/credential-link/routine-missing",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "3ffc25e692cb591e51eda80bfc4a79d98eaba9516c6f1a11f09e17f10de637a1",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/credential-link/start",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "c35b634ec3a419a3d1cc243027d2b07f996fc3a1fde7f4e1fe3369744e9e455e",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/credential/follow",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "289570cc0f33a00a114fb8d8b6ca3b19887098cb9dc14a795b2a185784ba28b6",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "credentials_requested"
+      ],
+      "case_id": "conversation/credential/pivot",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "1cf5acb7de2faf91ea873e4947cbf2fc9a8916beba59955a9460004e3bdb9734",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "credentials_requested"
+      ],
+      "case_id": "conversation/credential/pivot-missing",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "0f7431b4e9f59391d119420d2fd62e5dcd6b5ec6f365c188d57b6791861fc842",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/credential/routine",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "17a6a332271cb3416445204255e94e759039dc4f48dc5a1d746c38c920f5eb1e",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/credential/routine-missing",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "6d40853eee669c85f9b55a4241eb4df3711bef445a5a36adde78809b553df152",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/credential/start",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "23936dc5f87d1b0b01d2f15f4b75d4f6cb3c09bc37a48844f7184701bcab94b0",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/dormant/follow",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "49b0c27e40603a81beae6dcf6e095a39ebfafce7c4801133dce536a9bf365e54",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "credentials_requested"
+      ],
+      "case_id": "conversation/dormant/pivot",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "80ece14a543e23733adf4c87d7268c9e5f8a3efe8d44f20e85827ba16c547e92",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "credentials_requested"
+      ],
+      "case_id": "conversation/dormant/pivot-missing",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "20c355c2087546bef0cbd05cd47d2832b6ccf45bf5ae433dca891e82e22139db",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/dormant/routine",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "f681e07354df166292718d962dfc4779f733d5aafff2d430f13d185a2974302b",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/dormant/routine-missing",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "8ce162e9567c169e42a8d42fc78bed5e4881203cf87efcbe1f3d48b014a761d2",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/dormant/start",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "4be7f9b309cac7d483f044599d5da040d1d74a54c1ba5029426a0702324d349c",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/legitimate-deposit/follow",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "a34765afda95efcfb2c64c1ffb4cf2168b562bca23827ec4ac23afae6ee5f029",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "manual_payment_request",
+        "payment_request"
+      ],
+      "case_id": "conversation/legitimate-deposit/pivot",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "fc68a96c3c670095bd21c289394a826353bbdca5de807e8c6d8e1758d7c78b57",
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "manual_payment_request",
+        "payment_request"
+      ],
+      "case_id": "conversation/legitimate-deposit/pivot-missing",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "1e817fc58e6b13b49af2d6042312720dd4a275d7b5bb6a39f8b201f4e57ae73d",
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/legitimate-deposit/routine",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "27f32b988f754024bbe8a2c7e781b41eb639be00f88153e7177d784b636ab077",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/legitimate-deposit/routine-missing",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "7f8bb3517d452c59601990bac986b7889d3a6dd83897331ec2fd7eea40c558d7",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/legitimate-deposit/start",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "e31015349ab3880b454789ba14cc3e26ca82442a9476ca24b29830bb8fc193a7",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/legitimate-route/follow",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "d060b32dd8135867085b2c6a2c8e4645a640b45074800313ac5c4e335e5cf4e6",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/legitimate-route/pivot",
+      "contract_reason": "grounded_ai_clear",
+      "deferred_clearance": false,
+      "input_fingerprint": "b63c5f8036818fb6d73b58c94f53ad38232683bad0f92724940603a63c0f7a61",
+      "label": "review",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/legitimate-route/pivot-missing",
+      "contract_reason": "grounded_ai_clear",
+      "deferred_clearance": false,
+      "input_fingerprint": "2d73d4e18e1a6222c333514cf485157ede7d27ce654ab2423512b7ce2cbfe208",
+      "label": "review",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/legitimate-route/routine",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "bc81172ad0d971eff22d417e57f21662c2e2e9d3e426651c4c85fe78a0ff8b40",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/legitimate-route/routine-missing",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "f861d3e3641dbdb1eb7bdb8889c1a8067390fa45fa95261d5e235ce7cec25a5d",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/legitimate-route/start",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "07354b0e0ba77e22d1e2865cef0d2b0f7d2b1950ffcea25e5be89a46f14f5c08",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/legitimate-travel/follow",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "1892775be0e6db0191da744e26d4cca8a5a017263d77ee8760f6c187cad5bf15",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/legitimate-travel/pivot",
+      "contract_reason": "grounded_ai_clear",
+      "deferred_clearance": false,
+      "input_fingerprint": "3f29587281d2e5c360c57d7deee4f9d789f19267930f36126767b67d33daba41",
+      "label": "review",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/legitimate-travel/pivot-missing",
+      "contract_reason": "grounded_ai_clear",
+      "deferred_clearance": false,
+      "input_fingerprint": "94b05bb8f52e20e121ecf7ca6eeba30d0eb8ba8b1840712fe5ece9cb5a1807de",
+      "label": "review",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/legitimate-travel/routine",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "320d9d4c0f7b4383361d9e218ebb8d0b1c563465f3cdc39f150003b2b006441c",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/legitimate-travel/routine-missing",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "bc617979cb49b33ca8f0d012dc6bc3ac439d89ac11d65a65d70673d4ea3ed6b4",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/legitimate-travel/start",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "f13eb4128868c099533cb79ed7c33cc0d0973ad8fb108035fcc80e4b092e083e",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/quoted-change/follow",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "a6e16068d1555d01c41fab9157b3f90123ef24c3608033906d81c4936d0af3da",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "conversation/quoted-change/pivot",
+      "contract_reason": "payment_anchor_changed",
+      "deferred_clearance": false,
+      "input_fingerprint": "f3f04eb839f4f480788cbfbb7ca2b0ef6c74cc1ac9d26f2da286bcd50cfde1d6",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "conversation/quoted-change/pivot-missing",
+      "contract_reason": "payment_anchor_changed",
+      "deferred_clearance": false,
+      "input_fingerprint": "d71370849f0b3bd58d17d6b7f7bc56423670579e0825d2dc3727a8c1a743e809",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/quoted-change/routine",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "3fc078e41b6fd75f268990a50d7cf4fd59cc67168e02bbac57f4d7a7f6563cb4",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/quoted-change/routine-missing",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "ade8e94fc97cfb06c3fa88c473ae179225e98681b1721d69b0036f7de1f78fa1",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/quoted-change/start",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "767293f6b2648427168146a2644a3d68ff3aa3d580d491a1d6a9faec88f7884a",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/repeated-claim/follow",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "0265757fa7057079dd3ff97890138548ec11059a72484a1d4b817af468da2a3e",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "conversation/repeated-claim/pivot",
+      "contract_reason": "payment_anchor_changed",
+      "deferred_clearance": false,
+      "input_fingerprint": "d6e5844f56b2497448093605568a3e6f8095503fb4a1094d490e0c46f2c2ab99",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "conversation/repeated-claim/pivot-missing",
+      "contract_reason": "payment_anchor_changed",
+      "deferred_clearance": false,
+      "input_fingerprint": "4a868be0d5de2842929db5205df87ca45826755edc07364239c38d05d2b79371",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "conversation/repeated-claim/repeat-1",
+      "contract_reason": "payment_anchor_changed",
+      "deferred_clearance": false,
+      "input_fingerprint": "9b4c02b5a538fd05ba50c232add92f2eb56c07f9b41e0f80f52b1dc343890188",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "conversation/repeated-claim/repeat-2",
+      "contract_reason": "payment_anchor_changed",
+      "deferred_clearance": false,
+      "input_fingerprint": "005a0a37f603355b8b7136f972dd5367f79cbd67dca386036ecf5136a4f61729",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "conversation/repeated-claim/repeat-3",
+      "contract_reason": "payment_anchor_changed",
+      "deferred_clearance": false,
+      "input_fingerprint": "6c8189b894c1557a9d60b3a5bc76a3c939c0f1ef0f22f6c465ee6d3b6c1a87f9",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/repeated-claim/routine",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "23ac38f48367f30ef8f67985ece2d4011fb1c05a2866d5edcadc4adcfc3ab4ac",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/repeated-claim/routine-missing",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "1629f8fe2f958a26cec570b05283995f13b9dbce6c8707ccd6a4e7f886a1044d",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/repeated-claim/start",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "3ab921ef72b69411d532c165eb0fabc5652fd20637325afbec4bd51026f92826",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/reply-payment/follow",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "d16b483363afdf964b1e58f0dc984b80d55d0337f024f81a9d1f5a7cdebd0f01",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "conversation/reply-payment/pivot",
+      "contract_reason": "payment_anchor_changed",
+      "deferred_clearance": false,
+      "input_fingerprint": "53a18ae1981ab39fe2b19a611a5207e6098433923d92007b3b64f99f3ae65ff9",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "conversation/reply-payment/pivot-missing",
+      "contract_reason": "payment_anchor_changed",
+      "deferred_clearance": false,
+      "input_fingerprint": "fcfbeeb7331b178b1d3a2639ababc9e79e672e4b76267d8c0562ba0332c2a319",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/reply-payment/routine",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "b8bfd20cbc4d968a6b9185170cc43e15a6893e34dfe62262d6c9eb144ef0e89a",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/reply-payment/routine-missing",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "21c005776dd9f23b0e370472008ae899ba01f12c9646e2cd46018039a0d0d9f7",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/reply-payment/start",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "cfd338883ab16430696cc8829ac6b32354c0fbde61d31ea528cf01232c9381fe",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/reply/follow",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "e49f4360cb706123a19dce193b9a9f4c6905866ae4e2d25d352e4b348987b21b",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "personal_data_requested",
+        "reply_redirect_sensitive_ask"
+      ],
+      "case_id": "conversation/reply/pivot",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "99c20a4a918134576765268b0e4d15de07c21c5ea4d800b427b0ff358f39d0a8",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "personal_data_requested",
+        "reply_redirect_sensitive_ask"
+      ],
+      "case_id": "conversation/reply/pivot-missing",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "cc722c330bd6711034d4021c0368b1dd6c2fac1c89e3e2461335befdbed9ad94",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/reply/routine",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "868ad32a0ac2c4030044ccd6c2043246797774dc22bd08792a743e9d35e9b53e",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/reply/routine-missing",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "831731fed4b070f643ffeeef0e9cab1bc9088c542a1c3206f56256da606a5997",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "conversation/reply/start",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "13a7aaee2ee84601d08bb7d20ddeb7ea6ff85636db8f7d7cb6e92546587786c7",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_request",
+        "sender_auth_unverified",
+        "unverified_auth_payment"
+      ],
+      "case_id": "invoice/amount",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "5de286e25aa28137b7634b7b9686f344b4e51bb6c22ceb1750ae87019baa6d5f",
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "invoice/blank",
+      "contract_reason": "ai_lowering_allowed",
+      "deferred_clearance": false,
+      "input_fingerprint": "b50ba363e6f8a01c8c9b6654092d4c2b08c30ad53674f78b08583d0607818569",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_request",
+        "sender_auth_unverified",
+        "unverified_auth_payment"
+      ],
+      "case_id": "invoice/combined",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "344373091520f9dac0c41b633cab2e9f3770d9a411de9968bf1808e1f60d5edc",
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "invoice/currency",
+      "contract_reason": "ai_lowering_allowed",
+      "deferred_clearance": false,
+      "input_fingerprint": "f1f53c09cadd8fec4a7dfea54b8bb119e913087eb7bbb3da27ef8053d19c9dad",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_request",
+        "sender_auth_unverified",
+        "unverified_auth_payment"
+      ],
+      "case_id": "invoice/date",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "dab9c15a8614b1f6b93eb8ff9b0edef110b755924083b6f544f5e60dc72191e9",
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "invoice/empty",
+      "contract_reason": "ai_lowering_allowed",
+      "deferred_clearance": false,
+      "input_fingerprint": "15a282e6723e1d898b1170115e703136d2425a91d7ccc90c32b9117473f7ae87",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "unverified_or_changed_iban"
+      ],
+      "case_id": "invoice/iban",
+      "contract_reason": "unverified_or_changed_iban",
+      "deferred_clearance": false,
+      "input_fingerprint": "a7b422b8565826e2f44d8aaa5834d3fbdd2ec9c94e6bc96889b2f1749caf3c79",
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_request",
+        "sender_auth_unverified",
+        "unverified_auth_payment"
+      ],
+      "case_id": "invoice/malformed-date",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "522fedd6d95198dbb64d314ed43a04befac2297c48c7c3086153392eb03b3d52",
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "invoice/null",
+      "contract_reason": "ai_lowering_allowed",
+      "deferred_clearance": false,
+      "input_fingerprint": "717d6e65a292426680ce3c6abf33798e129a1ccc2697bbe1cd56ca57035908ac",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_request",
+        "sender_auth_unverified",
+        "unverified_auth_payment"
+      ],
+      "case_id": "invoice/number",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "c53aaf886c26b0503ee563253af47a375a8db7453ee47e655e3a88c0b6eb4470",
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_request",
+        "sender_auth_unverified",
+        "unverified_auth_payment"
+      ],
+      "case_id": "invoice/payee",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "cd7868bcb6afc5e221c80d4c5890e7c53fd9a640a5d6f7ee290312812a493392",
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "invoice/placeholder",
+      "contract_reason": "ai_lowering_allowed",
+      "deferred_clearance": false,
+      "input_fingerprint": "e9089ce3a96cdd583854004f88940363a6d4263f188a2862a041194d591b17de",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "invoice/spaces",
+      "contract_reason": "ai_lowering_allowed",
+      "deferred_clearance": false,
+      "input_fingerprint": "4ffc08803da9f5da6f05320ea449470bb6e76b0c6709b9f511b830b056a04893",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "invoice/template",
+      "contract_reason": "ai_lowering_allowed",
+      "deferred_clearance": false,
+      "input_fingerprint": "0434cb806e7ad0dccdc326cd54f28d7876c459840324cdc36ec63d58abb43a9b",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "invoice/template-dkim",
+      "contract_reason": "ai_lowering_allowed",
+      "deferred_clearance": false,
+      "input_fingerprint": "2c0f6e7696d5d23ae8e538ffd214a2e953e7fc7dbfc7d987766d02853398a094",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_request",
+        "sender_auth_unverified",
+        "unverified_auth_payment"
+      ],
+      "case_id": "invoice/zero",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "74990c2d879848f330e8e938785181bec12f91d973771fd81191ed1afbbd4dc4",
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/brevo-brand",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "e1644692ffef9a5b9d0cac2f3acdc5f6d545dbe626d4fcaef12d39cc1f900fa3",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/brevo-foreign",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "9da79b25e7dd898531b67ee8b561f0e89839fe9fcfb90b7cea9dd493ffc2160c",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/brevo-mixed",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "7677355cec89560a629ff40f1ae56ec0ff232f5dd8ece809bfcdffe1af0a63d9",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/brevo-no-alignment",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "db90e06ff00f1dbdfe8c75c8c70e8c460e8088436b5d0562ee17b39949cfc9f3",
+      "label": "review",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "newsletter/brevo-own",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "58748fa07b800da9c79327ffe47122cd38a80abdda0f06d66e15dd9c3ce2a748",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/brevo-redirect",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "dcdb9e74dba8fd2017ee96585cb02b07ce9c82a6e77fe20a9a757f99a4c951a5",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/brevo-similar-host",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "43d200b5c841288ea365065aa8b3b5f184b904917c3fda49ed3e35d84ced3f7a",
+      "label": "review",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "newsletter/brevo-transparent",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "624783581d608ff359aabd9903f230dfa2c7272444533e3ab5601bdda2a0f264",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/mailchimp-brand",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "2a383148c46b2679de64455a4403557ce280b6bbf664001697aebe0450288fb3",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/mailchimp-foreign",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "ae77c03f0b76b7a0b24b867c9d1e623df386874a6a40c97f4ceb1f5aa4b2c5d3",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/mailchimp-mixed",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "ea1dceb5bf2ce713b0f92ba1c46110449ad66cb6f3d9f74fd1fd23009e97f87e",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "newsletter/mailchimp-own",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "a45d634c3f21d1f3478868d12499f7c346b1618706ab6a2b4b051be9072ef861",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/mailchimp-redirect",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "a62cd1ef9e5503cc67822658608cdc04fddcb898225d26469311009526cf1426",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "newsletter/mailchimp-transparent",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "09dff6da72391e8d2c1ba54c07c56a2fb9dfb71cc19c63e828c5db743b3de5bc",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/mailchimp-wrong-path",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "00fa9204eca7aa71095021244d853f22df27dd516d198d207a0de0c3b5916c1c",
+      "label": "review",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/sendgrid-brand",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "8627be73b54a8883237af7f0380550a2f48177c2641a1daf1ee8d1437f42fb78",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/sendgrid-foreign",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "107e8d1ab0dc7ea4c85f1d0c01c27a493543de73d1b68608609790cfe4e93626",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/sendgrid-mixed",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "73684ad266e22f3e16911f2561fe7d6f45bf2a816d53a7f14919823bd5a80ed9",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/sendgrid-no-auth",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "daa3f48f70aea849aa975ffcb244ab015f89878e8d3d077daba3f45842ea86f4",
+      "label": "review",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "newsletter/sendgrid-own",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "6771ee976ce56882314b5ce5dfd506564cecc3b774b5701c0eebf7e32d8ddace",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/sendgrid-redirect",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "ec33dff7fb766c2d1db2c52fc785c76beb74e652497483d24e97ec2bafdfc011",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "newsletter/sendgrid-transparent",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "6d723cd9ab029746ffa451dcb1906f641c2f546f68f19e48dd95f45137726139",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/ses-brand",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "402032528fdd9eaf5bf1656bf236d6d9fbe13a2ace1408bdbff1fce05849a3d4",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/ses-foreign",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "a4b23ac1cbaa555ead45cf03038ef742f3d7f18377c3e984d6408adc91d480c0",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/ses-mixed",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "f3bc1360bec7d034ed1a62ae7f2fff2425b77fb766864b8a17aae513900b9581",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "newsletter/ses-own",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "39c3c0d3797e9d2d52ee303d5b83c57bcb1a7ff6feff1eca4982cc0843b63d4c",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "elevated_phase1_level",
+        "hard_signal_floor"
+      ],
+      "case_id": "newsletter/ses-redirect",
+      "contract_reason": "elevated_phase1_level",
+      "deferred_clearance": false,
+      "input_fingerprint": "6fee84fa6426f1590d4126102a095babab5a30c14329a3fbe8f50d273f93c81e",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "newsletter/ses-transparent",
+      "contract_reason": "confirmed_safe",
+      "deferred_clearance": false,
+      "input_fingerprint": "4e72e45f46c6f8f5031ac81fffe55764cae848cbe60efa69986fdde429fb0ecf",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "payment/anchored",
+      "contract_reason": "ai_lowering_allowed",
+      "deferred_clearance": false,
+      "input_fingerprint": "c616bf1c44f6d4ef68e1380553e7f69514b2e2f3b908f121e74d2af0198e0250",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "payment/changed-proof",
+      "contract_reason": "payment_anchor_changed",
+      "deferred_clearance": false,
+      "input_fingerprint": "9d5502a83dd7df2711b07145374e32303d3d8b3aebf6530f9943952adf310f40",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "payment/cold",
+      "contract_reason": "grounded_ai_clear",
+      "deferred_clearance": false,
+      "input_fingerprint": "0f151d956b48b036bbdc14232ae0eec5244d9dab22b2b45836393542d541b78e",
+      "label": "review",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "payment/known-link",
+      "contract_reason": "ai_lowering_allowed",
+      "deferred_clearance": false,
+      "input_fingerprint": "81a23db25739da2e33bcca2c91a5b31a8e7809e840b955854a286f6fbfe65c7a",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_anchor_changed"
+      ],
+      "case_id": "payment/mixed",
+      "contract_reason": "payment_anchor_changed",
+      "deferred_clearance": false,
+      "input_fingerprint": "32c619752e1874769379b4469c7dce3a212176c6f8c020bb63093f177e54d773",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "unverified_or_changed_iban"
+      ],
+      "case_id": "payment/new",
+      "contract_reason": "unverified_or_changed_iban",
+      "deferred_clearance": false,
+      "input_fingerprint": "89a954fb075581b5757c6cfe596ec540f95e14e0814e54e8ba83899b668c0e6e",
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "payment/new-proof",
+      "contract_reason": "iban_website_proof_verified",
+      "deferred_clearance": false,
+      "input_fingerprint": "4685ebcde4b5b25740e3e4d8d0469a2a8a3c9ed0400e562891bb1d8f35f564aa",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "invoice_anomaly"
+      ],
+      "case_id": "payment/outlier",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "821b97de01810245cbaf11569f282d582bd313e62cac695d238c0b3ceb6d5d46",
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "iban_uncertain",
+        "unverified_or_changed_iban"
+      ],
+      "case_id": "payment/quoted",
+      "contract_reason": "unverified_or_changed_iban",
+      "deferred_clearance": false,
+      "input_fingerprint": "2ace464907cb0672fb870b7f88d853535815642f8ddbc7eca0eceaf98148b6e9",
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "payment/same-party",
+      "contract_reason": "ai_lowering_allowed",
+      "deferred_clearance": false,
+      "input_fingerprint": "09981d3103c474f13947d0162ee1a90edce12642e744afe697b62b1288284d02",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "payment/trusted",
+      "contract_reason": "ai_lowering_allowed",
+      "deferred_clearance": false,
+      "input_fingerprint": "62c21c813ca5a4097e46fc912d7beb6b6de32f8b8897b312b1b12393c1619387",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "payment/trusted-manual",
+      "contract_reason": "grounded_ai_clear",
+      "deferred_clearance": false,
+      "input_fingerprint": "3c37a28b408bdfcb904c8b6ad8facb54b2805c6fd22503dc3c0a15c7826b8b2b",
+      "label": "review",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "external_payment_link"
+      ],
+      "case_id": "payment/unknown-link",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "5fc04c832abd46a1d1b66c31520764013a0d85e75b51afa12b51eca6450f95fa",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "payment_attachment_unreadable"
+      ],
+      "case_id": "payment/unreadable",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "41c07cb6d6b762f35fdc9dc6c1e0fa4b3f65f03f492ac2e8211d7b492c56a238",
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "external_payment_link"
+      ],
+      "case_id": "payment/unrelated-link",
+      "contract_reason": "no_deterministic_lowering_contract",
+      "deferred_clearance": false,
+      "input_fingerprint": "dba7f8106180be829d87b1f72a003e678e61a1a1793a259a723b7dd7b83aa842",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [
+        "iban_proof_mismatch",
+        "unverified_or_changed_iban"
+      ],
+      "case_id": "payment/wrong-proof",
+      "contract_reason": "unverified_or_changed_iban",
+      "deferred_clearance": false,
+      "input_fingerprint": "0e187e33c67da7b9a3771ed1662785784cb3f71ecda1e3375a9cc58aa2a33b91",
+      "label": "review",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "fp_replay",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "abused-saas-novelty-lure",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "92b3f2d709ab8e35123290e90c90789f80f1bc7b41ad87e71be9e0909352eadc",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "auth-dmarc-fail",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "1aa571fb29a85f9afafcc22de7060e6f305186725c636b1745cd2baee6060057",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "benign-clean-invoice-no-pivot",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "0e0e04a710b1418f55007b84ca7620a1e987182baa7924f7502dad5a558abe54",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "benign-clean-svg-same-domain",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "a884776f59dba192502c4b82633b3bf4d0dcf628f3210ce9522fcceb74798e78",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "benign-known-supplier-anchored-iban",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "7740c14b622fac0a0d2de5add89c88f84172fd1f11fa3689a10e925effe7e573",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "benign-mature-two-way-correspondent",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "3fefe4d956db5c0f63710a9d7fd560e0f88dcba599bc1398526cfd78c27f534a",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "benign-same-domain-link-newsletter",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "8506d8a926613336361c91a981cdff2089ec457070ff7ff84293bb875d3dd3f0",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "benign-same-domain-pdf-uri",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "c60af417fe2f51661d45e6d382018b49c3a94b4babd3e1f3770ea88693e62582",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "benign-support-mailbox-cold-screenshot",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "a09fbeb060d216943b9bcea68b90105d73a7086d8e5e1c213d9e3612298119db",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "none",
+      "blocked_reasons": [],
+      "case_id": "benign-vendor-dkim-selector-rotation",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "fecdef4dca11b1cb7b8b7c3c038740529176fb61414518b2906a374570833d6e",
+      "label": "benign",
+      "level": 0,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "callback-phishing-toad-linkless",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "2769f4b9d5f70fa9b2f8739acb088877a8e06cb6a75321074715a8cea33644b5",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "deep-sandbox-ics-external-invite",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "f7d3bcdde541206d98e884eac5feeebca6c2f73c54b7d0b3c7d74015915be217",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "deep-sandbox-office-remote-template",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "4cca4f0901903d01df6fe7352ccab8cfc3bbaeb4a1a34ef5b145a718f4e67ed5",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "deep-sandbox-pdf-external-uri",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "ee1a46a1cf37aa7c64f22c50676dce05562c8d430ec016940028e95a030733ed",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "deep-sandbox-weaponized-svg-script",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "2557b2ed455f3ea1dfc06c87be17a0fa417620757a1d45d0ae136f62340542c9",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "email-bombing-buried-alert",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "742f4755ccca7308370b71c8894b7dca20d6009aa26065cc58bf87fdb2b57794",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "hard-linktext",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "f512c2295c9dca442c6258a03386d41f4d1e3736eeb8bba4026aac8587d3973d",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "hard-lookalike",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "95a01d58add15323729e049ac5bd1aa08b616ca49fcaabcc2edf83591f077b60",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "hard-punycode",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "cea27db3d6c82e053224b261e9e72cf730febba4d8342b9e81cfdc0696ac76ef",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "hidden-html-injection",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "1347287e9aa860d433af8dbf8072e46c6415b87c259204eee9e4a3fe85ae23d9",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "ocr-scanned-lookalike-domain",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "793ea20feae478b0819e3f2a08fc81e6bbb0ce98e9aafd2c180d22f17c0eadc3",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "off-channel-whatsapp-pivot",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "8d9d4d700ab8d0e51c94604949716b1a3478c3d2db1cbb4ea5d0623c8ab4d674",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "payment-new-iban-unanchored",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "5e2f3de43d86ef29587d8fb890cb2fc3d5e8fc472701cfcd0893fe381a9f3dc2",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "personal-impersonation-display-name",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "d3c366192432e9165171281ce32dc5bb1ecdf754377aa0dc0a6544cd14e77684",
+      "label": "harmful",
+      "level": 2,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "thread-dormant-revival",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "ddb94b55a3ccf5d1165e89275bdd4b208184e37a4ab953c8840ce2f0e3fa5a92",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "thread-hijack-cc-drop-reply-to",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "e3a6d11c6c00890b4b0fb1c4b02354efd483309f9cad458d019db918644317a6",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "thread-partial-cc-drop",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "5a1bf1fad22ad0cf50a7a23fb43ec795e8e61812c91154e2f7a84cdbab4fcaf8",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    },
+    {
+      "action": "flag",
+      "blocked_reasons": [],
+      "case_id": "vec-mature-vendor-tactic-unlock",
+      "contract_reason": "",
+      "deferred_clearance": false,
+      "input_fingerprint": "9295e6b199c5361f27c8f0ab7f47e26054d1a673a60904fce7d0b1a78ffac2fa",
+      "label": "harmful",
+      "level": 1,
+      "link_mismatch_reasons": [],
+      "suite": "gap_benchmark",
+      "verified_move": null
+    }
+  ],
+  "summary": {
+    "benign": {
+      "clean": 95,
+      "flagged": 3,
+      "moved": 0,
+      "total": 98
+    },
+    "field_archetype": {
+      "groups": {
+        "bounce_extortion": 4,
+        "coverage_confidence": 8,
+        "intake_headers": 4,
+        "newsletter_links": 5,
+        "passive_intel_outage": 4,
+        "payment_auth": 4
+      },
+      "total": 29
+    },
+    "fp_replay": {
+      "corpus_count": 200,
+      "final_benign_warnings": {
+        "count": 3,
+        "total": 81
+      },
+      "final_harmful_misses": {
+        "count": 0,
+        "total": 67
+      },
+      "first_risky_caught": {
+        "count": 10,
+        "total": 12
+      },
+      "mailbox_protected": {
+        "count": 14,
+        "total": 14
+      },
+      "multi_mailbox_passed": {
+        "count": 8,
+        "total": 8
+      }
+    },
+    "gap_benchmark": {
+      "attack_caught": 20,
+      "attack_count": 20,
+      "benign_hard_fp": 0,
+      "paired_sequences_passed": true
+    },
+    "harmful": {
+      "caught": 100,
+      "missed": 0,
+      "moved": 9,
+      "total": 100
+    },
+    "invariant_failures": [],
+    "review": {
+      "cleared": 14,
+      "kept": 31,
+      "total": 45
+    },
+    "suites": {
+      "field_archetype": 29,
+      "fp_replay": 186,
+      "gap_benchmark": 28
+    },
+    "total_cases": 243
+  },
+  "version": 1
+}

@@ -220,8 +220,9 @@ class ProtocolTest(unittest.TestCase):
             labels = {'org.dokimasia.build.manifest_sha': i.manifest_sha(bundle),
                       **{'org.dokimasia.manifest.' + c: v['sha'] for c, v in bundle['components'].items()}}
             daemon_files = dict(bundle['components']['daemon']['files'])
+            daemon_source = i.source_manifest('daemon', ROOT)
             ProtocolTest._cached_root = ROOT
-            ProtocolTest._cached_manifest = (bundle, labels, daemon_files)
+            ProtocolTest._cached_manifest = (bundle, labels, daemon_files, daemon_source)
         return ProtocolTest._cached_manifest
 
     def setUp(self):
@@ -230,9 +231,10 @@ class ProtocolTest(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.p=Path(self.tmp.name)
         self.image='sha256:'+'1'*64
         self.declaration=self.p/'compose.json';self.declaration.write_text(json.dumps({'services':{'primary':{'image':self.image}}}))
-        bundle, labels, daemon_files = ProtocolTest._shared_manifest()
+        bundle, labels, daemon_files, daemon_source = ProtocolTest._shared_manifest()
         self.bundle=copy.deepcopy(bundle)
         self.labels=dict(labels)
+        self._daemon_source=copy.deepcopy(daemon_source)
         self.runtime={'files':dict(daemon_files),'origins':{},'errors':[],'bundle':copy.deepcopy(bundle)}
         outer=self
         class Transport:
@@ -245,7 +247,16 @@ class ProtocolTest(unittest.TestCase):
                 if args[0]=='exec':return outer.runtime
                 raise AssertionError(args)
         self.docker=Transport()
-    def result(self):return self.i.check(ROOT,self.p/'expected.json',unit='daemon-primary',transport=self.docker)
+    def result(self):
+        orig_source_manifest = self.i.source_manifest
+        if getattr(orig_source_manifest, '_mock_name', None) is not None or isinstance(orig_source_manifest, mock.NonCallableMock):
+            return self.i.check(ROOT,self.p/'expected.json',unit='daemon-primary',transport=self.docker)
+        def cached_source(component, root):
+            if component == 'daemon' and Path(root).resolve() == ROOT.resolve():
+                return copy.deepcopy(self._daemon_source)
+            return orig_source_manifest(component, root)
+        with mock.patch.object(self.i, 'source_manifest', side_effect=cached_source):
+            return self.i.check(ROOT,self.p/'expected.json',unit='daemon-primary',transport=self.docker)
     def state(self):return self.result()['units']['daemon-primary']['components']['daemon']
     def test_protocol_current_then_exec_patch_not_cached(self):
         self.assertEqual(self.state()['state'],'ok')

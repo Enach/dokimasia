@@ -375,22 +375,22 @@ class Mailbox:
             return False
 
     # --- RFC 6154 SPECIAL-USE folder discovery & helpers -----------------
-    def list_folders(self, *, refresh: bool = False) -> tuple[tuple[frozenset[str], str], ...]:
-        """Return cached ``((flags_frozenset, wire_name), ...)`` for selectable IMAP folders.
+    def list_all_folders(self, *, refresh: bool = False) -> tuple[tuple[frozenset[str], str], ...]:
+        """Return cached ``((flags_frozenset, wire_name), ...)`` for all LIST rows including ``\\Noselect``.
 
         Preserves exact raw IMAP wire names (including modified UTF-7 and localized Gmail/Google Mail
-        names), parses both plain rows and IMAP literal tuples, and skips ``\\Noselect`` entries.
+        names) and parses both plain rows and IMAP literal tuples.
         """
         conn = getattr(self, "conn", None)
         if conn is None or not callable(getattr(conn, "list", None)):
             return ()
-        cache = getattr(self, "_listed_folders_cache", None)
+        cache = getattr(self, "_all_listed_folders_cache", None)
         if not refresh and isinstance(cache, tuple) and len(cache) == 2 and cache[0] is conn:
             return cache[1]
         try:
             typ, rows = conn.list()
         except Exception as exc:
-            log.debug("IMAP LIST failed: %s", exc)
+            log.debug("IMAP LIST failed: %s", type(exc).__name__)
             return ()
         if typ != "OK" or not rows:
             return ()
@@ -429,16 +429,63 @@ class Mailbox:
                 continue
 
             flags = frozenset(tok.strip().lower() for tok in flags_str.split() if tok.strip())
-            if r"\noselect" in flags:
-                continue
             name = _unquote_wire_mailbox(raw_name, is_literal=is_literal)
             if not name:
                 continue
             parsed.append((flags, name))
 
         result = tuple(parsed)
+        self._all_listed_folders_cache = (conn, result)
+        return result
+
+    def list_folders(self, *, refresh: bool = False) -> tuple[tuple[frozenset[str], str], ...]:
+        """Return cached ``((flags_frozenset, wire_name), ...)`` for selectable IMAP folders.
+
+        Skips ``\\Noselect`` and ``\\NonExistent`` entries; call `list_all_folders()` when full
+        LIST metadata (including nonselectable containers) is needed.
+        """
+        conn = getattr(self, "conn", None)
+        if conn is None:
+            return ()
+        cache = getattr(self, "_listed_folders_cache", None)
+        if not refresh and isinstance(cache, tuple) and len(cache) == 2 and cache[0] is conn:
+            return cache[1]
+        all_rows = self.list_all_folders(refresh=refresh)
+        result = tuple(
+            (flags, name)
+            for flags, name in all_rows
+            if r"\noselect" not in flags and r"\nonexistent" not in flags
+        )
         self._listed_folders_cache = (conn, result)
         return result
+
+    def folder_status(self, folder: str) -> dict[str, int] | None:
+        """Read-only IMAP ``STATUS <folder> (MESSAGES UIDNEXT UIDVALIDITY)`` without changing selection or \\Seen."""
+        conn = getattr(self, "conn", None)
+        clean = str(folder or "")
+        if conn is None or not clean or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+            return None
+        try:
+            typ, data = conn.status(_quote_mailbox(clean), "(MESSAGES UIDNEXT UIDVALIDITY)")
+        except Exception:
+            return None
+        if typ != "OK" or not data:
+            return None
+        joined = b" ".join(
+            entry if isinstance(entry, bytes) else str(entry).encode("ascii", "ignore")
+            for entry in data
+            if entry is not None
+        ).decode("ascii", "ignore")
+        m_attrs = re.search(r"\(([^()]*)\)\s*$", joined)
+        attrs = m_attrs.group(1) if m_attrs else ""
+        if not attrs:
+            return None
+        out: dict[str, int] = {}
+        for key in ("MESSAGES", "UIDNEXT", "UIDVALIDITY"):
+            m = re.search(rf"\b{key}\s+(\d+)\b", attrs, re.IGNORECASE)
+            if m:
+                out[key.lower()] = int(m.group(1))
+        return out if out else None
 
     def discover_special_use(self, *, refresh: bool = False) -> dict[str, str]:
         """Map lowercase RFC 6154 flags (e.g. ``\\sent``, ``\\all``, ``\\junk``) to wire names."""
@@ -463,7 +510,7 @@ class Mailbox:
         return mapping
 
     def is_special_use(self, folder: str, flag: str) -> bool:
-        """True if `folder` advertises RFC 6154 `flag` (e.g. ``\\trash``, ``\\junk``, ``\\all``)."""
+        """True if `folder` advertises RFC 6154 `flag` (e.g. ``\\trash``, ``\\junk``, ``\\noselect``)."""
         clean = (folder or "").strip().strip('"').strip().lower()
         want = (flag or "").strip().lower()
         if not clean or not want:
@@ -471,7 +518,8 @@ class Mailbox:
         want_alts = {want}
         if want == r"\all":
             want_alts.add(r"\allmail")
-        for flags, name in self.list_folders():
+        rows = self.list_all_folders() if want in (r"\noselect", r"\nonexistent") else self.list_folders()
+        for flags, name in rows:
             if name.strip().lower() == clean and (flags & want_alts):
                 return True
         return False
@@ -557,6 +605,7 @@ class Mailbox:
             log.info("created IMAP folder %s", folder)
             self._subscribe_quiet(folder, quoted)
             self._listed_folders_cache = None
+            self._all_listed_folders_cache = None
             self._special_use_cache = None
             return True
         text = b" ".join(d if isinstance(d, bytes) else str(d).encode() for d in (data or []))
@@ -787,24 +836,33 @@ class Mailbox:
         return typ == "OK"
 
     # --- Gmail labels (X-GM-EXT-1) --------------------------------------
-    def current_gmail_labels(self, uid: int) -> list[str]:
-        r"""Read Gmail labels via `UID FETCH (X-GM-LABELS)` — metadata only, never sets `\Seen`."""
+    def current_gmail_labels_checked(self, uid: int) -> tuple[bool, list[str]]:
+        r"""Read Gmail labels via `UID FETCH (X-GM-LABELS)` returning `(verified_ok, labels)`.
+
+        Metadata-only, never sets `\Seen`. Returns `(False, [])` when `X-GM-EXT-1` is unsupported
+        or the FETCH fails, so callers enforcing label exclusions can fail closed.
+        """
         if not getattr(self, "supports_gmail_labels", False) or self.conn is None:
-            return []
+            return False, []
         try:
             typ, data = self.conn.uid("FETCH", str(int(uid)), "(X-GM-LABELS)")
         except Exception as exc:
-            log.debug("uid=%s X-GM-LABELS fetch failed: %s", uid, exc)
-            return []
+            log.debug("uid=%s X-GM-LABELS fetch failed: %s", uid, type(exc).__name__)
+            return False, []
         if typ != "OK" or not data:
-            return []
+            return False, []
         for item in data:
             raw = item[0] if isinstance(item, tuple) and item else item
             if isinstance(raw, str):
                 raw = raw.encode("ascii", "ignore")
             if isinstance(raw, bytes) and b"X-GM-LABELS" in raw:
-                return _parse_gmail_labels(raw)
-        return []
+                return True, _parse_gmail_labels(raw)
+        return False, []
+
+    def current_gmail_labels(self, uid: int) -> list[str]:
+        r"""Read Gmail labels via `UID FETCH (X-GM-LABELS)` — metadata only, never sets `\Seen`."""
+        ok, labels = self.current_gmail_labels_checked(uid)
+        return labels if ok else []
 
     def _store_gmail_labels(self, uid: int, op: str, labels) -> bool:
         wanted = [str(lbl) for lbl in (labels or ()) if str(lbl or "").strip()]

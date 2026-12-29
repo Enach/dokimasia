@@ -145,3 +145,31 @@ class BuildStoreTest(unittest.TestCase):
         with mock.patch.object(main.baseline_mod, "resolve_role_dsn", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "PostgreSQL DSN is required"):
                 main.build_store(cfg)
+
+    def test_folders_context_config_defaults_and_validation(self):
+        cfg_default = self._cfg()
+        self.assertEqual(cfg_default.folders.context_extra, ())
+        self.assertEqual(cfg_default.folders.context_exclude, ())
+        self.assertTrue(cfg_default.folders.auto_discover_context_folders)
+
+        cfg_ok = self._cfg(
+            '\n[folders]\n'
+            'context_extra = ["Bank", "Work/Invoices", "Bank"]\n'
+            'context_exclude = ["Personal/Medical", "Newsletters", "Personal/Medical"]\n'
+            'auto_discover_context_folders = false\n'
+        )
+        self.assertEqual(cfg_ok.folders.context_extra, ("Bank", "Work/Invoices"))
+        self.assertEqual(cfg_ok.folders.context_exclude, ("Personal/Medical", "Newsletters"))
+        self.assertFalse(cfg_ok.folders.auto_discover_context_folders)
+
+        for bad_toml in (
+            '\n[folders]\ncontext_extra = "Bank"\n',
+            '\n[folders]\ncontext_extra = [""]\n',
+            '\n[folders]\ncontext_extra = ["Bad\\r\\nFolder"]\n',
+            '\n[folders]\ncontext_exclude = [123]\n',
+            '\n[folders]\nauto_discover_context_folders = "yes"\n',
+        ):
+            with self.subTest(bad_toml=bad_toml):
+                with self.assertRaises(ValueError):
+                    self._cfg(bad_toml)
+
