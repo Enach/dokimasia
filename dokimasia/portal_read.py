@@ -1095,9 +1095,54 @@ def statistics_overview(conn, labels) -> dict:
         out['signals_all_30d'] = sig_all_30d
 
         # 3. Public feeds & tactic memory counts
-        out['feeds'] = [dict(r) for r in (_safe_query(
-            cur, 'SELECT feed, status, item_count, synced_at FROM public_feed_sync ORDER BY feed',
-        ) or ())]
+        from . import instance as _instance, public_intel as _public_intel
+        feeds_enabled = (
+            bool(_instance.current_instance().features.public_intel_feeds)
+            if _instance.has_explicit_instance() else True
+        )
+        feed_rows: list[dict] = []
+        try:
+            cur.execute('SAVEPOINT portal_feeds')
+            health = _public_intel.inspect_feed_health(cur, enabled=feeds_enabled)
+            cur.execute('RELEASE SAVEPOINT portal_feeds')
+            for fname in _public_intel.THREAT_FEEDS:
+                info = health[fname]
+                feed_rows.append({
+                    'feed': fname,
+                    'status': info['status'],
+                    'state': info['state'],
+                    'usable': bool(info['usable']),
+                    'item_count': int(info['item_count']),
+                    'synced_at': info['synced_at'],
+                    'age_seconds': info['age_seconds'],
+                    'ttl_seconds': info['ttl_seconds'],
+                    'detail': info['detail'],
+                })
+        except Exception:
+            try:
+                cur.execute('ROLLBACK TO SAVEPOINT portal_feeds')
+                cur.execute('RELEASE SAVEPOINT portal_feeds')
+            except Exception:
+                pass
+            for r in (_safe_query(
+                cur,
+                "SELECT feed, status, item_count, synced_at FROM public_feed_sync WHERE feed <> 'public_tactics' ORDER BY feed",
+            ) or ()):
+                feed_rows.append(dict(r))
+        # Retain public_tactics row separately without applying threat-feed expiry.
+        for r in (_safe_query(
+            cur,
+            "SELECT feed, status, item_count, synced_at FROM public_feed_sync WHERE feed = 'public_tactics'",
+        ) or ()):
+            row_d = dict(r)
+            if row_d.get('status') == 'ok':
+                row_d['state'] = 'fresh'
+            elif int(row_d.get('item_count') or 0) <= 0:
+                row_d['state'] = 'never_synced'
+            else:
+                row_d['state'] = 'failing_usable'
+            feed_rows.append(row_d)
+        out['feeds'] = feed_rows
         pm = _safe_query(cur, 'SELECT count(*)::int AS n FROM portal_tactic_memory WHERE mailbox = ANY(%s)', (scope,))
         pubm = _safe_query(cur, 'SELECT count(*)::int AS n FROM public_tactic_memory WHERE active')
         out['memory'] = {
