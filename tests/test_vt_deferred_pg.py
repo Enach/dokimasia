@@ -879,6 +879,21 @@ class VtDeferredPgTests(DecisionFixture, unittest.TestCase):
                     "floor": "safe",
                     "hard": False,
                     "vt_deferred_pending": False,
+                    "thread_turn_snapshot": {
+                        "message_id": mid,
+                        "refs": [],
+                        "subject_key_text": f"batch {uid}",
+                        "from_addr": f"user{idx}@legit.example",
+                        "reply_to_domain": "",
+                        "cc_addrs": [],
+                        "asks_for": {},
+                        "initiated_by": "external",
+                        "has_external_links": True,
+                        "has_attachments": False,
+                        "origin_pretext_flags": [],
+                        "dmarc": "pass",
+                        "participant_shift": False,
+                    },
                     "deferred_learning": {
                         "message_id": mid,
                         "from_addr": f"user{idx}@legit.example",
@@ -906,8 +921,9 @@ class VtDeferredPgTests(DecisionFixture, unittest.TestCase):
         n1 = virustotal._release_clean_deferred_vt_deliveries(self.store_a, self.mailbox_a, limit=20)
         n2 = virustotal._release_clean_deferred_vt_deliveries(self.store_a, self.mailbox_a, limit=20)
         n3 = virustotal._release_clean_deferred_vt_deliveries(self.store_a, self.mailbox_a, limit=20)
-        self.assertEqual(n1, 20)
-        self.assertEqual(n2, 2)
+        # Each of the 22 deliveries releases both thread_turn_snapshot + deferred_learning (20*2=40, then 2*2=4, then 0).
+        self.assertEqual(n1, 40)
+        self.assertEqual(n2, 4)
         self.assertEqual(n3, 0)
 
         # 2. Expired deferred lookup clears vt_deferred_pending on mail (does not wedge forever).

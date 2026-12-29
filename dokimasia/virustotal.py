@@ -1579,6 +1579,7 @@ def _release_clean_deferred_vt_deliveries(
                       AND q.finished_at >= now() - interval '24 hours'
                       AND m.decision_evidence IS NOT NULL
                       AND left(ltrim(m.decision_evidence::text), 1) = '{'
+                      AND COALESCE((m.decision_evidence::jsonb->>'hard')::boolean, false) = false
                       AND (
                           (
                               (m.decision_evidence::jsonb ? 'deferred_learning')
@@ -1587,7 +1588,7 @@ def _release_clean_deferred_vt_deliveries(
                           )
                           OR (
                               (m.decision_evidence::jsonb ? 'thread_turn_snapshot')
-                              AND COALESCE((m.decision_evidence::jsonb->>'thread_turn_committed')::boolean, false) = false
+                              AND COALESCE((m.decision_evidence::jsonb->>'deferred_thread_turn_committed')::boolean, false) = false
                               AND COALESCE((m.decision_evidence::jsonb->>'deferred_learning_vetoed')::boolean, false) = false
                           )
                           OR COALESCE((m.decision_evidence::jsonb->>'vt_checked_pending')::boolean, false) = true
