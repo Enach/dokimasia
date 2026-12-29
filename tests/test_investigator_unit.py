@@ -2748,6 +2748,191 @@ class IbanVerifyPromptNudgeTests(unittest.TestCase):
         self.assertEqual(contract["outcome"], "keep_human")
         self.assertIn("iban_uncertain", contract["blocked_reasons"])
 
+    def test_pr2_fetch_raw_peek_readonly_digest_verification_and_archive_extras(self):
+        from hashlib import sha256
+        from dokimasia import investigator_worker
+
+        mid = "<moved-pr2@example.org>"
+        genuine = (
+            b"From: Shipper <notify@evershipped.example>\r\n"
+            b"To: alice@example.org\r\n"
+            b"Subject: Parcel delivered\r\n"
+            b"Message-ID: <moved-pr2@example.org>\r\n"
+            b"\r\nGenuine parcel notification.\r\n"
+        )
+        tampered = (
+            b"From: Shipper <notify@evershipped.example>\r\n"
+            b"To: alice@example.org\r\n"
+            b"Subject: Parcel delivered\r\n"
+            b"Message-ID: <moved-pr2@example.org>\r\n"
+            b"\r\nTampered body pretending to be benign.\r\n"
+        )
+        genuine_sha = sha256(genuine).hexdigest()
+
+        class _MovedBox:
+            def __init__(self, folders_data):
+                self.folders_data = folders_data
+                self.selected = "INBOX"
+                self.select_calls = []
+
+            def is_special_use(self, _folder: str, _attr: str) -> bool:
+                return False
+
+            def select(self, folder: str, readonly: bool = False) -> int:
+                self.selected = folder
+                self.select_calls.append((folder, readonly))
+                if folder not in self.folders_data:
+                    raise RuntimeError(f"no such mailbox {folder}")
+                return 777
+
+            def search_mid(self, _mid: str) -> list[int]:
+                return sorted(self.folders_data.get(self.selected, {}).keys())
+
+            def fetch_raw(self, uid: int) -> bytes:
+                cur = self.folders_data.get(self.selected, {})
+                if uid not in cur:
+                    raise RuntimeError(f"FETCH {uid} returned no body")
+                return cur[uid]
+
+        # 1. Wrong-body duplicate in Archive (higher UID) skipped before genuine digest-verified copy!
+        box = _MovedBox({
+            "INBOX": {},
+            "Archive": {10: genuine, 20: tampered},
+            "Drafts": {30: genuine},
+        })
+        details = {}
+        got = investigator_worker._fetch_raw_peek_readonly(
+            box, 777, 99, mid,
+            archive_and_extra_folders=("Drafts", "Archive"),
+            expected_sha256=genuine_sha,
+            details=details,
+        )
+        self.assertEqual(got, genuine)
+        self.assertEqual(details["outcome"], "verified_copy")
+        self.assertFalse(details["inbox_present"])
+        self.assertNotIn("Drafts", [f for f, _ in box.select_calls])
+        self.assertEqual(box.select_calls[-1], ("INBOX", True))
+
+        # 2. Missing digest MUST refuse cross-folder Archive/extra match (never authorize by Message-ID alone)
+        box_no_digest = _MovedBox({"INBOX": {}, "Archive": {10: genuine}})
+        details_no_digest = {}
+        got_no_digest = investigator_worker._fetch_raw_peek_readonly(
+            box_no_digest, 777, 99, mid,
+            archive_and_extra_folders=("Archive",),
+            expected_sha256="",
+            details=details_no_digest,
+        )
+        self.assertIsNone(got_no_digest)
+        self.assertEqual(details_no_digest["outcome"], "absent_from_searched")
+
+        # 3. Excluded custom folder is never searched
+        box_excl = _MovedBox({"INBOX": {}, "Private/Bank": {10: genuine}})
+        got_excl = investigator_worker._fetch_raw_peek_readonly(
+            box_excl, 777, 99, mid,
+            archive_and_extra_folders=("Private/Bank",),
+            expected_sha256=genuine_sha,
+            context_exclude=("Private",),
+        )
+        self.assertIsNone(got_excl)
+        self.assertNotIn("Private/Bank", [f for f, _ in box_excl.select_calls])
+
+        # 4. Transient SEARCH error marks details['outcome'] == 'inconclusive'
+        class _ErrBox(_MovedBox):
+            def search_mid(self, _mid: str) -> list[int]:
+                raise OSError("temporary IMAP disconnect")
+
+        box_err = _ErrBox({"INBOX": {}, "Archive": {10: genuine}})
+        details_err = {}
+        got_err = investigator_worker._fetch_raw_peek_readonly(
+            box_err, 777, 99, mid,
+            archive_and_extra_folders=("Archive",),
+            expected_sha256=genuine_sha,
+            details=details_err,
+        )
+        self.assertIsNone(got_err)
+        self.assertEqual(details_err["outcome"], "inconclusive")
+        self.assertEqual(box_err.select_calls[-1], ("INBOX", True))
+
+    def test_pr2_toolbelt_wrap_messages_uses_opaque_custom_folder_names(self):
+        belt = investigator.ToolBelt(
+            None,
+            None,
+            mailbox="alice@example.org",
+            message_context={},
+            allowed_domains={"example.org"},
+        )
+        wrapped = belt._wrap_messages([
+            {"folder": "INBOX", "folder_role": "inbox", "direction": "inbound", "excerpt": "Hi"},
+            {"folder": "Clients/ConfidentialDeal", "folder_role": "custom_2", "direction": "inbound", "excerpt": "Memo"},
+        ])
+        self.assertEqual(wrapped[0]["folder"], "INBOX")
+        self.assertEqual(wrapped[1]["folder"], "custom_2")
+        self.assertNotIn("ConfidentialDeal", str(wrapped))
+
+    def test_pr2_dsn_sent_reconcile_respects_context_exclude_and_restores_inbox(self):
+        from types import SimpleNamespace
+        from dokimasia import features, investigator_worker
+
+        dsn_raw = (
+            b"Return-Path: <>\r\n"
+            b"Auto-Submitted: auto-replied\r\n"
+            b"From: MAILER-DAEMON@mx.example\r\n"
+            b"To: alice@example.org\r\n"
+            b"Subject: Undelivered Mail Returned to Sender\r\n"
+            b"Content-Type: multipart/report; report-type=delivery-status; boundary=B\r\n\r\n"
+            b"--B\r\nContent-Type: text/plain\r\n\r\nBounce.\r\n"
+            b"--B\r\nContent-Type: message/delivery-status\r\n\r\nAction: failed\r\nFinal-Recipient: rfc822; bob@dst.example\r\n\r\n"
+            b"--B\r\nContent-Type: message/rfc822\r\n\r\n"
+            b"From: alice@example.org\r\nTo: bob@dst.example\r\nMessage-ID: <dsn-excl-1@example.org>\r\n\r\nHi\r\n"
+            b"--B--\r\n"
+        )
+        dsn_msg = features.parse_message(dsn_raw)
+
+        class _Box:
+            def __init__(self):
+                self.conn = SimpleNamespace(uid=lambda *_a: ("OK", (b"",)))
+                self.selected = "INBOX"
+                self.select_calls = []
+
+            def resolve_sent_folder(self, _cfg=""):
+                return "Sent"
+
+            def resolve_archive_folder(self, _cfg=""):
+                return ("Archive", False)
+
+            def discover_special_use(self):
+                return {r"\sent": "Sent", r"\archive": "Archive"}
+
+            def is_special_use(self, _f, _a):
+                return False
+
+            def select(self, folder, readonly=True):
+                self.selected = folder
+                self.select_calls.append((folder, readonly))
+
+        # When Sent is excluded, DSN reconciliation fails closed as 'unknown' without selecting Sent
+        box_excl = _Box()
+        cfg_excl = SimpleNamespace(
+            folders=SimpleNamespace(sent="auto", archive="auto", review="", spam="", context_exclude=("Sent",))
+        )
+        self.assertEqual(
+            investigator_worker._reconcile_dsn_sent_status(None, None, box_excl, "alice@example.org", dsn_msg, cfg_excl),
+            "unknown",
+        )
+        self.assertEqual(box_excl.select_calls, [])
+
+        # When Sent is allowed, it searches Sent and restores INBOX in finally
+        box_ok = _Box()
+        cfg_ok = SimpleNamespace(
+            folders=SimpleNamespace(sent="auto", archive="auto", review="", spam="", context_exclude=())
+        )
+        self.assertEqual(
+            investigator_worker._reconcile_dsn_sent_status(None, None, box_ok, "alice@example.org", dsn_msg, cfg_ok),
+            "searched_no_match",
+        )
+        self.assertEqual(box_ok.select_calls, [("Sent", True), ("INBOX", True)])
+
 
 if __name__ == "__main__":
     unittest.main()
+

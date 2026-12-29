@@ -46,6 +46,9 @@ class FoldersCfg:
     spam: str = "Junk"          # "" disables Junk moves; "auto" discovers \Junk via RFC 6154
     sent: str = ""              # "" auto-discovers \Sent via RFC 6154 (fallback "Sent")
     archive: str = ""           # "" auto-discovers \Archive or \All via RFC 6154
+    context_extra: tuple[str, ...] = ()
+    context_exclude: tuple[str, ...] = ()
+    auto_discover_context_folders: bool = True
 
     @property
     def quarantine(self) -> str:
@@ -222,6 +225,51 @@ def _actions(raw: object, mode: str) -> ActionsCfg:
     if len({lbl.lower() for lbl in resolved.values()}) != len(resolved):
         raise ValueError("[actions] Gmail labels for Checked/Review/Suspicious/Phishing must be distinct")
     return cfg
+
+
+def _validate_folder_list(raw: object, key: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
+        raise ValueError(f"[folders].{key} must be a list of non-empty strings")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError(f"[folders].{key} entries must be strings")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in item):
+            raise ValueError(f"[folders].{key} entries must not contain control characters or CR/LF")
+        clean = item.strip()
+        if not clean:
+            raise ValueError(f"[folders].{key} entries must not be empty")
+        if clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return tuple(out)
+
+
+def _folders(raw: object) -> FoldersCfg:
+    if raw is None:
+        return FoldersCfg()
+    if not isinstance(raw, dict):
+        raise ValueError("[folders] must be a TOML table")
+    quarantine_folder = str(
+        raw.get("quarantine")
+        or raw.get("review")
+        or DEFAULT_QUARANTINE_FOLDER
+    )
+    auto_disc = raw.get("auto_discover_context_folders", True)
+    if type(auto_disc) is not bool:
+        raise ValueError(f"[folders].auto_discover_context_folders must be true or false, got {auto_disc!r}")
+    return FoldersCfg(
+        review=quarantine_folder,
+        spam=str(raw.get("spam", "Junk")),
+        sent=str(raw.get("sent", "") or "").strip(),
+        archive=str(raw.get("archive", "") or "").strip(),
+        context_extra=_validate_folder_list(raw.get("context_extra"), "context_extra"),
+        context_exclude=_validate_folder_list(raw.get("context_exclude"), "context_exclude"),
+        auto_discover_context_folders=auto_disc,
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -458,20 +506,10 @@ def load_config(path: str | pathlib.Path) -> Config:
                 raise
             brand_names = tuple(pack_sets.keys())
             brand_domains = pack_sets
-    folders_raw = data.get("folders") or {}
-    quarantine_folder = str(
-        folders_raw.get("quarantine")
-        or folders_raw.get("review")
-        or DEFAULT_QUARANTINE_FOLDER
-    )
+    folders_raw = data.get("folders")
     return Config(
         imap=imap,
-        folders=FoldersCfg(
-            review=quarantine_folder,
-            spam=str(folders_raw.get("spam", "Junk")),
-            sent=str(folders_raw.get("sent", "") or "").strip(),
-            archive=str(folders_raw.get("archive", "") or "").strip(),
-        ),
+        folders=_folders(folders_raw),
         delivery=DeliveryCfg(matrix_dm=(data.get("delivery") or {}).get("matrix_dm", "")),
         llm=_llm(data.get("llm")),
         limits=_limits(data.get("limits")),
