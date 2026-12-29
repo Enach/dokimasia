@@ -1066,6 +1066,36 @@ class BackupTests(AutoUpdateTestBase):
         )
         self.assertEqual(res_ok, {"ok": True, "migration_needed": True, "db_ver": 25, "role_ready": True})
 
+    def test_backup_role_login_probe_sql_contract_and_error_mapping(self):
+        seen_cmds: list[list[str]] = []
+
+        def capture(stdout: str, rc: int = 0):
+            def _runner(cmd, **kwargs):
+                seen_cmds.append(list(cmd))
+                return _completed(cmd, rc=rc, stdout=stdout)
+
+            return _runner
+
+        with mock.patch.object(au, "_run_cmd", side_effect=capture("t\n")):
+            au._check_backup_role_login("pg-cid-1", pg_user="owner", pg_db="mail_db")
+
+        sql = seen_cmds[-1][-1]
+        self.assertIn(au._BACKUP_ROLE_LOGIN_PROBE_SQL, sql)
+        self.assertNotIn("rolcanlogin::text", sql)
+        self.assertIn("CASE WHEN rolcanlogin THEN 't' ELSE 'f' END", sql)
+
+        for val, needle in (("f\n", "NOLOGIN"), ("missing\n", "missing")):
+            with self.subTest(stdout=val), mock.patch.object(au, "_run_cmd", side_effect=capture(val)):
+                with self.assertRaises(au.BackupMisconfiguredError) as ctx:
+                    au._check_backup_role_login("pg-cid-1", pg_user="owner", pg_db="mail_db")
+                self.assertIn(needle, str(ctx.exception))
+
+        for val, rc in (("true\n", 0), ("false\n", 0), ("", 0), ("t\n", 1)):
+            with self.subTest(stdout=val, rc=rc), mock.patch.object(au, "_run_cmd", side_effect=capture(val, rc=rc)):
+                with self.assertRaises(au.BackupError) as ctx:
+                    au._check_backup_role_login("pg-cid-1", pg_user="owner", pg_db="mail_db")
+                self.assertNotIsInstance(ctx.exception, au.BackupMisconfiguredError)
+
     def test_configurable_backup_timeout_and_telemetry(self):
         self.cfg = inst.AutoUpdateCfg(
             enabled=True, backup_before_migration=True, backup_retain=2, backup_timeout_seconds=1800,

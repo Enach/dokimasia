@@ -1595,15 +1595,19 @@ def project_migration_credentials(rendered: dict, *, attested: bool) -> tuple[st
     return owner, database, password
 
 
+_BACKUP_ROLE_LOGIN_PROBE_SQL = (
+    "SELECT COALESCE((SELECT CASE WHEN rolcanlogin THEN 't' ELSE 'f' END "
+    "FROM pg_catalog.pg_roles WHERE rolname = 'dokimasia_backup'), 'missing')"
+)
+
+
 def _check_backup_role_login(pg_container: str, *, pg_user: str, pg_db: str) -> None:
     """Verify `dokimasia_backup` exists and has `rolcanlogin = true` (read-only probe)."""
     proc = _run_cmd(
         [
             "docker", "exec", pg_container, "psql", "-X", "-U", pg_user, "-d", pg_db,
             "-v", "ON_ERROR_STOP=1", "-Atqc",
-            "BEGIN READ ONLY; SET LOCAL statement_timeout=5000; "
-            "SELECT COALESCE((SELECT rolcanlogin::text FROM pg_catalog.pg_roles "
-            "WHERE rolname = 'dokimasia_backup'), 'missing'); ROLLBACK;",
+            f"BEGIN READ ONLY; SET LOCAL statement_timeout=5000; {_BACKUP_ROLE_LOGIN_PROBE_SQL}; ROLLBACK;",
         ],
         timeout=15, check=False,
     )
