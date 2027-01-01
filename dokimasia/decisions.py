@@ -500,11 +500,60 @@ def review_context(cur, d, row):
                 cands = cur.fetchall()
                 if (len(cands) == 1
                         and (cands[0]['from_addr'], cands[0]['message_id']) == (row['from_addr'], row['message_id'])):
-                    d['anchor_candidate'] = {
+                    cand_entry = {
                         'iban': cands[0]['iban'],
                         'from_addr': cands[0]['from_addr'],
                         'message_id': cands[0]['message_id'],
                     }
+                    cand_from = str(cands[0]['from_addr'] or '').strip().lower()
+                    cand_iban = ''.join(str(cands[0]['iban'] or '').split()).upper()
+                    cand_dom = cand_from.rsplit('@', 1)[-1].strip().rstrip('.') if '@' in cand_from else ''
+                    if cand_dom and cand_iban:
+                        from . import baseline as _baseline, bills as _bills, features as _features
+                        cand_reg = _features.tenant_registrable_domain(cand_dom)
+                        is_shared_cand = any(
+                            bool(d) and (
+                                _baseline.is_shared_sender_domain(d)
+                                or _features.is_shared_mailbox_domain(d)
+                            )
+                            for d in (cand_dom, cand_reg)
+                        )
+                        if cand_reg and '.' in cand_reg and not is_shared_cand:
+                            cur.execute('SAVEPOINT anchor_cand_sib')
+                            try:
+                                cur.execute("SELECT to_regclass('portal_payment_anchors') IS NOT NULL AS has_pa")
+                                pa_chk = cur.fetchone()
+                                if pa_chk and pa_chk['has_pa']:
+                                    cur.execute(
+                                        "SELECT * FROM portal_payment_anchors "
+                                        "WHERE lower(mailbox)=lower(%s) "
+                                        "AND lower(from_addr)<>lower(%s) "
+                                        "AND upper(regexp_replace(iban, '\\s+', '', 'g'))=%s "
+                                        "ORDER BY verified_at DESC LIMIT 20",
+                                        (box, cand_from, cand_iban),
+                                    )
+                                    sib_verified_from = ''
+                                    sib_revoked_dom = False
+                                    for srow in cur.fetchall() or ():
+                                        s_addr = str(srow.get('from_addr') or '').strip().lower()
+                                        if not s_addr or s_addr == cand_from or '@' not in s_addr:
+                                            continue
+                                        s_dom = s_addr.rsplit('@', 1)[-1].strip().rstrip('.')
+                                        if _features.tenant_registrable_domain(s_dom) != cand_reg:
+                                            continue
+                                        s_state = _bills.anchor_trust_state(dict(srow))
+                                        if s_state == 'revoked':
+                                            sib_revoked_dom = True
+                                            break
+                                        if s_state == 'verified' and not sib_verified_from:
+                                            sib_verified_from = str(srow.get('from_addr') or '').strip()
+                                    if sib_verified_from and not sib_revoked_dom:
+                                        cand_entry['sibling_verified_from'] = sib_verified_from
+                            except (psycopg2.errors.UndefinedTable, psycopg2.errors.InsufficientPrivilege):
+                                cur.execute('ROLLBACK TO SAVEPOINT anchor_cand_sib')
+                            finally:
+                                cur.execute('RELEASE SAVEPOINT anchor_cand_sib')
+                    d['anchor_candidate'] = cand_entry
                     d['basis_reports'].append(d['anchor_candidate'])
         except (psycopg2.errors.UndefinedTable, psycopg2.errors.InsufficientPrivilege):
             cur.execute('ROLLBACK TO SAVEPOINT anchor_cand')
@@ -850,6 +899,74 @@ def revoke_trusted_domain(conn, *, acl, principal, key, kind: str, entry_id: int
         cur.execute(f'SELECT {fn_name}(%s,%s,%s) AS ok', (entry_id, mb, actor))
         row = cur.fetchone()
         return {'state': 'revoked' if (row and row['ok']) else 'not_found', 'id': entry_id, 'kind': kind}
+
+
+CONTEXT_FOLDER_ACTIONS_4A = {
+    'approve_context': 'approved_context',
+    'exclude': 'excluded',
+    'reset_suggested': 'suggested',
+}
+
+CONTEXT_FOLDER_ACTIONS = {
+    'approve_context': 'approved_context',
+    'approve_learning': 'approved_learning',
+    'exclude': 'excluded',
+    'reset_suggested': 'suggested',
+}
+
+
+def set_context_folder_status(
+    conn,
+    *,
+    acl,
+    principal,
+    key,
+    folder_id: int,
+    mailbox: str,
+    folder_name: str,
+    expected_revision: int,
+    action: str,
+) -> dict | None:
+    """Apply a Portal context-folder consent decision strictly via Migration 034's SECURITY DEFINER RPC."""
+    target_status = CONTEXT_FOLDER_ACTIONS.get(str(action or '').strip())
+    if target_status is None:
+        raise ValueError('unsupported context folder action')
+    if type(folder_id) is not int or not 0 < folder_id <= MAX_ID:
+        raise ValueError('invalid context folder id')
+    if type(expected_revision) is not int or expected_revision < 1:
+        raise ValueError('invalid expected revision')
+    fname = str(folder_name or '')
+    if not fname or len(fname) > 512 or any(ord(ch) < 32 or ord(ch) == 127 for ch in fname):
+        raise ValueError('invalid context folder name')
+    mb = (mailbox or '').strip().lower()
+    if not mb:
+        return None
+    inst = _instance.current_instance()
+    scope = {a.lower() for a in _instance.scope_addresses(acl.mailboxes(principal, Permission.ANSWER_DECISIONS), inst=inst)}
+    if mb not in scope:
+        return None
+    try:
+        mailbox_label = inst.label_for(mb)
+    except KeyError:
+        return None
+    if not acl.allows(principal, Permission.ANSWER_DECISIONS, mailbox_label):
+        return None
+    actor = actor_for(principal, key)
+    with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            "SELECT to_regprocedure('dokimasia.portal_set_context_folder_status("
+            "text,bigint,text,bigint,text,text)') IS NOT NULL AS has_fn"
+        )
+        chk = cur.fetchone()
+        if not (chk and chk['has_fn']):
+            return {'ok': False, 'reason': 'unavailable', 'folder_id': folder_id}
+        cur.execute(
+            'SELECT dokimasia.portal_set_context_folder_status(%s,%s,%s,%s,%s,%s) AS res',
+            (mb, folder_id, fname, expected_revision, target_status, actor),
+        )
+        row = cur.fetchone()
+        res = row['res'] if (row and isinstance(row.get('res'), dict)) else {'ok': False, 'reason': 'not_found'}
+        return dict(res)
 
 
 def request_deep_investigation(conn, *, acl, principal, key, decision_id) -> dict | None:

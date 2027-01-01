@@ -392,14 +392,19 @@ def bridge_postconditions(enable_ipv6):
                 raise ValueError('no non-loopback IPv6 default route: ' + name)
 
 
+REVIEW_V4_PHASE_PROBE_SQL = (
+    "SELECT CASE WHEN to_regclass('dokimasia.schema_migration') IS NOT NULL "
+    "THEN 't' ELSE 'f' END || '|' || (" + d.REVIEW_V4_PHASE_SQL + ")"
+)
+
+
 def review_v4_phase():
     row = d.command('docker', 'exec', 'dokimasia-postgres', 'psql', '-X', '-U', 'dokimasia',
                     '-d', 'dokimasia', '-v', 'ON_ERROR_STOP=1', '-Atqc',
                     "BEGIN READ ONLY; SET LOCAL statement_timeout=5000; "
-                    "SELECT (to_regclass('dokimasia.schema_migration') IS NOT NULL)::text || '|' || "
-                    "(" + d.REVIEW_V4_PHASE_SQL + "); ROLLBACK;", timeout=12).strip()
+                    + REVIEW_V4_PHASE_PROBE_SQL + "; ROLLBACK;", timeout=12).strip()
     parts = row.split('|')
-    if len(parts) != 2 or parts[1] not in {'pre-017', 'post-017', 'unknown'}:
+    if len(parts) != 2 or parts[0] not in {'t', 'f'} or parts[1] not in {'pre-017', 'post-017', 'unknown'}:
         raise ValueError('unrecognised 017 schema phase')
     has_ledger, structural = parts[0] == 't', parts[1]
     if not has_ledger:
@@ -910,12 +915,11 @@ def deploy(tag, *, network_compose=None, rename_daemons=False, extractor_tag=Non
                     up({'cards': images['cards']})
                 else:
                     up({u: i for u, i in images.items() if u in targets})
+            if admin_needs_up:
+                up({'admin': built['Id']})
+                wait_for_infra_unit('admin', built['Id'])
         new, polls = observed_record(tag, commit, images, wait=True,
                                      origin='deploy' if existing or baseline else 'migration: verified live deployment')
-        if not network_compose and admin_needs_up:
-            attempted = True
-            up({'admin': built['Id']})
-            wait_for_infra_unit('admin', built['Id'])
         if infra_runtime:
             final_infra = d.observe_infra()
             for u in infra_runtime:

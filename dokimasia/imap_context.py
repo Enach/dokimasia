@@ -14,29 +14,36 @@ Strictly read-only by construction:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.utils import getaddresses, parsedate_to_datetime
 import logging
 import re
 import secrets
 import time
+from typing import Any
 import unicodedata
 
 from . import baseline, features
 from .actions import (
+    DRAFT_FOLDER_SEGMENTS,
     FORBIDDEN_FOLDER_SEGMENTS,
     SENT_FOLDER_SEGMENTS,
     TRASH_FOLDER_SEGMENTS,
     _FOLDER_SPLIT_RE,
     _box_special_use,
     _folder_segments,
+    folder_matches_exclude,
+    is_context_excluded_folder,
+    is_draft_folder,
     is_forbidden_folder,
+    is_nonselectable_folder,
     is_sent_folder,
     is_trash_folder,
 )
 
 log = logging.getLogger(__name__)
+MAX_EXTRA_CONTEXT_FOLDERS = 5
 _IMAP_MONTHS = (
     "",
     "Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -87,11 +94,333 @@ _GENERIC_SEARCH_TERMS = frozenset({
 })
 
 _LIST_MAILBOX_RE = re.compile(r'\((?P<flags>[^)]*)\)\s+(?:"[^"]*"|NIL)\s+(?P<name>.+)$')
+_INTERNALDATE_RE = re.compile(rb'INTERNALDATE\s+"([^"]+)"', re.IGNORECASE)
+_SENT_ROOT_PARENTS = frozenset({"inbox", "[gmail]", "[google mail]"})
 
 
 # --- 1. Folder safety & discovery helpers ------------------------------------
-# Folder segment predicates (`is_trash_folder`, `is_forbidden_folder`, `is_sent_folder`)
-# are defined in `.actions` so card/portal components stay decoupled from IMAP client code.
+# Folder segment predicates (`is_trash_folder`, `is_forbidden_folder`, `is_draft_folder`,
+# `is_nonselectable_folder`, `folder_matches_exclude`, `is_context_excluded_folder`,
+# `is_sent_folder`) are defined in `.actions` so card/portal components stay decoupled.
+
+
+@dataclass(frozen=True)
+class ContextScope:
+    """Authoritative resolved read-only IMAP history scope for a single investigation."""
+
+    folders: tuple[str, ...] = ()
+    sent_folder: str = ""
+    archive_folder: str = ""
+    archive_is_all_mail: bool = False
+    folder_roles: dict[str, str] = field(default_factory=dict)
+    context_exclude: tuple[str, ...] = ()
+    review_folder: str = ""
+    spam_folder: str = ""
+
+    def role_for(self, folder: str) -> str:
+        clean = (folder or "").strip().strip('"').strip()
+        if clean in self.folder_roles:
+            return self.folder_roles[clean]
+        if clean.upper() == "INBOX":
+            return "inbox"
+        if self.sent_folder and clean == self.sent_folder:
+            return "sent"
+        if self.archive_folder and clean == self.archive_folder:
+            return "archive"
+        return "custom"
+
+
+def _folder_dedupe_key(folder: str) -> str:
+    """Case-sensitive wire key for custom folders; canonical case-insensitive for INBOX."""
+    clean = (folder or "").strip().strip('"').strip()
+    return "INBOX" if clean.upper() == "INBOX" else clean
+
+
+def _is_standard_sent_name(folder: str) -> bool:
+    """True only for root Sent names (or INBOX/[Gmail] Sent), never nested lookalikes like Projects/Sent."""
+    segs = _folder_segments(folder)
+    if not segs:
+        return False
+    if len(segs) == 1:
+        return segs[0] in SENT_FOLDER_SEGMENTS
+    if len(segs) == 2 and segs[0] in _SENT_ROOT_PARENTS:
+        return segs[1] in SENT_FOLDER_SEGMENTS
+    return False
+
+
+def _is_resolved_sent_folder(folder: str, *, resolved_sent: str | None, box=None) -> bool:
+    """Strict Sent role check for outbound direction and solicitation proof.
+
+    When `resolved_sent` is supplied by `ContextScope`, ONLY that exact resolved folder qualifies
+    (and `""` means Sent is excluded so NO folder qualifies). When `resolved_sent` is None (legacy
+    direct caller), requires RFC 6154 ``\\Sent`` or a root Sent folder name — never a nested
+    custom folder such as ``Projects/Sent``.
+    """
+    clean = (folder or "").strip().strip('"').strip()
+    if not clean or is_forbidden_folder(clean, box=box) or is_draft_folder(clean, box=box):
+        return False
+    if resolved_sent is not None:
+        target = resolved_sent.strip().strip('"').strip()
+        if not target:
+            return False
+        return clean == target or clean.lower() == target.lower()
+    if _box_special_use(box, clean, r"\sent"):
+        return True
+    return _is_standard_sent_name(clean)
+
+
+def _is_all_mail_folder(box, folder: str) -> bool:
+    clean = (folder or "").strip().strip('"').strip()
+    if not clean:
+        return False
+    fn = getattr(box, "is_all_mail_folder", None)
+    if callable(fn):
+        try:
+            return fn(clean) is True
+        except Exception:
+            pass
+    if _box_special_use(box, clean, r"\all"):
+        return True
+    segs = _folder_segments(clean)
+    return bool(segs and segs[-1] in ("all mail", "alle berichten", "alle nachrichten", "tous les messages"))
+
+
+def _is_gmail_virtual_label(box, folder: str, *, core_folders: set[str]) -> bool:
+    """True when `box` uses Gmail X-GM-EXT-1 and `folder` is a non-core user label."""
+    if not getattr(box, "supports_gmail_labels", False):
+        return False
+    clean = (folder or "").strip().strip('"').strip()
+    if not clean or clean in core_folders or clean.upper() == "INBOX":
+        return False
+    low = clean.lower()
+    if low.startswith(("[gmail]/", "[google mail]/")):
+        return False
+    return True
+
+
+def discover_context_folders(
+    box,
+    *,
+    review_folder: str = "",
+    spam_folder: str = "",
+    context_exclude: tuple[str, ...] | list[str] = (),
+) -> tuple[str, ...]:
+    """Explicitly enumerate selectable, non-excluded IMAP folders via LIST."""
+    if box is None or getattr(box, "conn", None) is None:
+        return ()
+    candidates: list[str] = []
+    list_fn = getattr(box, "list_folders", None)
+    listed = list_fn() if callable(list_fn) else None
+    if isinstance(listed, tuple) and listed:
+        for flags, name in listed:
+            if flags & {r"\noselect", r"\nonexistent", r"\trash", r"\junk", r"\drafts"}:
+                continue
+            if name:
+                candidates.append(name)
+    else:
+        try:
+            typ, rows = box.conn.list()
+            if typ == "OK" and rows:
+                for row in rows:
+                    line = row.decode("utf-8", "replace") if isinstance(row, bytes) else str(row)
+                    m = _LIST_MAILBOX_RE.search(line.strip())
+                    if not m:
+                        continue
+                    flags = set(m.group("flags").lower().split())
+                    if flags & {r"\noselect", r"\nonexistent", r"\trash", r"\junk", r"\drafts"}:
+                        continue
+                    name = m.group("name").strip().strip('"')
+                    if name:
+                        candidates.append(name)
+        except Exception as exc:
+            log.debug("imap_context LIST discovery failed: %s", type(exc).__name__)
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for folder in candidates:
+        clean = (folder or "").strip().strip('"').strip()
+        if not clean or is_context_excluded_folder(
+            clean,
+            box=box,
+            review_folder=review_folder,
+            spam_folder=spam_folder,
+            context_exclude=context_exclude,
+        ):
+            continue
+        key = _folder_dedupe_key(clean)
+        if key not in seen:
+            seen.add(key)
+            out.append(clean)
+    return tuple(out)
+
+
+def resolve_context_scope(
+    box,
+    preferred: tuple[str, ...] | list[str] | None = ("INBOX", "Archive", "Sent"),
+    *,
+    sent_folder: str = "",
+    archive_folder: str = "",
+    review_folder: str = "",
+    spam_folder: str = "",
+    context_extra: tuple[str, ...] | list[str] = (),
+    context_exclude: tuple[str, ...] | list[str] = (),
+    max_extra: int = MAX_EXTRA_CONTEXT_FOLDERS,
+) -> ContextScope:
+    """Resolve the authoritative, bounded read-only IMAP context scope and opaque folder roles.
+
+    Contract:
+    - An explicit empty `preferred` (e.g. ``()`` or ``[]``) returns zero folders and NEVER falls
+      back to ``LIST`` discovery. Pass ``preferred=None`` only when explicit discovery is desired.
+    - Hard exclusions (Trash/Junk/Spam, Drafts, ``\\Noselect``/``\\NonExistent``, quarantine/review)
+      and authoritative `context_exclude` (exact + ``/`` and ``.`` prefix match) apply to every
+      folder including core folders.
+    - Core resolution orders ``Sent -> INBOX -> Archive`` followed by up to `max_extra` (default 5)
+      distinct allowed folders from `context_extra`.
+    - When Gmail ``\\All`` (`[Gmail]/All Mail`) is active and not excluded, skips redundant virtual
+      label scans from `context_extra`.
+    """
+    excl_tuple = tuple(str(x).strip() for x in (context_exclude or ()) if str(x or "").strip())
+    extra_tuple = tuple(str(x).strip() for x in (context_extra or ()) if str(x or "").strip())
+    extra_cap = max(0, int(max_extra))
+
+    if preferred is not None and len(preferred) == 0:
+        return ContextScope(
+            folders=(),
+            sent_folder="",
+            archive_folder="",
+            archive_is_all_mail=False,
+            folder_roles={},
+            context_exclude=excl_tuple,
+            review_folder=review_folder,
+            spam_folder=spam_folder,
+        )
+
+    sent_ovr = (sent_folder or "").strip()
+    arch_ovr = (archive_folder or "").strip()
+    resolved_sent = ""
+    resolved_arch = ""
+    arch_is_all = False
+    core_candidates: list[str] = []
+
+    if preferred is None:
+        discovered = discover_context_folders(
+            box,
+            review_folder=review_folder,
+            spam_folder=spam_folder,
+            context_exclude=excl_tuple,
+        )
+        core_candidates = list(discovered)
+        for cand in discovered:
+            if not resolved_sent and _is_resolved_sent_folder(cand, resolved_sent=None, box=box):
+                resolved_sent = cand
+    elif tuple(preferred) == ("INBOX", "Archive", "Sent"):
+        discover_fn = getattr(box, "discover_special_use", None) if box is not None else None
+        special = discover_fn() if callable(discover_fn) else None
+        has_special = isinstance(special, dict) and any(
+            k in special for k in (r"\sent", r"\archive", r"\all")
+        )
+        if box is not None and (has_special or sent_ovr or arch_ovr or extra_tuple or excl_tuple):
+            resolve_sent_fn = getattr(box, "resolve_sent_folder", None)
+            resolve_arch_fn = getattr(box, "resolve_archive_folder", None)
+            cand_sent = resolve_sent_fn(sent_ovr) if callable(resolve_sent_fn) else (sent_ovr or "Sent")
+            if not isinstance(cand_sent, str) or not cand_sent:
+                cand_sent = sent_ovr or "Sent"
+            arch_res = resolve_arch_fn(arch_ovr) if callable(resolve_arch_fn) else None
+            if (
+                isinstance(arch_res, tuple)
+                and len(arch_res) == 2
+                and isinstance(arch_res[0], str)
+                and arch_res[0]
+            ):
+                cand_arch, arch_is_all = arch_res[0], bool(arch_res[1])
+            else:
+                cand_arch = arch_ovr or "Archive"
+                arch_is_all = _is_all_mail_folder(box, cand_arch)
+            resolved_sent = cand_sent
+            resolved_arch = cand_arch
+            core_candidates = [cand_sent, "INBOX", cand_arch]
+        else:
+            resolved_sent = sent_ovr or "Sent"
+            resolved_arch = arch_ovr or "Archive"
+            core_candidates = [str(f) for f in preferred]
+    else:
+        core_candidates = [str(f) for f in preferred]
+        if sent_ovr:
+            resolved_sent = sent_ovr
+        else:
+            for cand in core_candidates:
+                if _is_resolved_sent_folder(cand, resolved_sent=None, box=box):
+                    resolved_sent = cand
+                    break
+        if arch_ovr:
+            resolved_arch = arch_ovr
+            arch_is_all = _is_all_mail_folder(box, resolved_arch)
+
+    out: list[str] = []
+    seen: set[str] = set()
+    folder_roles: dict[str, str] = {}
+
+    def _allowed(name: str) -> bool:
+        return not is_context_excluded_folder(
+            name,
+            box=box,
+            review_folder=review_folder,
+            spam_folder=spam_folder,
+            context_exclude=excl_tuple,
+        )
+
+    for folder in core_candidates:
+        clean = (folder or "").strip().strip('"').strip()
+        if not clean or not _allowed(clean):
+            continue
+        key = _folder_dedupe_key(clean)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(clean)
+        if clean.upper() == "INBOX":
+            folder_roles[clean] = "inbox"
+        elif resolved_sent and (clean == resolved_sent or clean.lower() == resolved_sent.lower()):
+            folder_roles[clean] = "sent"
+        elif resolved_arch and (clean == resolved_arch or clean.lower() == resolved_arch.lower()):
+            folder_roles[clean] = "archive"
+        else:
+            folder_roles[clean] = f"custom_{sum(1 for r in folder_roles.values() if r.startswith('custom_')) + 1}"
+
+    # Verify whether resolved Sent and Archive survived exclusions.
+    effective_sent = next((f for f in out if folder_roles.get(f) == "sent"), "")
+    effective_arch = next((f for f in out if folder_roles.get(f) == "archive"), "")
+    effective_all_mail = bool(effective_arch and (arch_is_all or _is_all_mail_folder(box, effective_arch)))
+
+    # Append up to `max_extra` distinct allowed extra folders (filtering BEFORE capping).
+    core_set = set(out)
+    added_extra = 0
+    for folder in extra_tuple:
+        if added_extra >= extra_cap:
+            break
+        clean = (folder or "").strip().strip('"').strip()
+        if not clean or not _allowed(clean):
+            continue
+        if effective_all_mail and _is_gmail_virtual_label(box, clean, core_folders=core_set):
+            continue
+        key = _folder_dedupe_key(clean)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(clean)
+        added_extra += 1
+        folder_roles[clean] = f"custom_{sum(1 for r in folder_roles.values() if r.startswith('custom_')) + 1}"
+
+    return ContextScope(
+        folders=tuple(out),
+        sent_folder=effective_sent,
+        archive_folder=effective_arch,
+        archive_is_all_mail=effective_all_mail,
+        folder_roles=folder_roles,
+        context_exclude=excl_tuple,
+        review_folder=review_folder,
+        spam_folder=spam_folder,
+    )
 
 
 def resolve_context_folders(
@@ -100,86 +429,24 @@ def resolve_context_folders(
     *,
     sent_folder: str = "",
     archive_folder: str = "",
+    review_folder: str = "",
+    spam_folder: str = "",
+    context_extra: tuple[str, ...] | list[str] = (),
+    context_exclude: tuple[str, ...] | list[str] = (),
+    max_extra: int = MAX_EXTRA_CONTEXT_FOLDERS,
 ) -> tuple[str, ...]:
-    """Filter out forbidden folders and return deduplicated allowed folder names.
-
-    When `preferred` is the default ``("INBOX", "Archive", "Sent")`` and ``box`` advertises
-    RFC 6154 SPECIAL-USE attributes (or ``sent_folder``/``archive_folder`` is explicitly configured),
-    resolves folders dynamically with ``Sent`` ordered first so Message-ID deduplication lets
-    ``direction="sent"`` win over duplicate copies in ``[Gmail]/All Mail``. When `preferred` is
-    empty/None, inspects ``LIST`` on ``box.conn`` and filters out forbidden or ``\\Noselect`` entries.
-    """
-    candidates: list[str] = []
-    sent_ovr = (sent_folder or "").strip()
-    arch_ovr = (archive_folder or "").strip()
-    if preferred and (
-        box is not None
-        and tuple(preferred) == ("INBOX", "Archive", "Sent")
-    ):
-        discover_fn = getattr(box, "discover_special_use", None)
-        special = discover_fn() if callable(discover_fn) else None
-        has_special = isinstance(special, dict) and any(
-            k in special for k in (r"\sent", r"\archive", r"\all")
-        )
-        if has_special or sent_ovr or arch_ovr:
-            resolve_sent = getattr(box, "resolve_sent_folder", None)
-            resolve_arch = getattr(box, "resolve_archive_folder", None)
-            resolved_sent = resolve_sent(sent_ovr) if callable(resolve_sent) else (sent_ovr or "Sent")
-            if not isinstance(resolved_sent, str) or not resolved_sent:
-                resolved_sent = sent_ovr or "Sent"
-            arch_res = resolve_arch(arch_ovr) if callable(resolve_arch) else None
-            if (
-                isinstance(arch_res, tuple)
-                and len(arch_res) == 2
-                and isinstance(arch_res[0], str)
-                and arch_res[0]
-            ):
-                resolved_arch = arch_res[0]
-            else:
-                resolved_arch = arch_ovr or "Archive"
-            candidates = [resolved_sent, "INBOX", resolved_arch]
-        else:
-            candidates = [str(f) for f in preferred]
-    elif preferred:
-        candidates = [str(f) for f in preferred]
-    elif box is not None and getattr(box, "conn", None) is not None:
-        list_fn = getattr(box, "list_folders", None)
-        listed = list_fn() if callable(list_fn) else None
-        if isinstance(listed, tuple) and listed:
-            for flags, name in listed:
-                if r"\noselect" in flags or r"\trash" in flags or r"\junk" in flags:
-                    continue
-                if name:
-                    candidates.append(name)
-        else:
-            try:
-                typ, rows = box.conn.list()
-                if typ == "OK" and rows:
-                    for row in rows:
-                        line = row.decode("utf-8", "replace") if isinstance(row, bytes) else str(row)
-                        m = _LIST_MAILBOX_RE.search(line.strip())
-                        if not m:
-                            continue
-                        flags = m.group("flags").lower()
-                        if r"\noselect" in flags or r"\trash" in flags or r"\junk" in flags:
-                            continue
-                        name = m.group("name").strip().strip('"')
-                        if name:
-                            candidates.append(name)
-            except Exception as exc:
-                log.debug("imap_context LIST discovery failed: %s", exc)
-
-    out: list[str] = []
-    seen: set[str] = set()
-    for folder in candidates:
-        clean = (folder or "").strip().strip('"').strip()
-        if not clean or is_forbidden_folder(clean, box=box):
-            continue
-        key = clean.lower()
-        if key not in seen:
-            seen.add(key)
-            out.append(clean)
-    return tuple(out)
+    """Filter out excluded/forbidden folders and return deduplicated allowed folder names."""
+    return resolve_context_scope(
+        box,
+        preferred=preferred,
+        sent_folder=sent_folder,
+        archive_folder=archive_folder,
+        review_folder=review_folder,
+        spam_folder=spam_folder,
+        context_extra=context_extra,
+        context_exclude=context_exclude,
+        max_extra=max_extra,
+    ).folders
 
 
 # --- 2. Body sanitization & anti-prompt-injection framing --------------------
@@ -347,11 +614,37 @@ def sanitize_excerpt(raw_bytes: bytes, *, max_chars: int = 1500) -> dict:
     }
 
 
+def opaque_folder_label(item: dict) -> str:
+    """Return a standard folder role name or opaque custom ID for LLM prompts and traces."""
+    role = str(item.get("folder_role") or "").strip().lower()
+    if role == "inbox":
+        return "INBOX"
+    if role == "sent":
+        return "Sent"
+    if role == "archive":
+        return "Archive"
+    if role.startswith("custom"):
+        return role
+    raw = str(item.get("folder") or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if low == "inbox":
+        return "INBOX"
+    if low == "sent":
+        return "Sent"
+    if low == "archive":
+        return "Archive"
+    if _is_standard_sent_name(raw):
+        return "Sent"
+    return "custom"
+
+
 def _format_message_entry(item: dict, *, lang: str) -> str:
     is_sent = item.get("direction") == "sent"
     tag = "[VERZONDEN DOOR GEBRUIKER / SENT]" if is_sent else "[ONTVANGEN / INBOUND]"
     origin_tag = "[THREAD_ORIGIN / TURN 1]" if item.get("is_thread_origin") else ""
-    folder = strip_invisible_text(str(item.get("folder") or ""))
+    folder = strip_invisible_text(opaque_folder_label(item))
     date = strip_invisible_text(str(item.get("date") or ""))
     from_addr = strip_invisible_text(str(item.get("from_addr") or ""))
     display = strip_invisible_text(str(item.get("display_name") or ""))
@@ -591,18 +884,143 @@ def _parse_uid_list(data) -> list[int]:
     return sorted(set(uids))
 
 
-def _select_readonly(box, folder: str) -> bool:
+def _select_readonly(
+    box,
+    folder: str,
+    *,
+    review_folder: str = "",
+    spam_folder: str = "",
+    context_exclude: tuple[str, ...] = (),
+) -> bool:
     """Select an allowed folder strictly read-only (`EXAMINE`)."""
     if box is None or getattr(box, "conn", None) is None:
         return False
-    if is_forbidden_folder(folder, box=box):
+    if is_context_excluded_folder(
+        folder,
+        box=box,
+        review_folder=review_folder,
+        spam_folder=spam_folder,
+        context_exclude=context_exclude,
+    ):
         return False
     try:
         box.select(folder, readonly=True)
         return True
     except Exception as exc:
-        log.debug("imap_context readonly select %r failed: %s", folder, exc)
+        log.debug("imap_context readonly select failed: %s", type(exc).__name__)
         return False
+
+
+_GMAIL_FORBIDDEN_SYSTEM_LABELS = frozenset({
+    r"\draft", r"\drafts", r"\junk", r"\spam", r"\trash",
+})
+
+
+def _uid_excluded_on_all_mail(
+    box,
+    folder: str,
+    uid: int,
+    context_exclude: tuple[str, ...],
+    *,
+    review_folder: str = "",
+    spam_folder: str = "",
+    allow_quarantine: bool = False,
+) -> bool:
+    """Fail-closed label exclusion check on aggregate All Mail views.
+
+    On Gmail (`supports_gmail_labels=True`) or whenever `context_exclude` is active on an
+    ``\\All`` view, verifies Gmail labels via `current_gmail_labels_checked(uid)` (failing closed
+    if unavailable) and skips any UID carrying a hard-excluded (Draft/Junk/Trash/Quarantine)
+    or user-excluded label.
+    """
+    if not _is_all_mail_folder(box, folder):
+        return False
+    is_gmail = bool(getattr(box, "supports_gmail_labels", False))
+    if not context_exclude and not is_gmail:
+        return False
+    checked_fn = getattr(box, "current_gmail_labels_checked", None)
+    if callable(checked_fn):
+        try:
+            ok, labels = checked_fn(uid)
+        except Exception:
+            return True
+        if not ok:
+            return True
+        for raw_lbl in (labels or ()):
+            lbl = str(raw_lbl or "").strip().strip('"').strip()
+            if not lbl:
+                continue
+            if lbl.lower() in _GMAIL_FORBIDDEN_SYSTEM_LABELS:
+                return True
+            if is_context_excluded_folder(
+                lbl,
+                review_folder=review_folder,
+                spam_folder=spam_folder,
+                context_exclude=context_exclude,
+                allow_quarantine=allow_quarantine,
+            ):
+                return True
+        return False
+    # Aggregate \All view requiring label verification without a verifiable label lookup -> fail closed.
+    return True
+
+
+def _parse_imap_internaldate(raw_value: str) -> float | None:
+    """Parse RFC 3501 INTERNALDATE into UTC epoch seconds, invariant to process TZ."""
+    cleaned = " ".join(str(raw_value or "").strip().split())
+    if not cleaned:
+        return None
+    try:
+        dt = datetime.strptime(cleaned, "%d-%b-%Y %H:%M:%S %z")
+        return float(dt.timestamp())
+    except ValueError:
+        return None
+
+
+def _fetch_internaldate_ts(box, uid: int) -> float | None:
+    """Read-only `UID FETCH <uid> (INTERNALDATE)` for trusted server-side arrival ordering."""
+    conn = getattr(box, "conn", None) if box is not None else None
+    if conn is None or not callable(getattr(conn, "uid", None)):
+        return None
+    try:
+        typ, data = conn.uid("FETCH", str(int(uid)), "(INTERNALDATE)")
+    except Exception:
+        return None
+    if typ != "OK" or not data:
+        return None
+    for item in data:
+        raw = item[0] if isinstance(item, tuple) and item else item
+        if isinstance(raw, str):
+            raw = raw.encode("ascii", "ignore")
+        if not isinstance(raw, (bytes, bytearray)):
+            continue
+        m = _INTERNALDATE_RE.search(bytes(raw))
+        if not m:
+            continue
+        ts = _parse_imap_internaldate(m.group(1).decode("ascii", "ignore"))
+        if ts is not None:
+            return ts
+    return None
+
+
+def _passes_pre_delivery_guard(box, uid: int, msg_ts: float | None, before_ts: float | None) -> bool:
+    """Reject historical candidates that arrived strictly after `before_ts`.
+
+    Uses server-assigned `INTERNALDATE` when available so a sender-controlled backdated `Date`
+    header on a later message cannot masquerade as pre-delivery grounding. Fails closed on real
+    `Mailbox` instances if `INTERNALDATE` cannot be fetched.
+    """
+    if before_ts is None:
+        return True
+    internal_ts = _fetch_internaldate_ts(box, uid)
+    if internal_ts is not None:
+        return internal_ts <= before_ts
+    from .imap_client import Mailbox
+    if isinstance(box, Mailbox):
+        return False
+    if msg_ts is not None:
+        return msg_ts <= before_ts
+    return False
 
 
 def _uid_search_checked(box, *criteria) -> list[int] | None:
@@ -623,21 +1041,25 @@ def _uid_search(box, *criteria) -> list[int]:
     return res if res is not None else []
 
 
-def _uid_search_text_or_subject(
+def _uid_search_text_or_subject_detailed(
     box,
     *,
     since_str: str,
     keyword: str,
     raw_term: str,
-) -> list[int]:
-    """Run SINCE + SUBJECT/TEXT search, handling non-ASCII fallback gracefully."""
+) -> tuple[list[int], dict[str, Any]]:
+    """Run SINCE + SUBJECT/TEXT search, preserving exact Unicode where supported and
+    marking NFKD-folded misses as inconclusive."""
     clean = _clean_imap_term(raw_term, max_len=120)
     if not clean:
-        return []
+        return [], {"mode": "empty", "inconclusive": False}
     if clean.isascii():
-        return _uid_search(box, "SINCE", since_str, keyword, f'"{clean}"')
+        res = _uid_search_checked(box, "SINCE", since_str, keyword, f'"{clean}"')
+        if res is None:
+            return [], {"mode": "ascii", "inconclusive": True}
+        return res, {"mode": "ascii", "inconclusive": False}
 
-    # Non-ASCII term: try UTF-8 charset first, then fall back to ASCII-folded term.
+    # Non-ASCII term: try UTF-8 charset first to preserve exact Unicode matching.
     if box is not None and getattr(box, "conn", None) is not None:
         try:
             typ, data = box.conn.uid(
@@ -645,15 +1067,37 @@ def _uid_search_text_or_subject(
                 "SINCE", since_str, keyword, f'"{clean}"'.encode("utf-8"),
             )
             if typ == "OK":
-                return _parse_uid_list(data)
+                return _parse_uid_list(data), {"mode": "utf8", "inconclusive": False}
         except Exception as exc:
             log.debug("imap_context UTF-8 %s search failed: %s", keyword, exc)
 
+    # Fallback: NFKD ASCII folding. A folded miss (or unrepresentable non-Latin term)
+    # is strictly inconclusive — never proof of absence.
     folded = unicodedata.normalize("NFKD", clean).encode("ascii", "ignore").decode("ascii")
     folded = _clean_imap_term(folded, max_len=120)
     if len(folded) < 4:
-        return []
-    return _uid_search(box, "SINCE", since_str, keyword, f'"{folded}"')
+        return [], {"mode": "unsupported_unicode", "inconclusive": True}
+    res = _uid_search_checked(box, "SINCE", since_str, keyword, f'"{folded}"')
+    if res is None:
+        return [], {"mode": "nfkd_fallback", "inconclusive": True}
+    return res, {"mode": "nfkd_fallback", "inconclusive": len(res) == 0}
+
+
+def _uid_search_text_or_subject(
+    box,
+    *,
+    since_str: str,
+    keyword: str,
+    raw_term: str,
+    budget: ContextBudget | None = None,
+) -> list[int]:
+    """Run SINCE + SUBJECT/TEXT search, handling non-ASCII fallback gracefully."""
+    uids, meta = _uid_search_text_or_subject_detailed(
+        box, since_str=since_str, keyword=keyword, raw_term=raw_term,
+    )
+    if meta.get("inconclusive") and budget is not None:
+        budget.inconclusive_search = True
+    return uids
 
 
 @dataclass
@@ -662,6 +1106,7 @@ class ContextBudget:
     remaining: int = features.MAX_MESSAGE_BYTES
     fetches: int = 64
     limited: bool = False
+    inconclusive_search: bool = False
 
 
 def _fetch_peek(box, uid: int, budget: ContextBudget | None = None) -> bytes | None:
@@ -781,6 +1226,19 @@ def _parse_history_message(raw: bytes, budget: ContextBudget | None = None):
         return None
 
 
+def _folder_role_label(folder: str, *, sent: bool, folder_roles: dict[str, str] | None = None) -> str:
+    clean = (folder or "").strip().strip('"').strip()
+    if folder_roles and clean in folder_roles:
+        return folder_roles[clean]
+    if clean.upper() == "INBOX":
+        return "inbox"
+    if sent:
+        return "sent"
+    if clean.lower() == "archive":
+        return "archive"
+    return "custom"
+
+
 def fetch_thread_context(
     box,
     *,
@@ -790,6 +1248,12 @@ def fetch_thread_context(
     exclude_mid: str = "",
     own_mailbox: str = "",
     folders: tuple[str, ...] = ("INBOX", "Archive", "Sent"),
+    sent_folder: str | None = None,
+    review_folder: str = "",
+    spam_folder: str = "",
+    context_exclude: tuple[str, ...] = (),
+    folder_roles: dict[str, str] | None = None,
+    before_ts: float | None = None,
     max_messages: int = 5,
     max_chars: int = 1500,
     deadline: float | None = None,
@@ -799,7 +1263,15 @@ def fetch_thread_context(
     budget = budget or ContextBudget()
     if max_messages <= 0 or box is None or getattr(box, "conn", None) is None:
         return []
-    allowed = resolve_context_folders(box, preferred=folders)
+    excl_tuple = tuple(str(x).strip() for x in (context_exclude or ()) if str(x or "").strip())
+    allowed = resolve_context_folders(
+        box,
+        preferred=folders,
+        sent_folder=sent_folder or "",
+        review_folder=review_folder,
+        spam_folder=spam_folder,
+        context_exclude=excl_tuple,
+    )
     if not allowed:
         return []
 
@@ -814,9 +1286,13 @@ def fetch_thread_context(
         for folder in allowed:
             if _deadline_exceeded(deadline):
                 break
-            if not _select_readonly(box, folder):
+            if not _select_readonly(
+                box, folder,
+                review_folder=review_folder, spam_folder=spam_folder, context_exclude=excl_tuple,
+            ):
                 continue
-            sent = is_sent_folder(folder, box=box)
+            sent = _is_resolved_sent_folder(folder, resolved_sent=sent_folder, box=box)
+            role = _folder_role_label(folder, sent=sent, folder_roles=folder_roles)
             is_inbox = folder.strip('"').upper() == "INBOX"
             for ref in ref_list:
                 if _deadline_exceeded(deadline):
@@ -839,11 +1315,19 @@ def fetch_thread_context(
                 for uid in reversed(uids):
                     if _deadline_exceeded(deadline):
                         break
+                    if _uid_excluded_on_all_mail(
+                        box, folder, uid, excl_tuple,
+                        review_folder=review_folder, spam_folder=spam_folder,
+                    ):
+                        continue
                     raw = _fetch_peek(box, uid, budget)
                     if not raw:
                         continue
                     msg_obj = _parse_history_message(raw, budget)
                     if msg_obj is None:
+                        continue
+                    ts = _parse_date_ts(msg_obj)
+                    if not _passes_pre_delivery_guard(box, uid, ts, before_ts):
                         continue
                     item = sanitize_excerpt(raw, max_chars=max_chars)
                     item_mid = _normalize_mid(item.get("message_id") or "")
@@ -854,8 +1338,8 @@ def fetch_thread_context(
                         continue
                     item["direction"] = "sent" if sent else "inbound"
                     item["folder"] = folder
+                    item["folder_role"] = role
                     item["uid"] = uid
-                    ts = _parse_date_ts(msg_obj)
                     prev = entries_by_key.get(dedupe_key)
                     if prev is None or (sent and prev[2].get("direction") != "sent"):
                         entries_by_key[dedupe_key] = (ts, uid, item)
@@ -868,12 +1352,16 @@ def fetch_thread_context(
         for folder in allowed:
             if _deadline_exceeded(deadline) or len(entries_by_key) >= max_messages:
                 break
-            if not _select_readonly(box, folder):
+            if not _select_readonly(
+                box, folder,
+                review_folder=review_folder, spam_folder=spam_folder, context_exclude=excl_tuple,
+            ):
                 continue
-            sent = is_sent_folder(folder, box=box)
+            sent = _is_resolved_sent_folder(folder, resolved_sent=sent_folder, box=box)
+            role = _folder_role_label(folder, sent=sent, folder_roles=folder_roles)
             is_inbox = folder.strip('"').upper() == "INBOX"
             uids = _uid_search_text_or_subject(
-                box, since_str=since_str, keyword="SUBJECT", raw_term=norm_subj_key
+                box, since_str=since_str, keyword="SUBJECT", raw_term=norm_subj_key, budget=budget
             )
             if exclude_uid is not None and is_inbox:
                 uids = [u for u in uids if u != exclude_uid]
@@ -885,6 +1373,11 @@ def fetch_thread_context(
                 if fetched_here >= max_probe:
                     break
                 fetched_here += 1
+                if _uid_excluded_on_all_mail(
+                        box, folder, uid, excl_tuple,
+                        review_folder=review_folder, spam_folder=spam_folder,
+                    ):
+                    continue
                 raw = _fetch_peek(box, uid, budget)
                 if not raw:
                     continue
@@ -893,6 +1386,9 @@ def fetch_thread_context(
                     continue
                 raw_subject = str(msg_obj.get("Subject") or "")
                 if features.subject_key(raw_subject) != norm_subj_key:
+                    continue
+                ts = _parse_date_ts(msg_obj)
+                if not _passes_pre_delivery_guard(box, uid, ts, before_ts):
                     continue
                 item = sanitize_excerpt(raw, max_chars=max_chars)
                 item_mid = _normalize_mid(item.get("message_id") or "")
@@ -905,13 +1401,15 @@ def fetch_thread_context(
                     if sent and entries_by_key[dedupe_key][2].get("direction") != "sent":
                         item["direction"] = "sent"
                         item["folder"] = folder
+                        item["folder_role"] = role
                         item["uid"] = uid
-                        entries_by_key[dedupe_key] = (_parse_date_ts(msg_obj), uid, item)
+                        entries_by_key[dedupe_key] = (ts, uid, item)
                     continue
                 item["direction"] = "sent" if sent else "inbound"
                 item["folder"] = folder
+                item["folder_role"] = role
                 item["uid"] = uid
-                entries_by_key[dedupe_key] = (_parse_date_ts(msg_obj), uid, item)
+                entries_by_key[dedupe_key] = (ts, uid, item)
 
     return _finalize_chronological(
         list(entries_by_key.values()), max_messages, pin_root=True, root_mid=root_mid
@@ -926,12 +1424,22 @@ def fetch_sender_history(
     exclude_mid: str = "",
     own_mailbox: str = "",
     folders: tuple[str, ...] = ("INBOX", "Archive", "Sent"),
+    sent_folder: str | None = None,
+    review_folder: str = "",
+    spam_folder: str = "",
+    context_exclude: tuple[str, ...] = (),
+    folder_roles: dict[str, str] | None = None,
+    before_ts: float | None = None,
     limit: int = 3,
     max_chars: int = 1200,
     deadline: float | None = None,
     budget: ContextBudget | None = None,
 ) -> list[dict]:
-    """Fetch up to `limit` most recent messages exchanged with `from_addr`."""
+    """Fetch up to `limit` most recent messages exchanged with `from_addr`.
+
+    In Sent folders, searches both TO and CC (with OR + fallback) and verifies
+    exact recipient membership to prevent substring false matches.
+    """
     budget = budget or ContextBudget()
     addr = (from_addr or "").strip().lower()
     if limit <= 0 or not addr or "@" not in addr:
@@ -941,7 +1449,15 @@ def fetch_sender_history(
     quoted = _imap_quote(addr)
     if not quoted:
         return []
-    allowed = resolve_context_folders(box, preferred=folders)
+    excl_tuple = tuple(str(x).strip() for x in (context_exclude or ()) if str(x or "").strip())
+    allowed = resolve_context_folders(
+        box,
+        preferred=folders,
+        sent_folder=sent_folder or "",
+        review_folder=review_folder,
+        spam_folder=spam_folder,
+        context_exclude=excl_tuple,
+    )
     if not allowed:
         return []
 
@@ -952,35 +1468,76 @@ def fetch_sender_history(
     for folder in allowed:
         if _deadline_exceeded(deadline):
             break
-        if not _select_readonly(box, folder):
+        if not _select_readonly(
+            box, folder,
+            review_folder=review_folder, spam_folder=spam_folder, context_exclude=excl_tuple,
+        ):
             continue
-        sent = is_sent_folder(folder, box=box)
-        uids = _uid_search(box, "TO" if sent else "FROM", quoted)
+        sent = _is_resolved_sent_folder(folder, resolved_sent=sent_folder, box=box)
+        role = _folder_role_label(folder, sent=sent, folder_roles=folder_roles)
+        if sent:
+            uids_or = _uid_search_checked(box, "OR", "TO", quoted, "CC", quoted)
+            if uids_or is None:
+                seen_u: list[int] = []
+                for hdr in ("TO", "CC"):
+                    if _deadline_exceeded(deadline):
+                        break
+                    for u in _uid_search(box, hdr, quoted):
+                        if u not in seen_u:
+                            seen_u.append(u)
+                uids = sorted(seen_u)
+            else:
+                uids = uids_or
+        else:
+            uids = _uid_search(box, "FROM", quoted)
         if exclude_uid is not None and folder.strip('"').upper() == "INBOX":
             uids = [u for u in uids if u != exclude_uid]
         picked_here = 0
+        probed_here = 0
+        max_probe = max(limit * 3, 6)
         for uid in reversed(uids):
-            if _deadline_exceeded(deadline) or picked_here >= limit:
+            if _deadline_exceeded(deadline) or picked_here >= limit or probed_here >= max_probe:
                 break
+            probed_here += 1
+            if _uid_excluded_on_all_mail(
+                        box, folder, uid, excl_tuple,
+                        review_folder=review_folder, spam_folder=spam_folder,
+                    ):
+                continue
             raw = _fetch_peek(box, uid, budget)
             if not raw:
                 continue
             msg_obj = _parse_history_message(raw, budget)
             if msg_obj is None:
                 continue
+            ts = _parse_date_ts(msg_obj)
+            if not _passes_pre_delivery_guard(box, uid, ts, before_ts):
+                continue
             item = sanitize_excerpt(raw, max_chars=max_chars)
             item_mid = _normalize_mid(item.get("message_id") or "")
             if excl_mid and item_mid.lower() == excl_mid:
                 continue
-            if not sent and own_low and (item.get("from_addr") or "").strip().lower() == own_low:
-                continue
+            if sent:
+                recips = {
+                    str(a or "").strip().lower()
+                    for a in (list(item.get("to_addrs") or []) + list(item.get("cc_addrs") or []))
+                    if a
+                }
+                if addr not in recips:
+                    continue
+            else:
+                item_from = (item.get("from_addr") or "").strip().lower()
+                if own_low and item_from == own_low:
+                    continue
+                if item_from and item_from != addr:
+                    continue
             dedupe_key = item_mid.lower() if item_mid else f"{folder.lower()}:{uid}"
             if dedupe_key in entries_by_key:
                 continue
             item["direction"] = "sent" if sent else "inbound"
             item["folder"] = folder
+            item["folder_role"] = role
             item["uid"] = uid
-            ts = _parse_date_ts(msg_obj)
             entries_by_key[dedupe_key] = (ts, uid, item)
             picked_here += 1
 
@@ -996,6 +1553,12 @@ def fetch_org_peer_history(
     exclude_mid: str = "",
     own_mailbox: str = "",
     folders: tuple[str, ...] = ("INBOX", "Archive", "Sent"),
+    sent_folder: str | None = None,
+    review_folder: str = "",
+    spam_folder: str = "",
+    context_exclude: tuple[str, ...] = (),
+    folder_roles: dict[str, str] | None = None,
+    before_ts: float | None = None,
     limit: int = 3,
     max_chars: int = 1000,
     deadline: float | None = None,
@@ -1012,7 +1575,15 @@ def fetch_org_peer_history(
     quoted_sub = _imap_quote(f".{dom}")
     if not quoted_apex:
         return []
-    allowed = resolve_context_folders(box, preferred=folders)
+    excl_tuple = tuple(str(x).strip() for x in (context_exclude or ()) if str(x or "").strip())
+    allowed = resolve_context_folders(
+        box,
+        preferred=folders,
+        sent_folder=sent_folder or "",
+        review_folder=review_folder,
+        spam_folder=spam_folder,
+        context_exclude=excl_tuple,
+    )
     if not allowed:
         return []
 
@@ -1024,23 +1595,33 @@ def fetch_org_peer_history(
     for folder in allowed:
         if _deadline_exceeded(deadline):
             break
-        if not _select_readonly(box, folder):
+        if not _select_readonly(
+            box, folder,
+            review_folder=review_folder, spam_folder=spam_folder, context_exclude=excl_tuple,
+        ):
             continue
-        sent = is_sent_folder(folder, box=box)
-        field = "TO" if sent else "FROM"
-        uids: list[int] | None = None
-        if quoted_sub:
-            uids = _uid_search_checked(box, "OR", field, quoted_apex, field, quoted_sub)
-        if uids is None:
-            # Fallback only when OR is unsupported or failed (not when OR returned 0 matches).
-            seen_u: list[int] = []
-            for q in (quoted_apex, quoted_sub):
-                if not q or _deadline_exceeded(deadline):
-                    continue
-                for u in _uid_search(box, field, q):
-                    if u not in seen_u:
-                        seen_u.append(u)
-            uids = sorted(seen_u)
+        sent = _is_resolved_sent_folder(folder, resolved_sent=sent_folder, box=box)
+        role = _folder_role_label(folder, sent=sent, folder_roles=folder_roles)
+        fields = ("TO", "CC") if sent else ("FROM",)
+        seen_u: set[int] = set()
+        for field in fields:
+            if _deadline_exceeded(deadline):
+                break
+            field_uids: list[int] | None = None
+            if quoted_sub:
+                field_uids = _uid_search_checked(box, "OR", field, quoted_apex, field, quoted_sub)
+            if field_uids is None:
+                # Fallback only when OR is unsupported or failed (not when OR returned 0 matches).
+                fallback_u: list[int] = []
+                for q in (quoted_apex, quoted_sub):
+                    if not q or _deadline_exceeded(deadline):
+                        continue
+                    for u in _uid_search(box, field, q):
+                        if u not in fallback_u:
+                            fallback_u.append(u)
+                field_uids = fallback_u
+            seen_u.update(field_uids)
+        uids = sorted(seen_u)
         if exclude_uid is not None and folder.strip('"').upper() == "INBOX":
             uids = [u for u in uids if u != exclude_uid]
         picked_here = 0
@@ -1050,11 +1631,19 @@ def fetch_org_peer_history(
             if _deadline_exceeded(deadline) or picked_here >= limit or probed_here >= max_probe:
                 break
             probed_here += 1
+            if _uid_excluded_on_all_mail(
+                        box, folder, uid, excl_tuple,
+                        review_folder=review_folder, spam_folder=spam_folder,
+                    ):
+                continue
             raw = _fetch_peek(box, uid, budget)
             if not raw:
                 continue
             msg_obj = _parse_history_message(raw, budget)
             if msg_obj is None:
+                continue
+            ts = _parse_date_ts(msg_obj)
+            if not _passes_pre_delivery_guard(box, uid, ts, before_ts):
                 continue
             item = sanitize_excerpt(raw, max_chars=max_chars)
             item_mid = _normalize_mid(item.get("message_id") or "")
@@ -1079,8 +1668,8 @@ def fetch_org_peer_history(
                 continue
             item["direction"] = "sent" if sent else "inbound"
             item["folder"] = folder
+            item["folder_role"] = role
             item["uid"] = uid
-            ts = _parse_date_ts(msg_obj)
             entries_by_key[dedupe_key] = (ts, uid, item)
             picked_here += 1
 
@@ -1095,6 +1684,12 @@ def search_full_body(
     exclude_mid: str = "",
     own_mailbox: str = "",
     folders: tuple[str, ...] = ("INBOX", "Archive", "Sent"),
+    sent_folder: str | None = None,
+    review_folder: str = "",
+    spam_folder: str = "",
+    context_exclude: tuple[str, ...] = (),
+    folder_roles: dict[str, str] | None = None,
+    before_ts: float | None = None,
     since_days: int = 365,
     limit: int = 3,
     max_chars: int = 1000,
@@ -1105,7 +1700,15 @@ def search_full_body(
     budget = budget or ContextBudget()
     if limit <= 0 or box is None or getattr(box, "conn", None) is None:
         return []
-    allowed = resolve_context_folders(box, preferred=folders)
+    excl_tuple = tuple(str(x).strip() for x in (context_exclude or ()) if str(x or "").strip())
+    allowed = resolve_context_folders(
+        box,
+        preferred=folders,
+        sent_folder=sent_folder or "",
+        review_folder=review_folder,
+        spam_folder=spam_folder,
+        context_exclude=excl_tuple,
+    )
     if not allowed:
         return []
 
@@ -1133,27 +1736,39 @@ def search_full_body(
     for folder in allowed:
         if _deadline_exceeded(deadline):
             break
-        if not _select_readonly(box, folder):
+        if not _select_readonly(
+            box, folder,
+            review_folder=review_folder, spam_folder=spam_folder, context_exclude=excl_tuple,
+        ):
             continue
-        sent = is_sent_folder(folder, box=box)
+        sent = _is_resolved_sent_folder(folder, resolved_sent=sent_folder, box=box)
+        role = _folder_role_label(folder, sent=sent, folder_roles=folder_roles)
         is_inbox = folder.strip('"').upper() == "INBOX"
         picked_here = 0
         for term in valid_terms:
             if _deadline_exceeded(deadline) or picked_here >= limit:
                 break
             uids = _uid_search_text_or_subject(
-                box, since_str=since_str, keyword="TEXT", raw_term=term
+                box, since_str=since_str, keyword="TEXT", raw_term=term, budget=budget
             )
             if exclude_uid is not None and is_inbox:
                 uids = [u for u in uids if u != exclude_uid]
             for uid in reversed(uids):
                 if _deadline_exceeded(deadline) or picked_here >= limit:
                     break
+                if _uid_excluded_on_all_mail(
+                        box, folder, uid, excl_tuple,
+                        review_folder=review_folder, spam_folder=spam_folder,
+                    ):
+                    continue
                 raw = _fetch_peek(box, uid, budget)
                 if not raw:
                     continue
                 msg_obj = _parse_history_message(raw, budget)
                 if msg_obj is None:
+                    continue
+                ts = _parse_date_ts(msg_obj)
+                if not _passes_pre_delivery_guard(box, uid, ts, before_ts):
                     continue
                 item = sanitize_excerpt(raw, max_chars=max_chars)
                 item_mid = _normalize_mid(item.get("message_id") or "")
@@ -1166,8 +1781,8 @@ def search_full_body(
                     continue
                 item["direction"] = "sent" if sent else "inbound"
                 item["folder"] = folder
+                item["folder_role"] = role
                 item["uid"] = uid
-                ts = _parse_date_ts(msg_obj)
                 entries_by_key[dedupe_key] = (ts, uid, item)
                 picked_here += 1
 
@@ -1385,6 +2000,11 @@ def gather_doubt_context(
     folders: tuple[str, ...] = ("INBOX", "Archive", "Sent"),
     sent_folder: str = "",
     archive_folder: str = "",
+    review_folder: str = "",
+    spam_folder: str = "",
+    context_extra: tuple[str, ...] | list[str] = (),
+    context_exclude: tuple[str, ...] | list[str] = (),
+    before_ts: float | None = None,
     enable_full_body: bool = True,
     budget_s: float = 8.0,
     max_total_messages: int = 5,
@@ -1419,16 +2039,21 @@ def gather_doubt_context(
         reg_dom = features.registrable_domain(from_addr.rsplit("@", 1)[-1])
 
     try:
-        allowed = (
-            resolve_context_folders(
+        scope = (
+            resolve_context_scope(
                 box,
                 preferred=folders,
                 sent_folder=sent_folder,
                 archive_folder=archive_folder,
+                review_folder=review_folder,
+                spam_folder=spam_folder,
+                context_extra=context_extra,
+                context_exclude=context_exclude,
             )
             if box is not None
-            else ()
+            else ContextScope()
         )
+        allowed = scope.folders
 
         if allowed and total_cap > 0:
             # 1. Thread context
@@ -1444,6 +2069,12 @@ def gather_doubt_context(
                         exclude_mid=exclude_mid,
                         own_mailbox=own_mailbox,
                         folders=allowed,
+                        sent_folder=scope.sent_folder,
+                        review_folder=scope.review_folder,
+                        spam_folder=scope.spam_folder,
+                        context_exclude=scope.context_exclude,
+                        folder_roles=scope.folder_roles,
+                        before_ts=before_ts,
                         max_messages=total_cap,
                         deadline=deadline,
                         budget=budget,
@@ -1452,7 +2083,7 @@ def gather_doubt_context(
                         raw_thread, seen_mids, seen_keys, excl_mid, total_cap
                     )
                 except Exception as exc:
-                    log.warning("imap_context thread fetch failed: %s", exc)
+                    log.warning("imap_context thread fetch failed: %s", type(exc).__name__)
                 if _deadline_exceeded(deadline):
                     truncated = True
 
@@ -1470,6 +2101,12 @@ def gather_doubt_context(
                             exclude_mid=exclude_mid,
                             own_mailbox=own_mailbox,
                             folders=allowed,
+                            sent_folder=scope.sent_folder,
+                            review_folder=scope.review_folder,
+                            spam_folder=scope.spam_folder,
+                            context_exclude=scope.context_exclude,
+                            folder_roles=scope.folder_roles,
+                            before_ts=before_ts,
                             limit=min(3, total_cap),
                             deadline=deadline,
                             budget=budget,
@@ -1478,7 +2115,7 @@ def gather_doubt_context(
                             raw_sender, seen_mids, seen_keys, excl_mid, min(3, rem)
                         )
                     except Exception as exc:
-                        log.warning("imap_context sender fetch failed: %s", exc)
+                        log.warning("imap_context sender fetch failed: %s", type(exc).__name__)
                     if _deadline_exceeded(deadline):
                         truncated = True
 
@@ -1497,6 +2134,12 @@ def gather_doubt_context(
                             exclude_mid=exclude_mid,
                             own_mailbox=own_mailbox,
                             folders=allowed,
+                            sent_folder=scope.sent_folder,
+                            review_folder=scope.review_folder,
+                            spam_folder=scope.spam_folder,
+                            context_exclude=scope.context_exclude,
+                            folder_roles=scope.folder_roles,
+                            before_ts=before_ts,
                             limit=min(3, rem),
                             deadline=deadline,
                             budget=budget,
@@ -1505,7 +2148,7 @@ def gather_doubt_context(
                             raw_peers, seen_mids, seen_keys, excl_mid, min(3, rem)
                         )
                     except Exception as exc:
-                        log.warning("imap_context org peer fetch failed: %s", exc)
+                        log.warning("imap_context org peer fetch failed: %s", type(exc).__name__)
                     if _deadline_exceeded(deadline):
                         truncated = True
 
@@ -1530,6 +2173,12 @@ def gather_doubt_context(
                                 exclude_mid=exclude_mid,
                                 own_mailbox=own_mailbox,
                                 folders=allowed,
+                                sent_folder=scope.sent_folder,
+                                review_folder=scope.review_folder,
+                                spam_folder=scope.spam_folder,
+                                context_exclude=scope.context_exclude,
+                                folder_roles=scope.folder_roles,
+                                before_ts=before_ts,
                                 limit=min(3, rem),
                                 deadline=deadline,
                                 budget=budget,
@@ -1538,7 +2187,7 @@ def gather_doubt_context(
                                 raw_body, seen_mids, seen_keys, excl_mid, min(3, rem)
                             )
                         except Exception as exc:
-                            log.warning("imap_context full-body search failed: %s", exc)
+                            log.warning("imap_context full-body search failed: %s", type(exc).__name__)
                         if _deadline_exceeded(deadline):
                             truncated = True
     finally:
@@ -1547,13 +2196,14 @@ def gather_doubt_context(
             try:
                 box.select(prev_folder, readonly=restore_readonly)
             except Exception as exc:
+                safe_prev = "INBOX" if not restore_readonly else "<folder>"
                 log.error(
-                    "imap_context failed to restore folder %s (readonly=%s): %s",
-                    prev_folder, restore_readonly, exc,
+                    "imap_context failed to restore %s (readonly=%s): %s",
+                    safe_prev, restore_readonly, type(exc).__name__,
                 )
                 if not restore_readonly:
                     raise ImapRestoreError(
-                        f"failed to restore writable {prev_folder}: {type(exc).__name__}"
+                        f"failed to restore writable INBOX: {type(exc).__name__}"
                     ) from exc
 
     proof = _compute_sent_solicitation_proof(thread_messages, list(refs or []), facts or {}, auth=auth)

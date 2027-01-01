@@ -38,10 +38,13 @@ SHARED_SENDER_DOMAINS = frozenset({
     "sendgrid.net", "amazonses.com", "mailchimp.com", "mandrillapp.com",
     "mailgun.org", "postmarkapp.com", "sparkpostmail.com",
     "exactonline.nl", "mollie.com", "stripe.com",
-    "google.com", "microsoft.com", "mail.microsoft", "outlook.com", "icloud.com",
+    "google.com", "google.nl", "google.de", "google.co.uk",
+    "microsoft.com", "mail.microsoft", "outlook.com", "icloud.com",
     "onmicrosoft.com", "onmicrosoft.de", "appspotmail.com",
     "shopifyemail.com", "hubspotemail.net", "zendesk.com", "freshdesk.com",
-    "intercom-mail.com", "typeform.com", "docusign.net",
+    "intercom-mail.com", "typeform.com",
+    "docusign.net", "docusign.com", "adobesign.com", "dropbox.com", "amazonaws.com",
+    "amzn.to", "c.gle", "g.co", "goo.gl",
 })
 
 # Multi-tenant consumer / paid consumer mailbox providers not already in FREEMAIL
@@ -84,6 +87,7 @@ MULTI_TENANT_SUFFIXES = (
     "workers.dev", "github.io", "canva.site", "blogspot.com", "wordpress.com",
     "weebly.com", "wixsite.com", "azurewebsites.net", "surge.sh", "r2.dev",
     "appspot.com", "herokuapp.com", "onrender.com", "fly.dev",
+    "blob.core.windows.net",
     "onmicrosoft.com", "onmicrosoft.de",
 )
 
@@ -93,7 +97,7 @@ def is_multi_tenant_host(host: str) -> bool:
     return any(h == s or h.endswith("." + s) for s in MULTI_TENANT_SUFFIXES)
 
 
-def is_shared_sender_domain(dom: str) -> bool:
+def is_shared_sender_domain(dom: str, *, brand_registry=None) -> bool:
     """True when `dom` (or its registrable domain) is a freemail or multi-tenant shared domain."""
     from .public_suffix import registrable_domain as psl_domain
     clean = (dom or "").strip().lower().rstrip(".")
@@ -103,16 +107,25 @@ def is_shared_sender_domain(dom: str) -> bool:
     td = psl_domain(clean)
     if td:
         candidates.add(td)
-    blocked = FREEMAIL | SHARED_SENDER_DOMAINS
-    return any(c in blocked for c in candidates if c)
+    blocked = FREEMAIL | SHARED_SENDER_DOMAINS | SHORTENERS
+    if any(c in blocked for c in candidates if c):
+        return True
+    if brand_registry is not None:
+        is_shared_fn = getattr(brand_registry, "is_shared_service_domain", None)
+        is_short_fn = getattr(brand_registry, "is_shortener_domain", None)
+        if callable(is_shared_fn) and any(is_shared_fn(c) for c in candidates if c):
+            return True
+        if callable(is_short_fn) and any(is_short_fn(c) for c in candidates if c):
+            return True
+    return False
 
 
-def is_shared_mailbox_domain(dom: str) -> bool:
+def is_shared_mailbox_domain(dom: str, *, brand_registry=None) -> bool:
     """True when `dom` is a shared/freemail/multi-tenant consumer mailbox provider domain.
 
     Custom organizational domains (e.g. Google Workspace on a private domain) return False.
     """
-    if is_shared_sender_domain(dom):
+    if is_shared_sender_domain(dom, brand_registry=brand_registry):
         return True
     from .public_suffix import registrable_domain as psl_domain
     clean = (dom or "").strip().lower().rstrip(".")
@@ -157,6 +170,141 @@ def dual_use_sender_context(from_addr: str) -> dict | None:
 
 SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd", "cutt.ly",
               "rb.gy", "shorturl.at"}
+
+# Built-in brand-owned redirectors (separate from open public SHORTENERS for plain-link
+# first-party exceptions, but always classified as shared/non-tenant platforms).
+BRAND_SHORTENERS = frozenset({"amzn.to", "c.gle", "g.co", "goo.gl"})
+
+# Shared root/platform hosts that host content for many unrelated tenants: platform domain age
+# can never prove tenant age or ownership, and bare-host threat feeds must never hard-ban them.
+SHARED_PLATFORM_EXACT_HOSTS = frozenset({
+    "google.com", "www.google.com", "docs.google.com", "sites.google.com", "drive.google.com",
+    "forms.gle", "storage.googleapis.com", "firebasestorage.googleapis.com",
+    "mail.google.com", "accounts.google.com",
+    "microsoft.com", "www.microsoft.com", "forms.office.com", "onedrive.live.com",
+    "login.microsoftonline.com", "sharepoint.com", "blob.core.windows.net",
+    "onmicrosoft.com", "onmicrosoft.de", "appspotmail.com",
+    "github.com", "gist.github.com", "raw.githubusercontent.com",
+    "icloud.com", "dropbox.com", "www.dropbox.com",
+    "canva.com", "www.canva.com", "linktr.ee",
+    "bit.ly", "t.co", "tinyurl.com", "goo.gl", "amzn.to", "c.gle", "g.co",
+    "amazonaws.com", "s3.amazonaws.com", "cloudflare.com",
+    "pages.dev", "vercel.app", "netlify.app", "web.app", "firebaseapp.com",
+    "workers.dev", "github.io", "canva.site", "blogspot.com", "wordpress.com",
+    "weebly.com", "wixsite.com", "azurewebsites.net", "surge.sh", "r2.dev",
+})
+
+# Additional major brand roots excluded from bare-host threat feeds (never banned as bare hosts,
+# while remaining eligible for exact URL-hash matching and exclusive brand ownership).
+BARE_HOST_FEED_EXTRA_EXCLUDED = frozenset({
+    "apple.com", "www.apple.com", "paypal.com", "www.paypal.com",
+})
+
+
+def _builtin_saas_abuse_hosts() -> frozenset[str]:
+    """Return built-in `saas_abuse_global.json` hosts (single source shared with `ABUSED_SAAS_DOMAINS`)."""
+    return ABUSED_SAAS_DOMAINS
+
+
+def classify_shared_host(host: str, *, brand_registry=None) -> dict:
+    """Unified shared/multi-tenant/abused-SaaS/shortener host classifier.
+
+    Consumed across public threat-intel feed ingestion, local lookup, RDAP, passive intel,
+    Investigator aged-domain proofs, and canonical website verification so platform age or
+    shared hosting can never masquerade as dedicated tenant ownership.
+    """
+    from .public_suffix import registrable_domain as psl_domain
+
+    h = (host or "").strip().lower().rstrip(".")
+    empty = {
+        "host": h,
+        "is_shared": False,
+        "is_multi_tenant_suffix": False,
+        "is_shared_root": False,
+        "is_abused_saas": False,
+        "is_shortener": False,
+        "is_shared_mail": False,
+        "reason": "",
+    }
+    if not h:
+        return empty
+    h_bare = h.removeprefix("www.") if h.startswith("www.") and h.count(".") >= 2 else h
+    reg = registrable_domain(h)
+    td = psl_domain(h)
+    candidates = {c for c in (h, h_bare, reg, td) if c}
+
+    is_mt_suffix = is_multi_tenant_host(h)
+    saas_hosts = _builtin_saas_abuse_hosts()
+    is_abused_saas = any(h == s or h.endswith("." + s) for s in saas_hosts)
+    all_shorteners = SHORTENERS | BRAND_SHORTENERS
+    is_shortener = any(c in all_shorteners for c in candidates)
+    if not is_shortener and brand_registry is not None:
+        is_sh_fn = getattr(brand_registry, "is_shortener_domain", None)
+        if callable(is_sh_fn) and any(is_sh_fn(c) for c in candidates):
+            is_shortener = True
+    is_shared_root = (h in SHARED_PLATFORM_EXACT_HOSTS) or (h_bare in SHARED_PLATFORM_EXACT_HOSTS)
+    mail_blocked = FREEMAIL | SHARED_MAILBOX_DOMAINS | SHARED_SENDER_DOMAINS
+    is_shared_mail = any(c in mail_blocked for c in candidates)
+    if not is_shared_mail and brand_registry is not None:
+        is_ss_fn = getattr(brand_registry, "is_shared_service_domain", None)
+        if callable(is_ss_fn) and any(is_ss_fn(c) for c in candidates):
+            is_shared_mail = True
+
+    reason = ""
+    if is_mt_suffix:
+        reason = "multi_tenant_suffix"
+    elif is_shortener:
+        reason = "shortener"
+    elif is_abused_saas:
+        reason = "abused_saas"
+    elif is_shared_root:
+        reason = "shared_root"
+    elif is_shared_mail:
+        reason = "shared_mail"
+
+    return {
+        "host": h,
+        "is_shared": bool(is_mt_suffix or is_abused_saas or is_shortener or is_shared_root or is_shared_mail),
+        "is_multi_tenant_suffix": is_mt_suffix,
+        "is_shared_root": is_shared_root,
+        "is_abused_saas": is_abused_saas,
+        "is_shortener": is_shortener,
+        "is_shared_mail": is_shared_mail,
+        "reason": reason,
+    }
+
+
+def is_shared_or_multi_tenant_host(host: str, *, brand_registry=None) -> bool:
+    """True when `host` is a shared platform, multi-tenant host, abused SaaS host, shortener, or freemail."""
+    return bool(classify_shared_host(host, brand_registry=brand_registry)["is_shared"])
+
+
+def is_bare_host_feed_excluded(host: str) -> bool:
+    """True when `host` must NEVER enter bare-host threat feeds (`public_threat_host`).
+
+    Excludes shared roots, shorteners, freemail/shared mail roots, exact abused-SaaS roots,
+    and major brand roots while STILL permitting exact tenant subdomains (e.g. `evil.pages.dev`,
+    `phish.notion.site`) to be tracked at host level as soft `multi_tenant=True` entries.
+    Exact URLs on ALL hosts (including excluded roots and IPs) are tracked in `public_threat_url_hash`.
+    """
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return True
+    h_bare = h.removeprefix("www.") if h.startswith("www.") and h.count(".") >= 2 else h
+    saas_hosts = _builtin_saas_abuse_hosts()
+    exact_excluded = (
+        SHARED_PLATFORM_EXACT_HOSTS
+        | BARE_HOST_FEED_EXTRA_EXCLUDED
+        | SHORTENERS
+        | BRAND_SHORTENERS
+        | FREEMAIL
+        | SHARED_MAILBOX_DOMAINS
+        | SHARED_SENDER_DOMAINS
+        | set(MULTI_TENANT_SUFFIXES)
+        | saas_hosts
+    )
+    return h in exact_excluded or h_bare in exact_excluded
+
 
 _FALLBACK_ABUSED_SAAS_DOMAINS: frozenset[str] = frozenset({
     "sharepoint.com",
@@ -1064,6 +1212,109 @@ def verified_single_from_dmarc_pass(msg, authserv_id: str, *, require_header_fro
     return trusted_auth_results(msg, authserv_id, require_header_from=require_header_from).dmarc == "pass"
 
 
+_RFC8058_POST_RE = re.compile(r"^\s*List-Unsubscribe\s*=\s*One-Click\s*$", re.I)
+_RFC8058_URI_RE = re.compile(r"<\s*(https://[^<>\s]+)\s*>", re.I)
+
+
+def verified_rfc8058_one_click(msg: EmailMessage, authserv_id: str) -> bool:
+    """Transient diagnostic sensor for cryptographically signed RFC 8058 One-Click headers.
+
+    Observation-only in v2026.12.22: never substitutes for DMARC pass or weakens live floors.
+    Requires:
+    - Single trusted edge stamp (`matched`, no duplicate stamp), unambiguous single `From`, `dmarc != 'fail'`
+    - Non-freemail, non-shared-mailbox, non-multi-tenant sender domain
+    - Exactly one `List-Unsubscribe` header containing a valid public HTTPS URI (no IP/punycode/userinfo)
+      and exactly one `List-Unsubscribe-Post: List-Unsubscribe=One-Click` header
+    - A passing `edge.dkim_passes` clause (`header.d` aligned with `From`'s PSL registrable domain,
+      `header.b` prefix uniquely matching one `DKIM-Signature` header) with no `l=` body-length tag
+      and `h=` covering `from`, `subject`, `list-unsubscribe`, and `list-unsubscribe-post`.
+    """
+    edge = trusted_auth_results(msg, authserv_id)
+    if (
+        edge.stamp != "matched"
+        or edge.duplicate_stamp
+        or edge.dmarc == "fail"
+        or edge.dkim != "pass"
+        or not edge.from_addr
+    ):
+        return False
+    from . import public_suffix as _psl
+    from_dom = edge.from_addr.rpartition("@")[2].strip().rstrip(".").lower()
+    own = _psl.registrable_domain(from_dom, require_known_suffix=True)
+    if (
+        not own
+        or own in FREEMAIL
+        or is_shared_mailbox_domain(from_dom)
+        or is_shared_mailbox_domain(own)
+        or is_multi_tenant_host(from_dom)
+        or is_multi_tenant_host(own)
+    ):
+        return False
+    unsub_hdrs = msg.get_all("List-Unsubscribe") or []
+    post_hdrs = msg.get_all("List-Unsubscribe-Post") or []
+    if len(unsub_hdrs) != 1 or len(post_hdrs) != 1:
+        return False
+    if not _RFC8058_POST_RE.fullmatch(str(post_hdrs[0] or "")):
+        return False
+    https_uris = _RFC8058_URI_RE.findall(str(unsub_hdrs[0] or ""))
+    if not https_uris:
+        return False
+    valid_https = False
+    for uri in https_uris:
+        parsed = safe_urlparse(uri)
+        if parsed is None:
+            return False
+        if parsed.scheme.lower() != "https":
+            continue
+        if parsed.username is not None or "@" in (parsed.netloc or ""):
+            return False
+        host = (parsed.hostname or "").strip().rstrip(".").lower()
+        if not host or "xn--" in host or "." not in host:
+            return False
+        try:
+            ipaddress.ip_address(host)
+            return False
+        except ValueError:
+            pass
+        if _psl.registrable_domain(host, include_private=False, require_known_suffix=True):
+            valid_https = True
+    if not valid_https:
+        return False
+
+    signatures = msg.get_all("DKIM-Signature") or []
+    required_h = {"from", "subject", "list-unsubscribe", "list-unsubscribe-post"}
+    for clause in edge.dkim_passes:
+        domains = clause.values("header.d")
+        prefixes = clause.values("header.b")
+        if len(domains) != 1 or len(prefixes) != 1:
+            continue
+        domain = _extract_ar_domain(domains[0], allow_address=False)
+        prefix = _clean_ar_token(prefixes[0])
+        if (
+            not domain
+            or _psl.registrable_domain(domain, require_known_suffix=True) != own
+            or not re.fullmatch(r"[A-Za-z0-9+/]{8,}=*", prefix)
+        ):
+            continue
+        matches = []
+        for field in signatures:
+            pairs = [item.strip().split("=", 1) for item in str(field).split(";") if item.strip()]
+            if any(len(item) != 2 for item in pairs):
+                continue
+            tags = {k.strip().lower(): re.sub(r"\s+", "", v) for k, v in pairs}
+            if (
+                len(tags) == len(pairs)
+                and tags.get("d", "").lower().rstrip(".") == domain
+                and tags.get("b", "").startswith(prefix)
+            ):
+                matches.append(tags)
+        if len(matches) == 1 and "l" not in matches[0]:
+            signed_h = {h.strip().lower() for h in matches[0].get("h", "").split(":") if h.strip()}
+            if required_h <= signed_h:
+                return True
+    return False
+
+
 def auth_diagnostics(msg: EmailMessage, authserv_id: str, auth: dict) -> dict[str, object]:
     """Return only finite states, never header contents, identities or server names."""
     stamp, _, _ = _trusted_stamp(msg, authserv_id)
@@ -1246,8 +1497,11 @@ def _normalize_brand_text(text: str) -> str:
     """Strip zero-width chars, fold visual homoglyphs and accents for brand token matching."""
     cleaned = _ZERO_WIDTH_RE.sub("", str(text or "")).replace("\u00ad", "")
     nfkc = unicodedata.normalize("NFKC", cleaned)
-    folded = nfkc.translate(_HOMOGLYPH_FOLD_MAP).casefold()
-    decomposed = unicodedata.normalize("NFKD", folded)
+    return _fold_brand_accents(nfkc.translate(_HOMOGLYPH_FOLD_MAP))
+
+
+def _fold_brand_accents(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text.casefold())
     return "".join(c for c in decomposed if not unicodedata.combining(c))
 
 
@@ -1287,31 +1541,143 @@ def detect_display_script_obfuscation(display_name: str) -> dict:
     }
 
 
-def mentions_brand(text: str, brand_names: tuple[str, ...]) -> bool:
+_SHORT_ACRONYM_CONTEXT_CUES: frozenset[str] = frozenset({
+    "bank", "banking", "card", "cards", "creditcard", "kreditkarte",
+    "klantenservice", "kundenservice", "service", "support", "helpdesk",
+    "security", "beveiliging", "sicherheit", "verify", "verificatie", "verifizierung",
+    "account", "konto", "login", "inloggen", "anmelden", "portal", "online",
+    "pakket", "paket", "parcel", "delivery", "bezorging", "lieferung", "shipment", "zending", "sendung",
+    "overheid", "studiefinanciering", "reizen", "reisen", "travel",
+    "pay", "payment", "betaling", "zahlung", "billing", "factuur", "rechnung", "invoice",
+    "alert", "melding", "warnung", "update", "confirm", "bevestiging", "bestatigung",
+    "banque", "carte", "securite", "compte", "connexion", "colis", "livraison",
+    "paiement", "facture", "alerte", "confirmation",
+    "ecommerce", "express", "group", "direct", "diba", "nl", "de", "fr",
+})
+
+_BRAND_RAW_SPAN_RE = re.compile(
+    r"(?:[^\W_]|[\u200b-\u200f\ufeff\u2060\u202a-\u202e\u2066-\u2069\u00ad])+",
+    re.UNICODE,
+)
+_HONORIFIC_DOT_SPACE_RE = re.compile(r"^\.\s+")
+
+
+def _raw_tokens_for_brand_match(text: str) -> list[tuple[str, str, bool, bool, str]]:
+    """Return `(folded_word, raw_token, had_zero_width, had_homoglyph, trailing_chars)` tuples."""
+    # Compose decomposed accents before finding spans so they never split a word.
+    raw_in = unicodedata.normalize("NFC", str(text or ""))
+    zw_stripped_segments: list[tuple[str, str, bool, bool, str]] = []
+    # Match word-like spans allowing internal zero-width/soft-hyphen chars so `I\u200bNG` stays one token.
+    for m in _BRAND_RAW_SPAN_RE.finditer(raw_in):
+        seg = m.group(0)
+        had_zw = bool(_ZERO_WIDTH_RE.search(seg) or "\u00ad" in seg)
+        clean = _ZERO_WIDTH_RE.sub("", seg).replace("\u00ad", "")
+        if not clean:
+            continue
+        nfkc = unicodedata.normalize("NFKC", clean)
+        translated = nfkc.translate(_HOMOGLYPH_FOLD_MAP)
+        had_homoglyph = translated != nfkc
+        folded_text = _fold_brand_accents(translated)
+        trailing = raw_in[m.end():m.end() + 4]
+        for w in _WORD_RE.findall(folded_text):
+            zw_stripped_segments.append((w, nfkc, had_zw, had_homoglyph, trailing))
+    return zw_stripped_segments
+
+
+def _is_short_alpha_acronym_brand(brand: str, want_words: list[str]) -> bool:
+    raw = str(brand or "").strip()
+    return bool(
+        len(want_words) == 1
+        and 1 <= len(want_words[0]) <= 3
+        and raw.isalpha()
+        and raw.isupper()
+    )
+
+
+def _acronym_occurrence_matches(
+    tokens: list[tuple[str, str, bool, bool, str]],
+    idx: int,
+    *,
+    brand_raw: str,
+) -> bool:
+    """Validate one matched short all-caps acronym occurrence against raw casing & local context."""
+    _folded_w, raw_tok, had_zw, had_homoglyph, trailing = tokens[idx]
+    # 1. Script/zero-width obfuscation always counts as an adversarial brand match.
+    if had_zw or had_homoglyph:
+        return True
+    alpha_chars = [ch for ch in raw_tok if ch.isalpha()]
+    if not alpha_chars:
+        return False
+    # 2. Exact all-caps (e.g. "ING", "ING.", "ICS-card verify", "DUO", "TUI") always matches.
+    if all(ch.isupper() for ch in alpha_chars):
+        return True
+    # 3. Mixed/sponge-case obfuscation (uppercase letter after first char, e.g. "iNg", "iNg Bank").
+    if any(ch.isupper() for ch in alpha_chars[1:]):
+        return True
+    # 4. General title-case/lowercase honorific abbreviation `<tok>. <Name>` (dot followed by
+    #    whitespace and a non-cue token, e.g. "Ing. Jan de Vries — Factuur 2026-01"): never
+    #    matches as a brand, while domain labels ("ing.nl", "ing.de") and immediately cued
+    #    phrases ("Ing. Bank", "Ing. Klantenservice") still match via step 5.
+    if _HONORIFIC_DOT_SPACE_RE.match(trailing):
+        next_tok = tokens[idx + 1][0] if idx + 1 < len(tokens) else ""
+        if next_tok not in _SHORT_ACRONYM_CONTEXT_CUES:
+            return False
+    # 5. Title-case / lowercase acronym (e.g. "Ing Bank", "ing.nl", "ics-card verify", "dhl pakket")
+    #    matches only when paired with a nearby brand/service/security cue within +/-2 tokens.
+    lo = max(0, idx - 2)
+    hi = min(len(tokens), idx + 3)
+    for j in range(lo, hi):
+        if j == idx:
+            continue
+        if tokens[j][0] in _SHORT_ACRONYM_CONTEXT_CUES:
+            return True
+    return False
+
+
+def mentions_brand(
+    text: str,
+    brand_names: tuple[str, ...],
+    *,
+    exact_case_acronyms: frozenset[str] = frozenset(),
+) -> bool:
     """True when `text` names a brand as WHOLE words — never as a substring.
 
     A plain `brand in text` test made 'Ingrid', 'Booking.com' and 'Mailing list' all an ING
     impersonation (measured 2026-11-05: `Ingrid <i@example.nl>` produced "displaynaam noemt een
     merk"), which floors innocent mail to `review` — a coloured flag plus an alert per message.
     Brand names are matched as token *sequences*, so multi-word brands keep working:
-    'ABN AMRO' still hits 'ABN AMRO Bank' and 'ABN-AMRO'. Trade-off: a run-together spelling
-    ('PayPalInc') no longer matches; a phisher writes a recognisable brand name, not a concatenation.
+    'ABN AMRO' still hits 'ABN AMRO Bank' and 'ABN-AMRO'. For short (<=3 char) all-caps
+    alphabetic acronyms (e.g. ING, DUO, ICS, TUI) or brands explicitly flagged via
+    `exact_case_acronyms`, raw-case precision distinguishes title-case honorifics and
+    common words ('Ing. Jan de Vries', 'Duo Piano', 'Tui Bird') from uppercase, obfuscated,
+    or brand-cued mentions ('ING.', 'iNg Bank', 'ICS-card verify').
     """
-    hay = _words(text)
-    if not hay:
+    tokens = _raw_tokens_for_brand_match(text)
+    if not tokens:
         return False
+    hay = [t[0] for t in tokens]
     for brand in brand_names:
         want = _words(brand)
         n = len(want)
         if not n or n > len(hay):
             continue
+        short_acronym = (
+            _is_short_alpha_acronym_brand(brand, want)
+            or (n == 1 and str(brand).strip().casefold() in exact_case_acronyms)
+        )
         for i in range(len(hay) - n + 1):
             if hay[i:i + n] == want:
-                return True
+                if not short_acronym or _acronym_occurrence_matches(tokens, i, brand_raw=str(brand)):
+                    return True
     return False
 
 
-def sender_facts(msg: EmailMessage, brand_names: tuple[str, ...] = ()) -> dict:
+def sender_facts(
+    msg: EmailMessage,
+    brand_names: tuple[str, ...] = (),
+    *,
+    exact_case_acronyms: frozenset[str] = frozenset(),
+) -> dict:
     pairs = _addr_list(msg.get("From", "")) or [("", "")]
     display, addr = pairs[0]
     domain = addr.rsplit("@", 1)[-1] if "@" in addr else ""
@@ -1328,8 +1694,8 @@ def sender_facts(msg: EmailMessage, brand_names: tuple[str, ...] = ()) -> dict:
         "freemail": registrable_domain(domain) in FREEMAIL,
         # Both are whole-word matches: a substring test turned 'Ingrid' and 'Booking.com' into
         # ING impersonation (see mentions_brand).
-        "claims_brand": mentions_brand(hay, brand_names),          # display + subject: context
-        "brand_in_display": mentions_brand(display, brand_names),  # display only: the rule
+        "claims_brand": mentions_brand(hay, brand_names, exact_case_acronyms=exact_case_acronyms),
+        "brand_in_display": mentions_brand(display, brand_names, exact_case_acronyms=exact_case_acronyms),
         "return_path_domain": (_addr_list(msg.get("Return-Path", "")) or [("", "")])[0][1]
                               .rsplit("@", 1)[-1],
         "date": mail_date(msg),
@@ -1476,6 +1842,20 @@ def bulk_reason(msg: EmailMessage) -> str | None:
     if (msg.get("Precedence", "") or "").lower() in {"bulk", "list", "junk"}:
         return "precedence"
     return None
+
+
+def bulk_suppression_authenticated(auth: dict | None) -> bool:
+    """True iff verified current-message auth or validated local provenance permits bulk suppression.
+
+    Never relies on established_contact, a model newsletter category, or raw bulk/unsubscribe headers.
+    """
+    if not isinstance(auth, dict):
+        return False
+    return bool(
+        auth.get("dmarc") == "pass"
+        or auth.get("local_submission") is True
+        or auth.get("local_mta_injected") is True
+    )
 
 
 _UNICODE_HSPACE = r" \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000"
@@ -1750,11 +2130,13 @@ def _sanitize_encap_header(value: str, limit: int = 160) -> str:
 
 
 # The same immutable message feeds body analysis, link checks and multiple
-# policy evaluations. Scope decoded text and soft limit flags to that call.
+# policy evaluations. Scope decoded text, soft limit flags, and parsed outputs to that call.
 _decoded_parts: ContextVar[dict | None] = ContextVar("decoded_parts", default=None)
 _soft_limits: ContextVar[set[str] | None] = ContextVar("soft_limits", default=None)
+_parse_cache: ContextVar[dict | None] = ContextVar("parse_cache", default=None)
 MAX_CACHED_PARTS = 16
 MAX_CACHED_CHARS_PER_PART = 64 * 1024
+MAX_CACHED_PARSE_ENTRIES = 16
 
 
 def _note_soft_limit(kind: str) -> None:
@@ -1769,19 +2151,57 @@ def message_soft_limits() -> set[str]:
     return set(limits) if limits else set()
 
 
+def parse_cache_stats() -> dict[str, int]:
+    """Return hit/miss counters for the active message_decoding() parse cache."""
+    pc = _parse_cache.get()
+    if not isinstance(pc, dict):
+        return {"hits": 0, "misses": 0}
+    stats = pc.get("stats") or {}
+    return {"hits": int(stats.get("hits", 0)), "misses": int(stats.get("misses", 0))}
+
+
+def _cache_key_usable(obj) -> bool:
+    try:
+        hash(obj)
+        return True
+    except TypeError:
+        return False
+
+
+def _bump_parse_stat(pc: dict | None, kind: str) -> None:
+    if isinstance(pc, dict):
+        stats = pc.get("stats")
+        if isinstance(stats, dict):
+            stats[kind] = int(stats.get(kind, 0)) + 1
+
+
 @contextmanager
 def message_decoding():
     cache = {}
     limits: set[str] = set()
+    pc: dict = {
+        "dsn": {},
+        "body_raw": {},
+        "body_final": {},
+        "links": {},
+        "ordered_links": {},
+        "stats": {"hits": 0, "misses": 0},
+    }
     token = _decoded_parts.set(cache)
     limit_token = _soft_limits.set(limits)
+    parse_token = _parse_cache.set(pc)
     try:
         yield
     finally:
         cache.clear()
         limits.clear()
+        for bucket in pc.values():
+            if isinstance(bucket, dict):
+                bucket.clear()
+        pc.clear()
         _decoded_parts.reset(token)
         _soft_limits.reset(limit_token)
+        _parse_cache.reset(parse_token)
 
 
 def _decode_text_part(part: EmailMessage) -> str:
@@ -1826,6 +2246,13 @@ def _decode_uncached(part: EmailMessage) -> str:
 class _BodyBudget:
     def __init__(self):
         self.remaining = MAX_BODY_CHARS
+        self.truncated = False
+        self.omitted_parts: list[str] = []
+
+    def mark_omitted(self, reason: str) -> None:
+        self.truncated = True
+        if reason and reason not in self.omitted_parts:
+            self.omitted_parts.append(reason)
 
 
 def _own_body_parts(msg: EmailMessage, budget: _BodyBudget | None = None) -> tuple[str, str]:
@@ -1861,6 +2288,7 @@ def _own_body_parts(msg: EmailMessage, budget: _BodyBudget | None = None) -> tup
             content = _decode_text_part(part)
             budget.remaining -= len(content)
             if budget.remaining < 0:
+                budget.mark_omitted("decoded_body_limit")
                 raise InspectionLimit("decoded body")
             if content.strip():
                 if ctype == "text/plain":
@@ -1873,6 +2301,8 @@ def _own_body_parts(msg: EmailMessage, budget: _BodyBudget | None = None) -> tup
             raise
         except Exception:
             continue
+    if stack:
+        budget.mark_omitted("mime_node_limit")
     return (
         _normalise_body_text("\n\n".join(plain_chunks)),
         _normalise_body_text("\n\n".join(html_chunks)),
@@ -1960,13 +2390,15 @@ def _combine_alternatives(plain_b: str, html_b: str, max_chars: int, sep: str) -
     return (plain_b[:p_take] + sep + html_b[:h_take])[:max_chars]
 
 
-def _merge_body_alternatives(plain: str, html: str, max_chars: int) -> tuple[str, bool]:
-    """Combine plain/HTML text for one message level and flag strong alternative divergence."""
+def _merge_body_alternatives_info(plain: str, html: str, max_chars: int) -> tuple[str, bool, bool]:
+    """Combine plain/HTML text for one message level and report (text, divergent, clipped)."""
     max_chars = max(0, int(max_chars))
     plain_b = plain[:max_chars]
     html_b = html[:max_chars]
     if not plain_b or not html_b:
-        return plain_b or html_b, False
+        raw_src = plain if plain else html
+        out = plain_b or html_b
+        return out, False, len(raw_src) > len(out)
 
     p_folded = _fold_compare_text(plain_b)
     h_folded = _fold_compare_text(html_b)
@@ -1986,7 +2418,7 @@ def _merge_body_alternatives(plain: str, html: str, max_chars: int) -> tuple[str
     h_substantive = len(h_tokens) >= 12 or h_eff_nonws >= 80
 
     if _is_html_fallback_stub(plain_b, p_tokens) and (h_substantive or len(html_b) >= len(plain_b)):
-        return html_b, False
+        return html_b, False, len(html) > len(html_b)
 
     p_word_set, h_word_set = set(p_all_words), set(h_all_words)
     if p_substantive and h_substantive:
@@ -2005,7 +2437,10 @@ def _merge_body_alternatives(plain: str, html: str, max_chars: int) -> tuple[str
         divergent = False
 
     if divergent:
-        return _combine_alternatives(plain_b, html_b, max_chars, "\n\n[HTML-versie wijkt af]\n"), True
+        sep = "\n\n[HTML-versie wijkt af]\n"
+        combined = _combine_alternatives(plain_b, html_b, max_chars, sep)
+        clipped = (len(plain) + len(html) + len(sep)) > max_chars
+        return combined, True, clipped
 
     p_in_h = (
         (len(p_cmp & h_cmp) / len(p_cmp))
@@ -2017,10 +2452,19 @@ def _merge_body_alternatives(plain: str, html: str, max_chars: int) -> tuple[str
     )
     if plain_has_uncovered:
         if h_cmp <= p_cmp and h_word_set <= p_word_set:
-            return plain_b, False
-        return _combine_alternatives(plain_b, html_b, max_chars, "\n\n[HTML-versie]\n"), False
+            return plain_b, False, len(plain) > len(plain_b)
+        sep = "\n\n[HTML-versie]\n"
+        combined = _combine_alternatives(plain_b, html_b, max_chars, sep)
+        clipped = (len(plain) + len(html) + len(sep)) > max_chars
+        return combined, False, clipped
 
-    return html_b, False
+    return html_b, False, len(html) > len(html_b)
+
+
+def _merge_body_alternatives(plain: str, html: str, max_chars: int) -> tuple[str, bool]:
+    """Combine plain/HTML text for one message level and flag strong alternative divergence."""
+    text, divergent, _clipped = _merge_body_alternatives_info(plain, html, max_chars)
+    return text, divergent
 
 
 def encapsulated_messages(
@@ -2038,7 +2482,7 @@ def encapsulated_messages(
     stack: list[tuple[EmailMessage, int, bool]] = [(msg, 0, True)]
     visited_nodes = 0
     max_nodes = MAX_CONTENT_LEAF_PARTS * 4
-    while stack and len(out) < max_messages and visited_nodes < max_nodes:
+    while stack and visited_nodes < max_nodes:
         node, depth, is_root = stack.pop()
         visited_nodes += 1
         ctype = (node.get_content_type() or "").lower()
@@ -2046,14 +2490,20 @@ def encapsulated_messages(
             continue
         if not is_root and ctype in _ENCAPSULATED_MSG_TYPES:
             if depth >= max_depth:
+                budget.mark_omitted("encapsulated_depth_limit")
+                continue
+            unwrapped = _unwrap_encapsulated_messages(node)
+            if not unwrapped:
+                budget.mark_omitted("encapsulated_unreadable")
                 continue
             to_push: list[tuple[EmailMessage, int, bool]] = []
-            for inner in _unwrap_encapsulated_messages(node):
+            for inner in unwrapped:
                 if len(out) >= max_messages:
+                    budget.mark_omitted("encapsulated_count_limit")
                     break
                 inner_plain, inner_html = _own_body_parts(inner, budget)
-                inner_text, inner_div = _merge_body_alternatives(
-                    inner_plain[:max_chars], inner_html[:max_chars], max_chars
+                inner_text, inner_div, inner_clipped = _merge_body_alternatives_info(
+                    inner_plain, inner_html, max_chars
                 )
                 inner_text = _ENCAP_DELIM_RE.sub("", inner_text).strip()
                 out.append({
@@ -2066,9 +2516,16 @@ def encapsulated_messages(
                     "html": inner_html[:max_chars],
                     "divergent": inner_div,
                     "text": inner_text,
+                    "clipped": bool(inner_clipped or len(inner_plain) > max_chars or len(inner_html) > max_chars),
                 })
                 if depth + 1 < max_depth:
                     to_push.append((inner, depth + 1, True))
+                elif any(
+                    (child.get_content_type() or "").lower() in _ENCAPSULATED_MSG_TYPES
+                    for child in (inner.walk() if hasattr(inner, "walk") else ())
+                    if child is not inner
+                ):
+                    budget.mark_omitted("encapsulated_depth_limit")
             stack.extend(reversed(to_push))
             continue
         if node.is_multipart():
@@ -2079,6 +2536,8 @@ def encapsulated_messages(
                     for child in reversed(children)
                     if hasattr(child, "get_content_type")
                 )
+    if stack:
+        budget.mark_omitted("encapsulated_node_limit")
     return out
 
 
@@ -2121,6 +2580,22 @@ def _is_ip_literal(host: str) -> bool:
         return False
 
 
+def _matches_brand_domain_entry(
+    host: str,
+    reg: str,
+    entry: str,
+    *,
+    allow_tld_suffix: bool = False,
+) -> bool:
+    """Match a host/registrable domain against a brand domain entry, handling leading-dot brand TLDs safely."""
+    e = str(entry or "").strip().lower()
+    if not e:
+        return False
+    if e.startswith("."):
+        return bool(allow_tld_suffix and host and not host.startswith(".") and len(host) > len(e) and host.endswith(e))
+    return bool(reg and tenant_registrable_domain(e.rstrip(".")) == reg)
+
+
 def is_neutral_dsn_help_link(
     href: str,
     bounce_from_domain: str = "",
@@ -2134,7 +2609,6 @@ def is_neutral_dsn_help_link(
     sensitive login/payment paths.
     """
     from urllib.parse import parse_qsl
-    from .brand_domains import VERIFIED
 
     raw = str(href or "").strip()
     if not raw:
@@ -2187,10 +2661,11 @@ def is_neutral_dsn_help_link(
     }
     if _bounce_alias.get(bounce_reg) == link_reg:
         return True
-    for doms in VERIFIED.values():
-        norm = {tenant_registrable_domain(str(d).lower()) for d in doms if d}
-        if bounce_reg in norm and link_reg in norm:
-            return True
+    bounce_host = (bounce_from_domain or "").strip().lower().rstrip(".")
+    from .brand_domains import BUILTIN_REGISTRY
+    bounce_owners = BUILTIN_REGISTRY.owners(bounce_host, exclusive=False)
+    if bounce_owners and (bounce_owners & BUILTIN_REGISTRY.owners(host, exclusive=False)):
+        return True
     return False
 
 
@@ -2245,6 +2720,15 @@ def dsn_report_info(msg: EmailMessage) -> dict:
     message/delivery-status child part, and an auto-generated envelope indicator
     (empty Return-Path <> or Auto-Submitted: auto-replied/auto-generated).
     """
+    pc = _parse_cache.get()
+    dsn_bucket = pc.get("dsn") if isinstance(pc, dict) else None
+    can_cache = isinstance(dsn_bucket, dict) and _cache_key_usable(msg)
+    if can_cache and msg in dsn_bucket:
+        _bump_parse_stat(pc, "hits")
+        cached = dsn_bucket[msg]
+        return {**cached, "encapsulated_recipients": list(cached["encapsulated_recipients"])}
+    if can_cache:
+        _bump_parse_stat(pc, "misses")
     ctype = (msg.get_content_type() or "").lower()
     report_type = (msg.get_param("report-type") or "").strip().lower()
     is_report = ctype == "multipart/report" and report_type == "delivery-status"
@@ -2294,7 +2778,7 @@ def dsn_report_info(msg: EmailMessage) -> dict:
     auto_sub = str(msg.get("Auto-Submitted") or "").strip().lower()
     auto_generated = auto_sub.startswith(("auto-replied", "auto-generated"))
     is_dsn = bool(is_report and has_delivery_status and (null_return_path or auto_generated))
-    return {
+    res = {
         "is_dsn": is_dsn,
         "has_delivery_status": has_delivery_status,
         "has_encapsulated_orig": has_encapsulated_orig,
@@ -2307,39 +2791,177 @@ def dsn_report_info(msg: EmailMessage) -> dict:
         "null_return_path": null_return_path,
         "auto_generated": auto_generated,
     }
+    if can_cache and len(dsn_bucket) < MAX_CACHED_PARSE_ENTRIES:
+        dsn_bucket[msg] = {**res, "encapsulated_recipients": tuple(encapsulated_recipients)}
+    return res
 
 
-def body_analysis(msg: EmailMessage, max_chars: int = 6000) -> dict:
-    """Extract bounded plain/HTML text, encapsulated bounces/forwards, and alternative divergence.
+DETERMINISTIC_BODY_SCAN_CHARS = 131_072
+
+
+def _combine_encapsulated_text(
+    outer_text: str,
+    entries: list[str],
+    max_chars: int,
+    *,
+    is_dsn: bool,
+) -> tuple[str, bool]:
+    """Assemble outer + encapsulated entries inside `max_chars` and report whether clipping occurred."""
+    if not entries:
+        return outer_text[:max_chars], len(outer_text) > max_chars
+    unbounded = "\n\n".join(([outer_text] if outer_text else []) + entries)
+    if len(unbounded) <= max_chars:
+        return unbounded, False
+    outer_cap = max(0, (max_chars * 2) // 3) if is_dsn else max(0, max_chars // 3)
+    outer_slice = outer_text[:outer_cap].rstrip() if len(outer_text) > outer_cap else outer_text
+    blocks: list[str] = []
+    sep_overhead = (2 if outer_slice else 0) + 2 * max(0, len(entries) - 1)
+    avail = max(0, max_chars - len(outer_slice) - sep_overhead)
+    per_item = avail // len(entries)
+    if per_item > 0:
+        for entry in entries:
+            piece = entry[:per_item].rstrip()
+            if piece:
+                blocks.append(piece)
+    parts_out = ([outer_slice] if outer_slice else []) + blocks
+    return "\n\n".join(parts_out)[:max_chars], True
+
+
+def _copy_body_analysis_result(res: dict) -> dict:
+    return {
+        **res,
+        "encapsulated": [dict(item) for item in (res.get("encapsulated") or ())],
+        "omitted_parts": list(res.get("omitted_parts") or ()),
+    }
+
+
+def body_analysis(
+    msg: EmailMessage,
+    max_chars: int = 6000,
+    *,
+    scan_chars: int | None = None,
+) -> dict:
+    """Extract bounded plain/HTML text, encapsulated bounces/forwards, divergence, and exact coverage.
 
     Prefers visible HTML text when both parts match, ignores short HTML-fallback plain stubs,
     exposes both parts whenever plain text has uncovered content or alternatives strongly diverge,
-    and flags divergence for two substantive low-overlap parts or unmatched stubs.
+    and computes pre-slice Unicode character counts up to `scan_cap` (default 131,072 chars) so
+    truncation is never inferred from a slice ending at its budget.
     """
     max_chars = max(0, int(max_chars))
+    scan_cap = max(
+        max_chars,
+        DETERMINISTIC_BODY_SCAN_CHARS if scan_chars is None else max(max_chars, int(scan_chars)),
+    )
+    pc = _parse_cache.get()
+    body_final_bucket = pc.get("body_final") if isinstance(pc, dict) else None
+    body_raw_bucket = pc.get("body_raw") if isinstance(pc, dict) else None
+    can_cache = (
+        isinstance(body_final_bucket, dict)
+        and isinstance(body_raw_bucket, dict)
+        and _cache_key_usable(msg)
+    )
+    pre_soft_limits = message_soft_limits()
+    final_key = (msg, max_chars, scan_cap, bool(pre_soft_limits))
+    if can_cache and final_key in body_final_bucket:
+        cached_res, added_limits = body_final_bucket[final_key]
+        for kind in added_limits:
+            _note_soft_limit(kind)
+        _bump_parse_stat(pc, "hits")
+        return _copy_body_analysis_result(cached_res)
+
+    raw_key = (msg, scan_cap)
     budget = _BodyBudget()
-    outer_plain, outer_html = _own_body_parts(msg, budget)
+    if can_cache and raw_key in body_raw_bucket:
+        (
+            outer_plain,
+            outer_html,
+            outer_full_text,
+            outer_divergent_full,
+            outer_full_clipped,
+            encap_full_tup,
+            raw_budget_truncated,
+            raw_budget_omitted,
+            raw_added_limits,
+        ) = body_raw_bucket[raw_key]
+        for kind in raw_added_limits:
+            _note_soft_limit(kind)
+        budget.truncated = raw_budget_truncated
+        budget.omitted_parts = list(raw_budget_omitted)
+        encap_full = [dict(item) for item in encap_full_tup]
+        _bump_parse_stat(pc, "hits")
+    else:
+        if can_cache:
+            _bump_parse_stat(pc, "misses")
+        outer_plain, outer_html = _own_body_parts(msg, budget)
+        outer_full_text, outer_divergent_full, outer_full_clipped = _merge_body_alternatives_info(
+            outer_plain, outer_html, scan_cap
+        )
+        outer_full_clipped = bool(
+            outer_full_clipped
+            or len(outer_plain) > scan_cap
+            or len(outer_html) > scan_cap
+        )
+        encap_full = encapsulated_messages(msg, max_chars=scan_cap, budget=budget)
+        raw_added_limits = tuple(sorted(message_soft_limits() - pre_soft_limits))
+        if can_cache and len(body_raw_bucket) < MAX_CACHED_PARSE_ENTRIES:
+            body_raw_bucket[raw_key] = (
+                outer_plain,
+                outer_html,
+                outer_full_text,
+                outer_divergent_full,
+                outer_full_clipped,
+                tuple(dict(item) for item in encap_full),
+                budget.truncated,
+                tuple(budget.omitted_parts),
+                raw_added_limits,
+            )
+
     outer_plain_b = outer_plain[:max_chars]
     outer_html_b = outer_html[:max_chars]
-    outer_text, outer_divergent = _merge_body_alternatives(outer_plain_b, outer_html_b, max_chars)
-    encap = encapsulated_messages(msg, max_chars=max_chars, budget=budget)
-    if not encap:
-        return {
+    outer_text, outer_div_bounded, outer_bounded_clipped = _merge_body_alternatives_info(
+        outer_plain, outer_html, max_chars
+    )
+    outer_divergent = bool(outer_divergent_full or outer_div_bounded)
+    soft_limited = bool(message_soft_limits())
+    if soft_limited:
+        budget.mark_omitted("message_soft_limit")
+
+    if not encap_full:
+        if outer_full_clipped:
+            budget.mark_omitted("body_scan_limit")
+        det_clipped = bool(outer_full_clipped or budget.truncated or soft_limited)
+        total_chars: int | None = None if det_clipped else len(outer_full_text)
+        returned_chars = len(outer_text)
+        body_truncated = bool(
+            det_clipped
+            or outer_bounded_clipped
+            or (total_chars is not None and returned_chars < total_chars)
+        )
+        res = {
             "text": outer_text,
             "plain": outer_plain_b,
             "html": outer_html_b,
             "divergent": outer_divergent,
             "encapsulated": [],
+            "full_text": outer_full_text,
+            "body_chars_returned": returned_chars,
+            "body_chars_total": total_chars,
+            "body_truncated": body_truncated,
+            "deterministic_truncated": det_clipped,
+            "omitted_parts": list(dict.fromkeys(budget.omitted_parts)),
         }
+        if can_cache and len(body_final_bucket) < MAX_CACHED_PARSE_ENTRIES * 2:
+            body_final_bucket[final_key] = (_copy_body_analysis_result(res), raw_added_limits)
+        return res
 
     is_dsn = dsn_report_info(msg)["is_dsn"]
     # For structural RFC 3464 bounces, prioritize the outer mail-server notice (2/3 budget)
     # and label the returned original message clearly so bounced spam prose never masquerades
     # as text authored by the bounce sender.
-    outer_cap = max(0, (max_chars * 2) // 3) if is_dsn else max(0, max_chars // 3)
-    outer_slice = outer_text[:outer_cap].rstrip() if len(outer_text) > outer_cap else outer_text
-    entries: list[str] = []
-    for item in encap:
+    entries_full: list[str] = []
+    encap_bounded: list[dict] = []
+    for item in encap_full:
         banner = (
             f"[BIJGEVOEGD BERICHT — {item['content_type']}] "
             "(teruggestuurd oorspronkelijk bericht in bounce — NIET van deze mailserver)"
@@ -2355,43 +2977,75 @@ def body_analysis(msg: EmailMessage, max_chars: int = 6000) -> dict:
             header_lines.append(f"Subject: {item['subject']}")
         if item["text"] or len(header_lines) > 1:
             head = "\n".join(header_lines)
-            entries.append(f"{head}\n\n{item['text']}" if item["text"] else head)
+            entries_full.append(f"{head}\n\n{item['text']}" if item["text"] else head)
+        encap_bounded.append({
+            "content_type": item["content_type"],
+            "from": item["from"],
+            "to": item["to"],
+            "subject": item["subject"],
+            "date": item["date"],
+            "plain": item["plain"][:max_chars],
+            "html": item["html"][:max_chars],
+            "divergent": item["divergent"],
+            "text": item["text"][:max_chars],
+        })
 
-    blocks: list[str] = []
-    if entries:
-        sep_overhead = (2 if outer_slice else 0) + 2 * max(0, len(entries) - 1)
-        avail = max(0, max_chars - len(outer_slice) - sep_overhead)
-        per_item = avail // len(entries)
-        if per_item > 0:
-            for entry in entries:
-                piece = entry[:per_item].rstrip()
-                if piece:
-                    blocks.append(piece)
+    full_combined, full_encap_clipped = _combine_encapsulated_text(
+        outer_full_text, entries_full, scan_cap, is_dsn=is_dsn
+    )
+    combined_text, bounded_encap_clipped = _combine_encapsulated_text(
+        outer_text, entries_full, max_chars, is_dsn=is_dsn
+    )
 
-    parts_out = ([outer_slice] if outer_slice else []) + blocks
-    combined_text = "\n\n".join(parts_out)[:max_chars]
-
+    outer_cap = max(0, (max_chars * 2) // 3) if is_dsn else max(0, max_chars // 3)
     plain_cap = outer_plain_b[:outer_cap].rstrip() if len(outer_plain_b) > outer_cap else outer_plain_b
     html_cap = outer_html_b[:outer_cap].rstrip() if len(outer_html_b) > outer_cap else outer_html_b
-    plain_chunks = ([plain_cap] if plain_cap else []) + [item["plain"] for item in encap if item["plain"]]
-    html_chunks = ([html_cap] if html_cap else []) + [item["html"] for item in encap if item["html"]]
+    plain_chunks = ([plain_cap] if plain_cap else []) + [item["plain"] for item in encap_bounded if item["plain"]]
+    html_chunks = ([html_cap] if html_cap else []) + [item["html"] for item in encap_bounded if item["html"]]
     plain_out = "\n\n".join(plain_chunks)[:max_chars]
     html_out = "\n\n".join(html_chunks)[:max_chars]
-    divergent = outer_divergent if is_dsn else (outer_divergent or any(item["divergent"] for item in encap))
-    return {
+    divergent = outer_divergent if is_dsn else (outer_divergent or any(item["divergent"] for item in encap_full))
+
+    if outer_full_clipped or full_encap_clipped:
+        budget.mark_omitted("body_scan_limit")
+    det_clipped = bool(
+        outer_full_clipped
+        or full_encap_clipped
+        or budget.truncated
+        or soft_limited
+        or any(item.get("clipped") for item in encap_full)
+    )
+    total_chars = None if det_clipped else len(full_combined)
+    returned_chars = len(combined_text)
+    body_truncated = bool(
+        det_clipped
+        or outer_bounded_clipped
+        or bounded_encap_clipped
+        or (total_chars is not None and returned_chars < total_chars)
+    )
+    res = {
         "text": combined_text,
         "plain": plain_out,
         "html": html_out,
         "divergent": divergent,
-        "encapsulated": encap,
+        "encapsulated": encap_bounded,
+        "full_text": full_combined,
+        "body_chars_returned": returned_chars,
+        "body_chars_total": total_chars,
+        "body_truncated": body_truncated,
+        "deterministic_truncated": det_clipped,
+        "omitted_parts": list(dict.fromkeys(budget.omitted_parts)),
     }
+    if can_cache and len(body_final_bucket) < MAX_CACHED_PARSE_ENTRIES * 2:
+        body_final_bucket[final_key] = (_copy_body_analysis_result(res), raw_added_limits)
+    return res
 
 
 def body_text(msg: EmailMessage, max_chars: int = 6000) -> str:
     return body_analysis(msg, max_chars)["text"]
 
 
-PAYMENT_BODY_SCAN_CHARS = 65536
+PAYMENT_BODY_SCAN_CHARS = DETERMINISTIC_BODY_SCAN_CHARS
 
 
 def payment_body_parts(msg: EmailMessage, max_chars: int = PAYMENT_BODY_SCAN_CHARS) -> dict:
@@ -2740,20 +3394,16 @@ def _strip_quoted_plain_lines(text: str) -> str:
     return "\n".join(kept)
 
 
-def extract_ordered_content_links(
+def _extract_ordered_content_links_uncached(
     msg: EmailMessage,
     max_links: int = 120,
     *,
     skip_dsn_encapsulated: bool = False,
-) -> list[dict]:
-    """Extract ordered, non-deduplicated links from the primary unquoted representation.
-
-    Prefers HTML parts over plain-text alternatives so `multipart/alternative` duplicates
-    and quoted reply history cannot inflate counts or manufacture structural splits.
-    """
+) -> tuple[list[dict], bool]:
     leaves = list(_iter_content_leaf_parts(msg, include_dsn_encapsulated=not skip_dsn_encapsulated))
     html_links: list[dict] = []
     remaining = max(max_links * 2, MAX_URL_CANDIDATES)
+    hit_limit = False
     for part in leaves:
         if part.get_content_type() != "text/html":
             continue
@@ -2769,14 +3419,17 @@ def extract_ordered_content_links(
         for href, text in parser.anchors:
             remaining -= 1
             if remaining < 0:
-                return html_links
+                hit_limit = True
+                return html_links, hit_limit
             if not href.lower().startswith(("http://", "https://")):
                 continue
             html_links.append({"href": href, "anchor": text[:120], "source": "html"})
             if len(html_links) >= max_links:
-                return html_links
+                return html_links, hit_limit
+        if parser.truncated:
+            hit_limit = True
     if html_links:
-        return html_links
+        return html_links, hit_limit
     plain_links: list[dict] = []
     for part in leaves:
         if part.get_content_type() != "text/plain":
@@ -2790,8 +3443,95 @@ def extract_ordered_content_links(
         for href in _plain_urls(unquoted):
             plain_links.append({"href": href, "anchor": "", "source": "plain"})
             if len(plain_links) >= max_links:
-                return plain_links
-    return plain_links
+                return plain_links, hit_limit
+    return plain_links, hit_limit
+
+
+def extract_ordered_content_links(
+    msg: EmailMessage,
+    max_links: int = 120,
+    *,
+    skip_dsn_encapsulated: bool = False,
+) -> list[dict]:
+    """Extract ordered, non-deduplicated links from the primary unquoted representation.
+
+    Prefers HTML parts over plain-text alternatives so `multipart/alternative` duplicates
+    and quoted reply history cannot inflate counts or manufacture structural splits.
+    """
+    pc = _parse_cache.get()
+    bucket = pc.get("ordered_links") if isinstance(pc, dict) else None
+    can_cache = isinstance(bucket, dict) and _cache_key_usable(msg)
+    key = (msg, bool(skip_dsn_encapsulated))
+    if can_cache and key in bucket:
+        entry = bucket[key]
+        exact = entry["exact"]
+        if max_links in exact:
+            _bump_parse_stat(pc, "hits")
+            return [dict(item) for item in exact[max_links]]
+        best = entry.get("best_clean")
+        if best is not None and max_links >= 1:
+            best_max, best_links = best
+            if best_max >= max_links or len(best_links) < best_max:
+                _bump_parse_stat(pc, "hits")
+                return [dict(item) for item in best_links[:max_links]]
+    if can_cache:
+        _bump_parse_stat(pc, "misses")
+    found, hit_limit = _extract_ordered_content_links_uncached(
+        msg, max_links, skip_dsn_encapsulated=skip_dsn_encapsulated,
+    )
+    if can_cache and (key in bucket or len(bucket) < MAX_CACHED_PARSE_ENTRIES):
+        entry = bucket.setdefault(key, {"exact": {}, "best_clean": None})
+        frozen = tuple(dict(item) for item in found)
+        if len(entry["exact"]) < MAX_CACHED_PARSE_ENTRIES:
+            entry["exact"][max_links] = frozen
+        if not hit_limit and max_links >= 1:
+            prev_best = entry.get("best_clean")
+            if prev_best is None or max_links > prev_best[0]:
+                entry["best_clean"] = (max_links, frozen)
+    return found
+
+
+def resolve_brand_ownership_registry(ownership_sets=None):
+    """Resolve an optional ownership mapping/registry into a BrandRegistry instance."""
+    from .brand_domains import BUILTIN_REGISTRY, BrandRegistry, resolve_brand_registry
+    if isinstance(ownership_sets, BrandRegistry):
+        return ownership_sets
+    if ownership_sets is None:
+        return BUILTIN_REGISTRY
+    if isinstance(ownership_sets, dict):
+        return resolve_brand_registry(tuple(ownership_sets.keys()), ownership_sets)
+    return BrandRegistry()
+
+
+def host_matches_sender_or_brand(
+    host: str,
+    *,
+    from_domain: str = "",
+    from_reg: str = "",
+    sender_owners: set[str] | frozenset[str] | None = None,
+    ownership_sets=None,
+) -> bool:
+    """Return True when `host` shares the sender's tenant registrable domain or exclusive brand owner."""
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    h_reg = tenant_registrable_domain(h) or h
+    eff_from_host = (from_domain or "").strip().lower().rstrip(".")
+    eff_from_reg = (from_reg or "").strip().lower().rstrip(".") or (
+        tenant_registrable_domain(eff_from_host) if eff_from_host else ""
+    )
+    if eff_from_reg and h_reg == eff_from_reg:
+        return True
+    active_reg = resolve_brand_ownership_registry(ownership_sets)
+    eff_owners = (
+        sender_owners
+        if sender_owners is not None
+        else (active_reg.owners(eff_from_host or eff_from_reg, exclusive=True) if (eff_from_host or eff_from_reg) else set())
+    )
+    if not eff_owners:
+        return False
+    h_owners = active_reg.owners(h, exclusive=True)
+    return bool(h_owners and (eff_owners & h_owners))
 
 
 def summarize_link_roles(
@@ -2799,6 +3539,7 @@ def summarize_link_roles(
     *,
     from_domain: str = "",
     ownership_sets=None,
+    max_links: int = 50,
 ) -> dict:
     """Compact factual ordered URL-level role & destination breakdown (zero raw URLs/paths/PII).
 
@@ -2807,51 +3548,29 @@ def summarize_link_roles(
     destinations in document order before footer filtering and deduplication, and computes
     the general `lead_link_content_split` structural sensor.
     """
-    from_reg = tenant_registrable_domain((from_domain or "").strip().lower().rstrip("."))
-    sender_owners: set[str] = set()
-    sets_map: dict[str, set[str]] = {}
-    from .brand_domains import VERIFIED
-    if isinstance(ownership_sets, dict):
-        for name, doms in ownership_sets.items():
-            norm = {tenant_registrable_domain(str(d).lower()) for d in (doms or ()) if d}
-            norm.discard("")
-            if norm:
-                sets_map[name] = norm
-                if from_reg and from_reg in norm:
-                    sender_owners.add(name)
-    if not sender_owners and from_reg:
-        for name, doms in VERIFIED.items():
-            norm = {tenant_registrable_domain(str(d).lower()) for d in (doms or ()) if d}
-            if from_reg in norm:
-                sender_owners.add(name)
-                sets_map.setdefault(name, norm)
+    from_host = (from_domain or "").strip().lower().rstrip(".")
+    from_reg = tenant_registrable_domain(from_host)
+    active_reg = resolve_brand_ownership_registry(ownership_sets)
+    sender_owners = active_reg.owners(from_host, exclusive=True) if from_host else set()
 
     def _same_brand(h: str, h_reg: str) -> bool:
-        if from_reg and h_reg == from_reg:
-            return True
-        if not sender_owners:
-            return False
-        for name in sender_owners:
-            if h_reg in sets_map.get(name, ()):
-                return True
-            if isinstance(ownership_sets, dict):
-                doms = ownership_sets.get(name) or ()
-                if h in {str(d).lower().rstrip(".") for d in doms}:
-                    return True
-        return False
+        return host_matches_sender_or_brand(
+            h,
+            from_domain=from_host,
+            from_reg=from_reg,
+            sender_owners=sender_owners,
+            ownership_sets=active_reg,
+        )
 
     def _domains_share_brand(d1: str, d2: str) -> bool:
         if not d1 or not d2:
             return False
         if d1 == d2:
             return True
-        for doms in sets_map.values():
-            if d1 in doms and d2 in doms:
-                return True
-        for doms in VERIFIED.values():
-            if d1 in doms and d2 in doms:
-                return True
-        return False
+        o1 = active_reg.owners(d1, exclusive=True)
+        if not o1:
+            return False
+        return bool(o1 & active_reg.owners(d2, exclusive=True))
 
     total = 0
     unique_hrefs: set[str] = set()
@@ -2870,7 +3589,8 @@ def summarize_link_roles(
     # Recorded in document order before deduplication; footer links excluded from split sequence.
     ordered_content_seq: list[tuple[str, str]] = []
 
-    for pos, link in enumerate((links or ())[:50]):
+    cap = max(1, int(max_links)) if isinstance(max_links, int) and not isinstance(max_links, bool) else 50
+    for pos, link in enumerate((links or ())[:cap]):
         if not isinstance(link, dict):
             continue
         href = str(link.get("href") or "").strip()
@@ -3133,14 +3853,13 @@ def safe_url_hostname(raw: str) -> str:
     return host
 
 
-def extract_links(
+def _extract_links_uncached(
     msg: EmailMessage,
     max_links: int = 25,
     *,
     include_plain: bool = False,
     skip_dsn_encapsulated: bool = False,
-) -> list[dict]:
-    """[{href, anchor}] — HTML anchors are extracted first so plain URLs never shadow anchor mismatches."""
+) -> tuple[list[dict], bool]:
     found: list[dict] = []
     seen: set[str] = set()
     leaves = list(_iter_content_leaf_parts(msg, include_dsn_encapsulated=not skip_dsn_encapsulated))
@@ -3161,18 +3880,18 @@ def extract_links(
             remaining -= 1
             if remaining < 0:
                 _note_soft_limit("url_count")
-                return found
+                return found, True
             if not href.lower().startswith(("http://", "https://")) or href in seen:
                 continue
             seen.add(href)
             found.append({"href": href, "anchor": text[:120]})
             if len(found) >= max_links:
-                return found
+                return found, False
         if parser.truncated:
             _note_soft_limit("url_count")
-            return found
+            return found, True
     if not include_plain:
-        return found
+        return found, False
     for part in leaves:
         if part.get_content_type() != "text/plain":
             continue
@@ -3185,13 +3904,437 @@ def extract_links(
             remaining -= 1
             if remaining < 0:
                 _note_soft_limit("url_count")
-                return found
+                return found, True
             if href not in seen:
                 seen.add(href)
                 found.append({"href": href, "anchor": ""})
                 if len(found) >= max_links:
-                    return found
+                    return found, False
+    return found, False
+
+
+def extract_links(
+    msg: EmailMessage,
+    max_links: int = 25,
+    *,
+    include_plain: bool = False,
+    skip_dsn_encapsulated: bool = False,
+) -> list[dict]:
+    """[{href, anchor}] — HTML anchors are extracted first so plain URLs never shadow anchor mismatches."""
+    pc = _parse_cache.get()
+    bucket = pc.get("links") if isinstance(pc, dict) else None
+    can_cache = isinstance(bucket, dict) and _cache_key_usable(msg)
+    key = (msg, bool(include_plain), bool(skip_dsn_encapsulated))
+    if can_cache and key in bucket:
+        entry = bucket[key]
+        exact = entry["exact"]
+        if max_links in exact:
+            cached_links, hit_url_limit = exact[max_links]
+            if hit_url_limit:
+                _note_soft_limit("url_count")
+            _bump_parse_stat(pc, "hits")
+            return [dict(item) for item in cached_links]
+        best = entry.get("best_clean")
+        if best is not None and max_links >= 1:
+            best_max, best_links = best
+            if best_max >= max_links or len(best_links) < best_max:
+                _bump_parse_stat(pc, "hits")
+                return [dict(item) for item in best_links[:max_links]]
+    if can_cache:
+        _bump_parse_stat(pc, "misses")
+    found, hit_url_limit = _extract_links_uncached(
+        msg,
+        max_links,
+        include_plain=include_plain,
+        skip_dsn_encapsulated=skip_dsn_encapsulated,
+    )
+    if can_cache and (key in bucket or len(bucket) < MAX_CACHED_PARSE_ENTRIES):
+        entry = bucket.setdefault(key, {"exact": {}, "best_clean": None})
+        frozen = tuple(dict(item) for item in found)
+        if len(entry["exact"]) < MAX_CACHED_PARSE_ENTRIES:
+            entry["exact"][max_links] = (frozen, hit_url_limit)
+        if not hit_url_limit and max_links >= 1:
+            prev_best = entry.get("best_clean")
+            if prev_best is None or max_links > prev_best[0]:
+                entry["best_clean"] = (max_links, frozen)
     return found
+
+
+LINK_OCCURRENCE_LIMIT = 2048
+_OCC_AMP_RE = re.compile(r"&amp;(?=[a-zA-Z0-9_.-]+=)")
+
+
+def _canonical_occ_href(href: str) -> str:
+    path, sep, query = (href or "").strip().partition("?")
+    return path + sep + _OCC_AMP_RE.sub("&", query)
+
+
+_SELF_REDIRECT_TAIL_RE = re.compile(
+    r"//|https?://|(?:^|[?&])(?:url|target|dest|redirect|next|return)=",
+    re.I,
+)
+_URL_LABEL_TRAIL_PUNCT = ".,;:!?'\"\u2019\u201d"
+_URL_LABEL_BRACKET_PAIRS = ((")", "("), ("]", "["), ("}", "{"), (">", "<"))
+_SENSITIVE_SELF_PATH_TOKENS = _SENSITIVE_PATH_TOKENS + (
+    "/auth", "/bank", "/credential", "/credentials",
+)
+_SENSITIVE_SELF_QUERY_RE = re.compile(
+    r"(?:^|[?&=/_-])(?:login|signin|sign-in|verify|confirm|reset|password|passwd|"
+    r"auth|oauth|sso|account|billing|invoice|payment|payments|pay|bank|credential|credentials|update|secure)(?:$|[?&=/_.-])",
+    re.I,
+)
+
+
+def _clean_url_label_token(anchor: str) -> str:
+    """Extract leading URL token and strip trailing sentence punctuation/unmatched brackets."""
+    raw = str(anchor or "").strip()
+    if not raw:
+        return ""
+    tok = raw.split()[0]
+    while tok:
+        if tok[-1] in _URL_LABEL_TRAIL_PUNCT:
+            tok = tok[:-1]
+            continue
+        stripped = False
+        for close_ch, open_ch in _URL_LABEL_BRACKET_PAIRS:
+            if tok[-1] == close_ch and tok.count(open_ch) < tok.count(close_ch):
+                tok = tok[:-1]
+                stripped = True
+                break
+        if stripped:
+            continue
+        break
+    return tok
+
+
+def _decode_url_tail_twice(tail: str) -> str:
+    decoded = tail
+    for _ in range(2):
+        step = unquote(decoded)
+        if step == decoded:
+            break
+        decoded = step
+    return decoded
+
+
+def _normalized_url_label(anchor: str) -> str:
+    """Return normalized URL label (host + path + query) when anchor starts with a URL, else ''."""
+    raw = str(anchor or "").strip()
+    if not raw.lower().startswith(("http://", "https://", "www.")):
+        return ""
+    tok = _clean_url_label_token(raw)
+    if not tok:
+        return ""
+    parsed = safe_urlparse(tok if "//" in tok else "http://" + tok)
+    if parsed is None:
+        return tok.lower()
+    host = (parsed.hostname or "").strip(".").lower()
+    if not host:
+        return ""
+    path = (parsed.path or "/").rstrip("/") or "/"
+    query = f"?{parsed.query}" if parsed.query else ""
+    return f"{host}{path}{query}"
+
+
+def _is_shortener_or_tracker_host(host: str) -> bool:
+    """True when host is a known URL shortener or click-tracking redirector."""
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    reg = registrable_domain(h)
+    if h in SHORTENERS or (reg and reg in SHORTENERS):
+        return True
+    from . import fp_domains as _fp_domains
+    if h in _fp_domains.EXACT_HOST_CLICK_PATHS:
+        return True
+    return any(h == d or h.endswith("." + d) for d in _fp_domains.KNOWN_TRACKER_DOMAINS)
+
+
+def _is_direct_self_url_label(href: str, label_anchor: str) -> bool:
+    """True only when a URL-shaped anchor directly matches the href itself (no tracker/redirect)."""
+    parsed_href = safe_urlparse(href)
+    if parsed_href is None or (parsed_href.scheme or "").lower() not in ("http", "https"):
+        return False
+    if parsed_href.username is not None or "@" in (parsed_href.netloc or ""):
+        return False
+    href_host = (parsed_href.hostname or "").strip(".").lower()
+    tok = _clean_url_label_token(label_anchor)
+    if not tok or not tok.lower().startswith(("http://", "https://", "www.")):
+        return False
+    parsed_lbl = safe_urlparse(tok if "//" in tok else "http://" + tok)
+    if parsed_lbl is None or (parsed_lbl.scheme or "").lower() not in ("http", "https"):
+        return False
+    if parsed_lbl.username is not None or "@" in (parsed_lbl.netloc or ""):
+        return False
+    lbl_host = (parsed_lbl.hostname or "").strip(".").lower()
+    if not href_host or not lbl_host:
+        return False
+    if _is_user_hosted_or_saas(href_host) or _is_user_hosted_or_saas(lbl_host):
+        return False
+    if _is_shortener_or_tracker_host(href_host) or _is_shortener_or_tracker_host(lbl_host):
+        return False
+    # Require exact hostname equality modulo optional `www.` prefix (never differing subdomains).
+    if href_host != lbl_host and href_host.removeprefix("www.") != lbl_host.removeprefix("www."):
+        return False
+    # Reject any embedded redirect URL or open-redirect query token inside href or label path/query.
+    raw_tail = (parsed_href.path or "") + (f"?{parsed_href.query}" if parsed_href.query else "")
+    decoded_tail = _decode_url_tail_twice(raw_tail)
+    if _SELF_REDIRECT_TAIL_RE.search(raw_tail) or _SELF_REDIRECT_TAIL_RE.search(decoded_tail):
+        return False
+    lbl_tail = (parsed_lbl.path or "") + (f"?{parsed_lbl.query}" if parsed_lbl.query else "")
+    lbl_decoded_tail = _decode_url_tail_twice(lbl_tail)
+    if _SELF_REDIRECT_TAIL_RE.search(lbl_tail) or _SELF_REDIRECT_TAIL_RE.search(lbl_decoded_tail):
+        return False
+    href_path = (parsed_href.path or "/").rstrip("/") or "/"
+    lbl_path = (parsed_lbl.path or "/").rstrip("/") or "/"
+    href_query = parsed_href.query or ""
+    lbl_query = parsed_lbl.query or ""
+    decoded_href_query = _decode_url_tail_twice(href_query).lower()
+    if href_path == lbl_path:
+        if href_query == lbl_query:
+            return True
+        # Contradictory non-empty queries must never be treated as a benign variant.
+        if lbl_query:
+            return False
+        # Clean label omitting benign non-sensitive query params (e.g. utm_*).
+        return not _SENSITIVE_SELF_QUERY_RE.search(decoded_href_query)
+    # Allow a bare-root label (`https://example.test` / `www.example.test`) pointing to a deeper
+    # non-sensitive path on the exact same non-multi-tenant, non-redirect, non-tracker host.
+    if lbl_path == "/" and not lbl_query:
+        decoded_href_path = _decode_url_tail_twice(parsed_href.path or "/").lower()
+        if any(t in decoded_href_path for t in _SENSITIVE_SELF_PATH_TOKENS):
+            return False
+        if _SENSITIVE_SELF_QUERY_RE.search(decoded_href_path):
+            return False
+        if decoded_href_query and _SENSITIVE_SELF_QUERY_RE.search(decoded_href_query):
+            return False
+        return True
+    return False
+
+
+class _OccurrenceLinkParser(HTMLParser):
+    """HTML5-decoded occurrence scanner covering `<a>`, `<area>`, and `<base>` tags.
+
+    Unlike `_AnchorLinkParser` (which keeps `extract_links()` byte-identical), this parser
+    uses stdlib `HTMLParser`'s decoded attribute values so unquoted `href=...`, entity-encoded
+    schemes (`&#x68;ttps://...`), protocol-relative `//...`, and `<area href>` links are all
+    observed with exact parity against `shape_link_evidence()`.
+    """
+
+    SKIP = frozenset({"script", "style"})
+    _MAX_IMG_ALTS = 8
+
+    def __init__(self, *, max_candidates: int):
+        super().__init__(convert_charrefs=True)
+        self._max_candidates = max(0, int(max_candidates))
+        self._skip_depth = 0
+        self._cur_href: str | None = None
+        self._cur_text: list[str] = []
+        self._cur_alts: list[str] = []
+        self.anchors: list[tuple[str, str]] = []
+        self.truncated = False
+        self.incomplete = False
+
+    def _emit(self, href: str, text: str) -> None:
+        if len(self.anchors) >= self._max_candidates:
+            self.truncated = True
+            return
+        self.anchors.append((href, text))
+
+    def _flush_anchor(self) -> None:
+        if self._cur_href is None:
+            return
+        href = self._cur_href
+        visible = "".join(self._cur_text).strip()
+        if self._cur_alts:
+            alt_url = next(
+                (a.split()[0] for a in self._cur_alts if a.lower().startswith(("http://", "https://", "www."))),
+                "",
+            )
+            if not visible:
+                text = alt_url or " ".join(self._cur_alts).strip()
+            elif alt_url and not visible.lower().startswith(("http://", "https://", "www.")):
+                text = alt_url
+            else:
+                text = visible
+        else:
+            text = visible
+        self._cur_href = None
+        self._cur_text = []
+        self._cur_alts = []
+        self._emit(href, text)
+
+    @staticmethod
+    def _normalize_occ_href(raw: str | None) -> str:
+        s = (raw or "").strip()
+        low = s.lower()
+        if low.startswith(("http:", "https:")):
+            return s
+        if low.startswith("//"):
+            return "https:" + s
+        return ""
+
+    def handle_starttag(self, tag, attrs):
+        if self.truncated:
+            return
+        tag_l = (tag or "").lower()
+        if tag_l in self.SKIP:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if tag_l == "base":
+            for k, v in attrs or ():
+                if (k or "").lower() == "href" and v and v.strip():
+                    self.incomplete = True
+            return
+        if tag_l == "area":
+            href = ""
+            alt = ""
+            for k, v in attrs or ():
+                kl = (k or "").lower()
+                if kl == "href" and not href:
+                    href = self._normalize_occ_href(v)
+                elif kl == "alt" and v and not alt:
+                    alt = str(v).strip()
+            if href:
+                self._emit(href, alt)
+            return
+        if tag_l == "img" and self._cur_href is not None and len(self._cur_alts) < self._MAX_IMG_ALTS:
+            for k, v in attrs or ():
+                if (k or "").lower() == "alt" and v:
+                    alt = str(v).strip()
+                    if alt:
+                        self._cur_alts.append(alt)
+                    break
+            return
+        if tag_l == "a":
+            self._flush_anchor()
+            href = ""
+            for k, v in attrs or ():
+                if (k or "").lower() == "href":
+                    href = self._normalize_occ_href(v)
+                    break
+            if href:
+                self._cur_href = href
+                self._cur_text = []
+                self._cur_alts = []
+
+    def handle_endtag(self, tag):
+        tag_l = (tag or "").lower()
+        if tag_l in self.SKIP:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if tag_l == "a" and self._skip_depth == 0:
+            self._flush_anchor()
+
+    def handle_data(self, data):
+        if self._skip_depth == 0 and self._cur_href is not None and data:
+            self._cur_text.append(data)
+
+    def close(self):
+        self._flush_anchor()
+        super().close()
+
+
+def extract_link_occurrences(
+    msg: EmailMessage,
+    *,
+    max_occurrences: int = LINK_OCCURRENCE_LIMIT,
+    skip_dsn_encapsulated: bool = False,
+) -> dict:
+    """Bounded occurrence-level HTML link scan kept separate from `extract_links()` indexing.
+
+    Inspects every reachable HTML `<a>`, `<area>`, and `<base>` link occurrence (visible text
+    and image/area `alt` text, HTML5-decoded attributes) across MIME parts under its own
+    occurrence cap so repeated header/footer links never crowd out later unique links or
+    conceal a conflicting second URL-shaped label.
+    """
+    cap = max(1, int(max_occurrences))
+    leaves = list(_iter_content_leaf_parts(msg, include_dsn_encapsulated=not skip_dsn_encapsulated))
+    remaining = cap
+    truncated = False
+    incomplete = False
+    total = 0
+    seen_first: dict[str, dict] = {}
+    href_counts: dict[str, int] = {}
+    duplicate_hrefs: set[str] = set()
+    duplicate_conflicts: list[dict] = []
+
+    for part in leaves:
+        if part.get_content_type() != "text/html":
+            continue
+        try:
+            html = _decode_text_part(part)
+        except Exception:
+            incomplete = True
+            continue
+        if not html:
+            continue
+        parser = _OccurrenceLinkParser(max_candidates=remaining)
+        try:
+            parser.feed(html)
+            parser.close()
+        except Exception:
+            incomplete = True
+        if parser.incomplete:
+            incomplete = True
+        for href, text in parser.anchors:
+            if not href.lower().startswith(("http://", "https://")):
+                continue
+            total += 1
+            remaining -= 1
+            if remaining < 0:
+                truncated = True
+                break
+            canon = _canonical_occ_href(href)
+            href_counts[canon] = href_counts.get(canon, 0) + 1
+            label_norm = _normalized_url_label(text)
+            first = seen_first.get(canon)
+            if first is None:
+                seen_first[canon] = {
+                    "href": href,
+                    "anchor": text[:240],
+                    "url_anchor": text[:240] if label_norm else "",
+                    "url_label": label_norm,
+                }
+            else:
+                duplicate_hrefs.add(canon)
+                first_label = first["url_label"]
+                # Conflict when a repeated destination carries a differing normalized URL label
+                # (including same host with a different path), OR introduces a non-self URL label
+                # that the first occurrence lacked (hidden from extract_links()).
+                if label_norm and label_norm != first_label:
+                    if not first_label and _is_direct_self_url_label(href, text):
+                        first["url_label"] = label_norm
+                        first["url_anchor"] = text[:240]
+                    elif (
+                        first_label
+                        and _is_direct_self_url_label(href, first.get("url_anchor") or first["anchor"])
+                        and _is_direct_self_url_label(href, text)
+                    ):
+                        pass
+                    else:
+                        duplicate_conflicts.append({
+                            "href": href,
+                            "first_anchor": first["anchor"][:120],
+                            "conflict_anchor": text[:120],
+                            "first_url_label": first_label[:160],
+                            "conflict_url_label": label_norm[:160],
+                        })
+        if parser.truncated or truncated:
+            truncated = True
+            break
+
+    return {
+        "total_occurrences": total,
+        "unique_hrefs": len(seen_first),
+        "href_counts": href_counts,
+        "has_duplicate_hrefs": bool(duplicate_hrefs),
+        "duplicate_conflicts": duplicate_conflicts,
+        "truncated": truncated,
+        "incomplete": incomplete,
+    }
 
 
 def risky_attachments(msg: EmailMessage) -> list[str]:
@@ -3237,6 +4380,44 @@ def attachments_summary(msg: EmailMessage, limit: int = 10) -> list[str]:
         if len(out) >= limit:
             break
     return out
+
+
+_INLINE_CID_RASTER_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+_BODY_AND_SIG_TYPES = frozenset({
+    "text/plain",
+    "text/html",
+    "application/pgp-signature",
+    "application/pkcs7-signature",
+    "application/x-pkcs7-signature",
+})
+
+
+def has_any_attachment(msg: EmailMessage) -> bool:
+    """True when ANY MIME part is a real attachment (including unnamed attachments).
+
+    Catches unnamed MIME attachments (e.g. an unnamed application/pdf or octet-stream part),
+    SVGs, calendar invites, non-CID images, and every part with Content-Disposition: attachment.
+    Pure inline CID raster logos (`image/png|jpeg|gif|webp` carrying a `Content-ID` header and
+    disposition != `attachment`, even if decorated with a `filename` like `logo.png`) are ignored
+    so standard newsletter inline logos do not falsely trigger attachment presence.
+    """
+    if msg is None:
+        return True
+    for part in msg.walk():
+        if part.get_content_maintype() == "multipart":
+            continue
+        ctype = (part.get_content_type() or "").strip().lower()
+        disp = (part.get_content_disposition() or "").strip().lower()
+        has_cid = bool((part.get("Content-ID") or "").strip())
+        if ctype in _INLINE_CID_RASTER_TYPES and has_cid and disp != "attachment":
+            continue
+        if disp == "attachment":
+            return True
+        if part.get_filename():
+            return True
+        if ctype not in _BODY_AND_SIG_TYPES:
+            return True
+    return False
 
 
 def link_hosts(msg: EmailMessage, max_links: int = 25) -> list[str]:
@@ -3339,7 +4520,7 @@ def abused_saas_hosts(links: list[dict], qr_hosts=(), *, extra_domains=()) -> li
 
 
 _BIDI_OVERRIDE_RE = re.compile(r"[\u202d\u202e\u2066-\u2069]")
-_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u2060\u202a-\u202e\u2066-\u2069]")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\ufeff\u2060\u202a-\u202e\u2066-\u2069]")
 _PREHEADER_ZWNJ_SPACER_RE = re.compile(r"\u200c[\u00a0\s]+|(?<![\u00a0\s])[\u00a0\s]+\u200c")
 
 _VOID_HTML_TAGS = frozenset({
@@ -4012,13 +5193,20 @@ def is_security_or_financial_alert(
     hay = f"{subject or ''}\n{(body or '')[:1500]}"
     if _FLOOD_SECURITY_RE.search(hay):
         return True
-    dom = registrable_domain(from_domain) if from_domain else ""
-    if dom and brand_domains:
-        if isinstance(brand_domains, dict):
-            all_doms = {registrable_domain(d) for vals in brand_domains.values() for d in vals if d}
+    host = (from_domain or "").strip().lower().rstrip(".")
+    dom = registrable_domain(host) if host else ""
+    if (dom or host) and brand_domains:
+        from .brand_domains import BrandRegistry, resolve_brand_registry
+        if isinstance(brand_domains, BrandRegistry):
+            reg = brand_domains
+        elif isinstance(brand_domains, dict):
+            reg = resolve_brand_registry(tuple(brand_domains.keys()), brand_domains)
         else:
-            all_doms = {registrable_domain(d) for d in brand_domains if d}
-        if dom in all_doms and re.search(
+            reg = resolve_brand_registry((), brand_domains)
+        is_brand_sender = bool(reg.owners(host, exclusive=False)) or (
+            dom in set(reg.protected_domains)
+        )
+        if is_brand_sender and re.search(
             r"\b(?:alert|security|login|password|code|iban|payment|transfer|rekening|betaling|sicherheit|zahlung|sécurité|connexion|paiement|virement)\b",
             hay,
             re.I,

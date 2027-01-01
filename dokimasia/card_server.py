@@ -964,6 +964,9 @@ class CardHandler(BaseHTTPRequestHandler):
         sd_revoke_match = re.fullmatch(r'/trusted-sister-domains/([1-9][0-9]{0,18})/revoke', self.path)
         if sd_revoke_match:
             return self._portal_revoke_trust('sister_domain', int(sd_revoke_match[1]))
+        cf_match = re.fullmatch(r'/context-folders/([1-9][0-9]{0,18})/action', self.path)
+        if cf_match:
+            return self._portal_context_folder_action(int(cf_match[1]))
         catchup_match = re.fullmatch(r'/catchup/([A-Za-z0-9._-]{1,64})', self.path)
         if catchup_match:
             return self._portal_catchup_command(catchup_match[1])
@@ -1545,7 +1548,7 @@ class CardHandler(BaseHTTPRequestHandler):
         selected = ''
         if decision_id is None and query.startswith('weergave='):
             try:
-                pairs = urllib.parse.parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=6)
+                pairs = urllib.parse.parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=8)
                 filters = dict(pairs)
                 view = filters.get('weergave', '')
                 selected = filters.get('mailbox', '')
@@ -1629,13 +1632,25 @@ class CardHandler(BaseHTTPRequestHandler):
                     verdict = filters.get('oordeel', '')
                     q = filters.get('q', '')
                     number = filters.get('pagina', '0')
-                    if (set(filters) - {'weergave', 'mailbox', 'oordeel', 'q', 'pagina'}
+                    toon = filters.get('toon', '')
+                    if (set(filters) - {'weergave', 'mailbox', 'oordeel', 'q', 'pagina', 'toon'}
                             or verdict not in portal_read.VERDICT_FILTER_VALUES
+                            or (toon and toon not in portal_read.PORTAL_PAGE_LIMIT_STRS)
                             or len(q) > 80 or not re.fullmatch('[0-9]{1,5}', number)):
                         return self._respond(404, '')
+                    limit = int(toon) if toon else portal_read.MAIL_STREAM_DEFAULT_LIMIT
                     with contextlib.closing(server.store_factory()) as conn:
-                        data = portal_read.mail_stream(conn, scoped, verdict=verdict, query=q, offset=50 * int(number))
-                    return self._respond(200, portal_pages.mail_stream(data, labels, selected, verdict=verdict, query=q, page_num=int(number)))
+                        data = portal_read.mail_stream(
+                            conn, scoped, verdict=verdict, query=q,
+                            offset=limit * int(number), limit=limit,
+                        )
+                    return self._respond(
+                        200,
+                        portal_pages.mail_stream(
+                            data, labels, selected,
+                            verdict=verdict, query=q, page_num=int(number), limit=limit,
+                        ),
+                    )
                 if view == 'mail':
                     uv = filters.get('uv', '')
                     uid = filters.get('uid', '')
@@ -1656,14 +1671,20 @@ class CardHandler(BaseHTTPRequestHandler):
                     kind = filters.get('soort', '')
                     q = filters.get('q', '')
                     number = filters.get('pagina', '0')
+                    toon = filters.get('toon', '')
                     melding = filters.get('melding', '')
-                    if (set(filters) - {'weergave', 'mailbox', 'soort', 'q', 'pagina', 'melding'}
+                    if (set(filters) - {'weergave', 'mailbox', 'soort', 'q', 'pagina', 'toon', 'melding'}
                             or kind not in portal_read.KIND_FILTER_VALUES
+                            or (toon and toon not in portal_read.PORTAL_PAGE_LIMIT_STRS)
                             or (melding and melding not in (self.CATCHUP_NOTICES | self.WRITE_POLICY_NOTICES))
                             or len(q) > 80 or not re.fullmatch('[0-9]{1,5}', number)):
                         return self._respond(404, '')
+                    limit = int(toon) if toon else portal_read.LEARNING_DEFAULT_LIMIT
                     with contextlib.closing(server.store_factory()) as conn:
-                        data = portal_read.learning_overview(conn, scoped, query=q, kind=kind, offset=40 * int(number))
+                        data = portal_read.learning_overview(
+                            conn, scoped, query=q, kind=kind,
+                            offset=limit * int(number), limit=limit,
+                        )
                     leren_headers = ()
                     csrf_token = None
                     writable_addrs: set[str] = set()
@@ -1686,7 +1707,7 @@ class CardHandler(BaseHTTPRequestHandler):
                     return self._respond(
                         200,
                         portal_pages.learning(
-                            data, labels, selected, query=q, kind=kind, page_num=int(number),
+                            data, labels, selected, query=q, kind=kind, page_num=int(number), limit=limit,
                             writable_mailboxes=writable_addrs,
                             write_manageable_mailboxes=write_manageable_addrs,
                             csrf_token=csrf_token,
@@ -1704,17 +1725,23 @@ class CardHandler(BaseHTTPRequestHandler):
                     tab = filters.get('tab', '')
                     outcome = filters.get('uitkomst', '')
                     number = filters.get('pagina', '0')
+                    toon = filters.get('toon', '')
                     notice = filters.get('melding', '')
-                    if (set(filters) - {'weergave', 'mailbox', 'tab', 'uitkomst', 'pagina', 'melding'}
+                    if (set(filters) - {'weergave', 'mailbox', 'tab', 'uitkomst', 'pagina', 'toon', 'melding'}
                             or tab not in ('', 'ai', 'iban')
-                            or (tab == 'iban' and ('uitkomst' in filters or 'pagina' in filters))
+                            or (tab == 'iban' and ('uitkomst' in filters or 'pagina' in filters or 'toon' in filters))
+                            or (toon and toon not in portal_read.PORTAL_PAGE_LIMIT_STRS)
                             or outcome not in portal_read.INVESTIGATOR_OUTCOME_FILTERS
                             or not re.fullmatch('[0-9]{1,5}', number)
                             or notice not in ('', 'anchored', 'dismissed', 'flagged',
                                               'already_resolved', 'not_found', 'invalid_iban')):
                         return self._respond(404, '')
+                    limit = int(toon) if toon else portal_read.INVESTIGATED_DEFAULT_LIMIT
                     with contextlib.closing(server.store_factory()) as conn:
-                        data = portal_read.investigated_overview(conn, scoped, outcome=outcome, offset=40 * int(number))
+                        data = portal_read.investigated_overview(
+                            conn, scoped, outcome=outcome,
+                            offset=limit * int(number), limit=limit,
+                        )
                     answer_labels = acl.mailboxes(principal, Permission.ANSWER_DECISIONS)
                     writable = self._portal_writable() and bool(
                         answer_labels and any(lbl in answer_labels for lbl in scoped)
@@ -1731,7 +1758,7 @@ class CardHandler(BaseHTTPRequestHandler):
                             resp_headers = (('Set-Cookie', decision_csrf.cookie_header(csrf_token, secure=secure)),)
                     body = portal_pages.investigated(
                         data, labels, selected, subtab=('iban' if tab == 'iban' else 'ai'),
-                        outcome=outcome, page_num=int(number),
+                        outcome=outcome, page_num=int(number), limit=limit,
                         csrf_token=csrf_token, writable=writable,
                         writable_mailboxes=frozenset(portal_read._scope(answer_labels)) if writable else frozenset(),
                         notice=notice,
@@ -2015,6 +2042,82 @@ class CardHandler(BaseHTTPRequestHandler):
         read_labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
         sel = form.get('selected', '')
         loc = '/?weergave=leren' + (f'&mailbox={urllib.parse.quote(sel, safe="")}' if sel and sel in read_labels else '')
+        return self._respond(303, '', headers=(('Location', loc),))
+
+    def _portal_context_folder_action(self, folder_id: int):
+        self.close_connection = True
+        acl = self.server.decision_access if isinstance(self.server, CardHTTPServer) else None
+        if not self._portal_writable() or acl is None:
+            return self._respond(404, '')
+        provider, principal = self._authenticate(acl)
+        if principal is None:
+            return self._respond(401, '')
+        if not self._origin_ok(allow_missing=True):
+            return self._respond(403, decision_pages.page(
+                i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_origin")}</p>'))
+        pairs = self._bounded_form(6)
+        form = dict(pairs or [])
+        required = {'csrf', 'mailbox', 'folder_name', 'revision', 'action'}
+        if (not pairs or len(pairs) != len(form)
+                or not required.issubset(form.keys())
+                or set(form.keys()) - (required | {'selected'})
+                or folder_id > decisions.MAX_ID):
+            return self._respond(400, '')
+        action = str(form.get('action') or '').strip()
+        if action not in decisions.CONTEXT_FOLDER_ACTIONS:
+            return self._respond(400, '')
+        try:
+            expected_rev = int(str(form.get('revision') or '').strip())
+        except (TypeError, ValueError):
+            return self._respond(400, '')
+        if expected_rev < 1:
+            return self._respond(400, '')
+        conn = None
+        try:
+            keys = cards.resolve_portal_session_keys()
+            key = keys[0]
+            if not decision_csrf.valid(keys, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+                return self._respond(403, decision_pages.page(
+                    i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
+            conn = self.server.store_factory()
+            result = decisions.set_context_folder_status(
+                conn,
+                acl=acl,
+                principal=principal,
+                key=key,
+                folder_id=folder_id,
+                mailbox=form['mailbox'],
+                folder_name=form['folder_name'],
+                expected_revision=expected_rev,
+                action=action,
+            )
+        except ValueError:
+            return self._respond(400, '')
+        except Exception:
+            return self._respond(500, decision_pages.page(
+                i18n.t('decisions.save_failed_title'),
+                f'<p><a href="/?weergave=leren">{i18n.t("nav.learning")}</a></p>'))
+        finally:
+            if conn is not None:
+                conn.close()
+        if result is None:
+            return self._respond(404, '')
+        if not result.get('ok'):
+            reason = str(result.get('reason') or '')
+            if reason == 'revision_conflict':
+                return self._respond(409, decision_pages.page(
+                    i18n.t('portal.learning.context_folders.conflict_title'),
+                    f'<p>{html.escape(i18n.t("portal.learning.context_folders.conflict_body"))}</p>'
+                    f'<p><a href="/?weergave=leren#context-folders">{html.escape(i18n.t("nav.learning"))}</a></p>',
+                ))
+            return self._respond(404, '')
+        read_labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
+        sel = form.get('selected', '')
+        loc = (
+            '/?weergave=leren'
+            + (f'&mailbox={urllib.parse.quote(sel, safe="")}' if sel and sel in read_labels else '')
+            + '#context-folders'
+        )
         return self._respond(303, '', headers=(('Location', loc),))
 
     def _portal_deep_investigate(self, decision_id: int):

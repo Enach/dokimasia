@@ -112,8 +112,26 @@ class ConfigBrandPackInheritanceTests(unittest.TestCase):
             clear=False,
         ):
             cfg = cfgmod.load_config(mb)
-        self.assertEqual(list(cfg.brands.domains.keys()), ["ING"])
-        self.assertNotIn("CustomCorp", cfg.brands.domains)
+        # Wave 1 additive default: inline mailbox brands extend instance packs + custom_file.
+        self.assertIn("ING", cfg.brands.domains)
+        self.assertIn("CustomCorp", cfg.brands.domains)
+        self.assertIn("Microsoft", cfg.brands.domains)
+
+        # Explicit opt-out replaces instance packs with mailbox-local brands only.
+        mb.write_text(
+            '[imap]\nhost = "imap.example.test"\nmailbox = "alpha@example.test"\n'
+            'password_env = "TEST_IMAP_PW"\n'
+            '[brands]\nreplace_instance_packs = true\nnames = ["ING"]\ndomains = ["ing.nl"]\n',
+            encoding="utf-8",
+        )
+        with patch.dict(
+            os.environ,
+            {instmod.INSTANCE_CONFIG_ENV: str(self.inst), "TEST_IMAP_PW": "pw"},
+            clear=False,
+        ):
+            cfg_rep = cfgmod.load_config(mb)
+        self.assertEqual(list(cfg_rep.brands.domains.keys()), ["ING"])
+        self.assertNotIn("CustomCorp", cfg_rep.brands.domains)
 
     def test_status_discovers_mailboxes_from_instance_config(self):
         with patch.dict(os.environ, {instmod.INSTANCE_CONFIG_ENV: str(self.inst)}, clear=False):
@@ -510,8 +528,9 @@ class InfraSidecarAttestedDeployTests(unittest.TestCase):
                 return out
 
             def fake_observed(tag, cmt, images, *, wait, origin):
-                # Admin must NOT have been recreated yet while waiting for app units!
-                self.assertEqual(infra_runtime["admin"]["Image"], old_app)
+                # Admin MUST already be recreated before waiting for ops/app health (#260),
+                # so the predecessor admin image cannot deadlock ops on cross-version integrity checks.
+                self.assertEqual(infra_runtime["admin"]["Image"], new_app)
                 self.assertEqual(infra_runtime["egress-proxy"]["Image"], new_app)
                 return (
                     dict(
@@ -686,6 +705,46 @@ class InfraSidecarAttestedDeployTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             payload = json.loads(out_buf.getvalue())
             self.assertTrue(any(f["unit"] == "admin" and f["reason"] == "image_id_drift" for f in payload["failures"]))
+
+    def test_review_v4_phase_probe_sql_contract_and_ledger_consistency_check(self):
+        self.assertNotIn("IS NOT NULL)::text", deploy_cli.REVIEW_V4_PHASE_PROBE_SQL)
+        self.assertIn("CASE WHEN to_regclass('dokimasia.schema_migration') IS NOT NULL THEN 't' ELSE 'f' END",
+                      deploy_cli.REVIEW_V4_PHASE_PROBE_SQL)
+
+        seen_sql: list[str] = []
+
+        def fake_cmd(*args, **kwargs):
+            seen_sql.append(args[-1])
+            if "MAX(version)" in args[-1]:
+                return "34\n"
+            return "t|post-017\n"
+
+        with patch.object(d, "command", side_effect=fake_cmd):
+            self.assertEqual(deploy_cli.review_v4_phase(), "post-017")
+        self.assertEqual(len(seen_sql), 2)
+        self.assertIn(deploy_cli.REVIEW_V4_PHASE_PROBE_SQL, seen_sql[0])
+        self.assertIn("MAX(version)", seen_sql[1])
+
+        # With ledger present (t|post-017) but MAX(version) == 0, consistency check must return 'unknown'
+        with patch.object(d, "command", side_effect=["t|post-017\n", "0\n"]):
+            self.assertEqual(deploy_cli.review_v4_phase(), "unknown")
+
+        # Without ledger (f|pre-017), returns structural phase directly without querying schema_migration
+        seen_no_ledger: list[str] = []
+
+        def fake_no_ledger(*args, **kwargs):
+            seen_no_ledger.append(args[-1])
+            return "f|pre-017\n"
+
+        with patch.object(d, "command", side_effect=fake_no_ledger):
+            self.assertEqual(deploy_cli.review_v4_phase(), "pre-017")
+        self.assertEqual(len(seen_no_ledger), 1)
+
+        # Fail closed on 'true'/'false' (::text regression) or malformed output
+        for bad_row in ("true|post-017\n", "false|pre-017\n", "t|bogus\n", "post-017\n", ""):
+            with self.subTest(row=bad_row), patch.object(d, "command", return_value=bad_row):
+                with self.assertRaisesRegex(ValueError, "unrecognised 017 schema phase"):
+                    deploy_cli.review_v4_phase()
 
 
 if __name__ == "__main__":

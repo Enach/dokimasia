@@ -11,7 +11,8 @@ SOFT_GATES = (
     "gate_cold_contact_cross_thread_pivot",
     "gate_style_drift", "gate_infra_drift", "gate_composite_drift", "gate_mailbox_surprise",
     "gate_buried_alert", "gate_saas_novelty", "gate_changed_anchor", "gate_unanchored_iban",
-    "gate_impersonation",
+    "gate_impersonation", "gate_body_truncated_phase1", "gate_inspection_incomplete",
+    "gate_cross_domain_reply_to", "gate_cold_attachment_open",
 )
 
 CHECKS = frozenset({
@@ -19,6 +20,7 @@ CHECKS = frozenset({
     "investigator_validation", "lowering_guard", "lowering_proof", "payment_relationship",
     "local_lowering", "two_way_lowering", "signed_list_lowering", "second_opinion",
     "opinion_lowering", "opinion_escalation", "investigator_refetch", "investigator_inspection",
+    "stage2_payment_reassessment",
 })
 REASONS = frozenset({
     "gate_matched", "gate_not_matched", "already_decided", "not_applicable",
@@ -31,6 +33,7 @@ REASONS = frozenset({
     "automatic", "human_requested", "retry", "retry_exhausted", "outbox_conflict", "lease_expired", "stale_hold",
     "malformed_json", "truncated", "message_unavailable", "review_failed",
     "invalid_confidence", "inspection_not_flagged", "dark_mode", "passive_iban", "policy_preset",
+    "stage2_payment_cleared", "stage2_payment_retained",
 }) | review_metrics.ENUMS["contract_reason"] | review_metrics.ENUMS["contract_outcome"] | (
     review_metrics.ENUMS["blocked_reason"] | review_metrics.ENUMS["action_reason"]
 )

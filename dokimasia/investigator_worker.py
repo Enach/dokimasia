@@ -1,11 +1,12 @@
 """Phase 2 (WS2D): Async Investigator Worker & Single-Writer Outbox Drainer.
 
 Safety & isolation invariants:
-- Per-mailbox background worker thread (`InvestigatorThread`) inside each mailbox
-  daemon: preserves strict 1-mailbox-per-process credential isolation with zero
-  `deploy/compose.yaml` changes.
-- Worker thread opens its OWN dedicated read-only IMAP session (`EXAMINE` +
-  `BODY.PEEK[]` ONLY — never calls any IMAP write/flag/move/expunge method,
+- Per-mailbox read-only background worker thread(s) (`InvestigatorThread`,
+  default 1, configurable via `[investigator_llm].concurrency` up to 4) inside
+  each mailbox daemon: preserves strict 1-mailbox-per-process credential
+  isolation with zero `deploy/compose.yaml` changes.
+- Each worker thread opens its OWN dedicated read-only IMAP session (`EXAMINE`
+  + `BODY.PEEK[]` ONLY — never calls any IMAP write/flag/move/expunge method,
   never sets `\\Seen`).
 - Single-writer IMAP & alert mutation boundary: ALL flag/move mutations and
   delayed Decision Cards go through `dokimasia.investigator_outbox`, drained
@@ -17,9 +18,10 @@ Safety & isolation invariants:
   * Never auto-routes to `Junk` / `Spam` / `Trash`.
   * Verified `UID COPY` -> Message-ID readback -> single-UID `UID EXPUNGE` into
     `AI Reviewed` only when `mode == 'move'` and message is unread & unflagged.
-- Fail-closed alert guarantee: if a `hold_alert=true` job fails, exhausts
-  attempts, or stalls past `STALE_HELD_SECONDS`, a `fallback_alert` is
-  automatically queued so a Phase-1 warning can never be silently dropped.
+- Fail-closed alert guarantee: if a `hold_alert=true` or required job fails,
+  exhausts attempts, or the mailbox worker genuinely stalls (no active valid
+  lease and no recent progress) past `STALE_HELD_SECONDS`, a `fallback_alert`
+  is automatically queued so a Phase-1 warning can never be silently dropped.
 """
 from __future__ import annotations
 
@@ -36,9 +38,10 @@ from typing import Any
 
 from psycopg2.extras import Json, RealDictCursor
 
-from . import actions, attachment_channel, bills, clawback, decision_trace, features, imap_context, investigator, pipeline_metrics, policy, telemetry
+from . import actions, attachment_channel, bills, clawback, decision_trace, features, imap_context, investigator, pipeline_metrics, policy, round_handoff, telemetry
 from . import investigation_evidence as evidence
 from .classify import Verdict
+from .config import MAX_INVESTIGATOR_CONCURRENCY
 from .imap_client import Mailbox
 from .store import Store
 
@@ -82,6 +85,9 @@ DEFAULT_LEASE_SECONDS = 600
 DEFAULT_MAX_ATTEMPTS = 2
 DEFAULT_POLL_INTERVAL = 10.0
 STALE_HELD_SECONDS = 900
+CATCHUP_STALE_HELD_MIN_SECONDS = 3600
+DEFAULT_CATCHUP_QUEUE_WATERMARK = 8
+MAX_WORKER_CONCURRENCY = MAX_INVESTIGATOR_CONCURRENCY
 FORBIDDEN_TARGETS = frozenset({"junk", "spam", "trash", "deleted", "deleted items", "prullenbak"})
 
 
@@ -101,6 +107,20 @@ def effective_lease_seconds(cfg) -> int:
 def effective_stale_held_seconds(cfg) -> int:
     """Floor stale-hold fail-closed backstop above effective_lease_seconds + 180s."""
     return max(STALE_HELD_SECONDS, effective_lease_seconds(cfg) + 180)
+
+
+def effective_concurrency(cfg) -> int:
+    """Resolve bounded per-mailbox Stage-2 worker concurrency (default 1, max 4)."""
+    inv_cfg = getattr(cfg, "investigator_llm", None)
+    raw = getattr(inv_cfg, "concurrency", 1)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 1
+    return max(1, min(MAX_WORKER_CONCURRENCY, raw))
+
+
+def catchup_queue_watermark(cfg) -> int:
+    """Pause historical catch-up slices once pending Stage-2 jobs reach this per-mailbox depth."""
+    return max(DEFAULT_CATCHUP_QUEUE_WATERMARK, effective_concurrency(cfg) * 4)
 
 
 @dataclass
@@ -152,6 +172,8 @@ def build_job_payload(
     max_links: int | None = None,
     mailbox_profile: Any = None,
     required_investigation: bool = False,
+    pre_model: dict | None = None,
+    has_attachments: bool | None = None,
 ) -> dict[str, Any]:
     """Build a sanitized, zero-raw-body JSON snapshot of Phase-1 facts for PG storage."""
     pay = payment or {}
@@ -161,7 +183,7 @@ def build_job_payload(
     snapshot = evidence_snapshot or evidence.snapshot(
         signals=dict(signals, auth=auth), verdict=verdict, payment=pay, links=links,
         history=link_history, ocr_has_text=ocr_has_text, brand_verified=brand_verified,
-        relation=relation, max_links=link_limit,
+        relation=relation, max_links=link_limit, has_attachments=has_attachments,
     )
     accounts: list[dict[str, Any]] = []
     accounts_by_iban: dict[str, dict[str, Any]] = {}
@@ -195,10 +217,13 @@ def build_job_payload(
             break
     raw_source = str(pay.get("source") or "").strip().lower()
     safe_source = raw_source if raw_source in ("received_body", "received_attachment", "received_mixed") else ""
+    raw_anchor_scope = str(pay.get("anchor_scope") or "").strip().lower()
+    safe_anchor_scope = raw_anchor_scope if raw_anchor_scope in ("exact_sender", "domain_sibling", "none") else ""
     safe_payment = {
         "changed": pay.get("changed") is True,
         "has_invoice_data": snapshot.get("has_invoice_data") is True,
         "anchor_status": str(pay.get("anchor_status") or ""),
+        **({"anchor_scope": safe_anchor_scope} if safe_anchor_scope else {}),
         "uncertain": bool(pay.get("uncertain")),
         **(
             {"uncertain_reason": str(pay.get("uncertain_reason"))}
@@ -210,6 +235,11 @@ def build_job_payload(
         "anchors": list(pay.get("anchors") or ())[:evidence.PAYMENT_LIMIT],
         "observed_anchors": list(pay.get("observed_anchors") or ())[:evidence.PAYMENT_LIMIT],
         "revoked_anchors": list(pay.get("revoked_anchors") or ())[:evidence.PAYMENT_LIMIT],
+        **(
+            {"sibling_verified_anchors": list(pay.get("sibling_verified_anchors") or ())[:evidence.PAYMENT_LIMIT]}
+            if pay.get("sibling_verified_anchors")
+            else {}
+        ),
         "revoked_match": bool(pay.get("revoked_match")),
         "accounts": accounts,
         # payment_deviation returns strings. Never retain a new raw identifier
@@ -247,6 +277,23 @@ def build_job_payload(
         "signal_codes": list(signals.get("signal_codes") or ())[:20],
         "raises": list(signals.get("raises") or ())[:12],
         "bulk": bool(signals.get("bulk")),
+        **({"trusted_bulk": bool(signals.get("trusted_bulk"))} if "trusted_bulk" in signals else {}),
+        **({"body_truncated_phase1": True} if signals.get("body_truncated_phase1") else {}),
+        **({"body_deterministic_truncated": True} if signals.get("body_deterministic_truncated") else {}),
+        **(
+            {"body_chars_total": int(signals["body_chars_total"])}
+            if type(signals.get("body_chars_total")) is int and signals["body_chars_total"] >= 0
+            else {}
+        ),
+        **(
+            {"body_omitted_parts": [
+                str(p).strip().lower()[:48]
+                for p in (signals.get("body_omitted_parts") or ())[:8]
+                if str(p).strip()
+            ]}
+            if signals.get("body_omitted_parts")
+            else {}
+        ),
         **(
             {"bulk_esp_header": True}
             if (
@@ -269,12 +316,28 @@ def build_job_payload(
             for h in (ocr_link_hosts if ocr_link_hosts is not None else (signals.get("ocr_link_hosts") or ()))[:10]
             if h
         ],
+        **({"attachment_link_hosts_external": [
+            str(h).strip().lower().rstrip(".")[:120]
+            for h in (signals.get("attachment_link_hosts_external") or ())[:10]
+            if h
+        ]} if signals.get("attachment_link_hosts_external") else {}),
+        **({"attachment_link_hosts_first_party": [
+            str(h).strip().lower().rstrip(".")[:120]
+            for h in (signals.get("attachment_link_hosts_first_party") or ())[:10]
+            if h
+        ]} if signals.get("attachment_link_hosts_first_party") else {}),
         "link_host_enrichment": list(signals.get("link_host_enrichment") or ())[:2],
         "link_mismatch_hosts": [
             str(h).strip().lower().rstrip(".")[:120]
             for h in (signals.get("link_mismatch_hosts") or ())[:10]
             if h
         ],
+        **({"link_mismatch_reasons": [
+            str(r).strip().lower()[:64]
+            for r in (signals.get("link_mismatch_reasons") or ())[:12]
+            if r
+        ]} if signals.get("link_mismatch_reasons") else {}),
+        **({"link_occurrences_incomplete": True} if signals.get("link_occurrences_incomplete") else {}),
         **({"foreign_dkim_fail_domains": [
             str(d).strip().lower().rstrip(".")[:120]
             for d in (signals.get("foreign_dkim_fail_domains") or ())[:3]
@@ -318,6 +381,8 @@ def build_job_payload(
     att_cov = str(signals.get("attachment_coverage_status") or "").strip().lower()
     if att_cov and att_cov != "ok":
         safe_sig["attachment_coverage_status"] = att_cov[:32]
+    if signals.get("verified_apple_relay") is True:
+        safe_sig["verified_apple_relay"] = True
     if signals.get("independent_reply_redirect") is True:
         safe_sig["independent_reply_redirect"] = True
     if signals.get("reviewed_provider_collision") is True:
@@ -334,6 +399,7 @@ def build_job_payload(
         "reply_domain": str(facts.get("reply_domain") or ""),
         "return_path_domain": str(facts.get("return_path_domain") or ""),
         "subject": str(facts.get("subject") or "")[:200],
+        **({"date": str(facts.get("date") or "")[:120]} if facts.get("date") else {}),
     }
     safe_verdict = {
         "verdict": str(getattr(verdict, "verdict", "safe") or "safe"),
@@ -377,6 +443,37 @@ def build_job_payload(
             "low_surprise_support": bool(mailbox_surprise.get("low_surprise_support")),
             "archetype": str(mailbox_surprise.get("archetype") or ""),
         }
+    safe_pre_model: dict[str, Any] | None = None
+    if isinstance(pre_model, dict):
+        safe_pre_model = {
+            "signal_codes": round_handoff.filter_deterministic_signal_codes(pre_model.get("signal_codes") or ()),
+            "hits": round_handoff.filter_deterministic_hits(pre_model.get("hits") or ()),
+            "date": str(pre_model.get("date") or "")[:120],
+            "to_count": int(pre_model["to_count"]) if type(pre_model.get("to_count")) is int and pre_model["to_count"] >= 0 else 0,
+            "cc_addrs": [str(c).strip().lower()[:160] for c in (pre_model.get("cc_addrs") or ())[:10] if str(c or "").strip()],
+            "verified_apple_relay": pre_model.get("verified_apple_relay") is True,
+        }
+        pre_tp = round_handoff.sanitize_pre_model_thread_pivot(pre_model.get("thread_pivot"))
+        if pre_tp:
+            safe_pre_model["thread_pivot"] = pre_tp
+        pre_rsp = round_handoff.compact_rspamd(
+            pre_model.get("rspamd"), caught=bool(signals.get("rspamd_caught"))
+        )
+        if pre_rsp is not None:
+            safe_pre_model["rspamd"] = pre_rsp
+        raw_posture = (
+            pre_model.get("sender_domain_posture")
+            if isinstance(pre_model.get("sender_domain_posture"), dict)
+            else signals.get("sender_domain_posture")
+        )
+        pre_posture = round_handoff.compact_sender_domain_posture(raw_posture)
+        if pre_posture is not None:
+            safe_pre_model["sender_domain_posture"] = pre_posture
+            safe_sig["sender_domain_posture"] = pre_posture
+    else:
+        sig_posture = round_handoff.compact_sender_domain_posture(signals.get("sender_domain_posture"))
+        if sig_posture is not None:
+            safe_sig["sender_domain_posture"] = sig_posture
     out = {
         "version": evidence.VERSION,
         "investigation_evidence": snapshot,
@@ -406,6 +503,8 @@ def build_job_payload(
         "refs": [str(r)[:200] for r in imap_context._pin_root_refs(list(refs or ()), max_refs=12)],
         "subject_key_text": str(subject_key_text or "")[:120],
     }
+    if safe_pre_model is not None:
+        out["pre_model"] = safe_pre_model
     if delivery_sha256:
         out["delivery_sha256"] = delivery_sha256
     if required_investigation:
@@ -413,7 +512,8 @@ def build_job_payload(
     if mailbox_profile is not None:
         preset, role_desc = investigator._resolve_mailbox_profile(mailbox_profile)
         share_role, share_norms = investigator._resolve_mailbox_profile_sharing(mailbox_profile)
-        if preset != "balanced" or role_desc or not share_role or not share_norms:
+        reassess_mode = investigator._resolve_newsletter_payment_reassessment(mailbox_profile)
+        if preset != "balanced" or role_desc or not share_role or not share_norms or reassess_mode != "enabled":
             mp_out: dict[str, Any] = {"policy_preset": preset}
             if role_desc and share_role:
                 mp_out["role_description"] = role_desc
@@ -421,6 +521,8 @@ def build_job_payload(
                 mp_out["share_role_description"] = False
             if not share_norms:
                 mp_out["share_measured_norms"] = False
+            if reassess_mode != "enabled":
+                mp_out["newsletter_payment_reassessment"] = reassess_mode
             out["mailbox_profile"] = mp_out
     # The capped representation must never erase a blocker in the tail.
     # Link snapshot completeness only guards `_has_external_payment_link` on payment/bill
@@ -493,6 +595,10 @@ def build_job_payload(
             "trailing_dominant_share": float(link_summary.get("trailing_dominant_share") or 0.0),
             "trailing_link_count": int(link_summary.get("trailing_link_count") or 0),
         }
+    if has_attachments is not None:
+        out["has_attachments"] = bool(has_attachments)
+    elif type(snapshot.get("has_attachments")) is bool:
+        out["has_attachments"] = snapshot["has_attachments"]
     return out
 
 
@@ -582,6 +688,28 @@ def has_pending_work(store, mailbox: str) -> bool:
         return False
 
 
+def pending_job_count(store, mailbox: str) -> int:
+    """Return the count of queued/running Stage-2 investigator jobs for this mailbox."""
+    db = getattr(store, "db", None)
+    if db is None or not getattr(store, "dsn", None) or not mailbox:
+        return 0
+    mb = mailbox.strip().lower()
+    try:
+        with db.cursor() as cur:
+            cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL AS ok")
+            if not _first_col(cur.fetchone()):
+                return 0
+            cur.execute(
+                """SELECT count(*)::int FROM dokimasia.investigator_job
+                WHERE mailbox = %s AND status IN ('queued', 'running')""",
+                (mb,),
+            )
+            val = _first_col(cur.fetchone())
+            return int(val or 0)
+    except Exception:
+        return 0
+
+
 def enqueue_job(
     store,
     *,
@@ -648,15 +776,215 @@ def enqueue_job(
         return None
 
 
-def _enqueue_fallback_outbox(cur, job: dict, reason: str) -> bool | None:
-    """Ensure a held Phase-1 warning or required investigation is NEVER silently dropped on worker error/timeout."""
+def _valid_sha256(value: Any) -> str:
+    s = str(value or "").strip().lower()
+    if len(s) == 64 and all(ch in "0123456789abcdef" for ch in s):
+        return s
+    return ""
+
+
+def _delivery_has_durable_warning(cur, mailbox: str, uidvalidity: int, uid: int) -> bool:
+    """True when this exact delivery already has a persisted decision card row."""
+    mb = (mailbox or "").strip().lower()
+    if not mb:
+        return False
+    source_id = f"{int(uidvalidity)}:{int(uid)}"
+    try:
+        cur.execute("SAVEPOINT sp_durable_warn")
+        cur.execute("SELECT to_regclass('dokimasia.decision') IS NOT NULL AS ok")
+        if _first_col(cur.fetchone()) is True:
+            cur.execute(
+                """SELECT 1 FROM dokimasia.decision
+                   WHERE lower(mailbox) = %s
+                     AND kind = 'mail'
+                     AND source_id = %s
+                   LIMIT 1""",
+                (mb, source_id),
+            )
+            if cur.fetchone() is not None:
+                cur.execute("RELEASE SAVEPOINT sp_durable_warn")
+                return True
+        cur.execute("RELEASE SAVEPOINT sp_durable_warn")
+        return False
+    except Exception:
+        with suppress(Exception):
+            cur.execute("ROLLBACK TO SAVEPOINT sp_durable_warn")
+            cur.execute("RELEASE SAVEPOINT sp_durable_warn")
+        return False
+
+
+def _delivery_has_hard_evidence(cur, mailbox: str, uidvalidity: int, uid: int) -> bool:
+    """Recheck current persisted mail evidence for hard floors or level>=2 escalation."""
+    mb = (mailbox or "").strip().lower()
+    if not mb:
+        return False
+    try:
+        cur.execute("SAVEPOINT sp_current_hard")
+        cur.execute("SELECT to_regclass('dokimasia.mail') IS NOT NULL AS ok")
+        if _first_col(cur.fetchone()) is True:
+            cur.execute(
+                """SELECT decision_evidence
+                   FROM dokimasia.mail
+                   WHERE lower(mailbox) = %s
+                     AND uidvalidity = %s
+                     AND uid = %s
+                   LIMIT 1""",
+                (mb, int(uidvalidity), int(uid)),
+            )
+            row = cur.fetchone()
+            ev = (
+                row.get("decision_evidence")
+                if isinstance(row, dict)
+                else (row[0] if row else None)
+            )
+            if isinstance(ev, str):
+                with suppress(Exception):
+                    ev = json.loads(ev)
+            if isinstance(ev, dict):
+                eff_level = int(ev.get("effective_level") or 0)
+                if eff_level >= 2 or ev.get("hard") or ev.get("hard_hits"):
+                    cur.execute("RELEASE SAVEPOINT sp_current_hard")
+                    return True
+                sig = ev.get("signals")
+                if isinstance(sig, dict) and (sig.get("hard") or sig.get("hard_hits")):
+                    cur.execute("RELEASE SAVEPOINT sp_current_hard")
+                    return True
+        cur.execute("RELEASE SAVEPOINT sp_current_hard")
+        return False
+    except Exception:
+        with suppress(Exception):
+            cur.execute("ROLLBACK TO SAVEPOINT sp_current_hard")
+            cur.execute("RELEASE SAVEPOINT sp_current_hard")
+        return False
+
+
+def _has_confirmed_removal_proof(
+    cur,
+    mailbox: str,
+    uidvalidity: int,
+    uid: int,
+    *,
+    delivery_sha256: str = "",
+) -> tuple[bool, str]:
+    """True iff this exact delivery has a reconciled terminal removal receipt (e.g. spam_to_junk without restore)."""
+    mb = (mailbox or "").strip().lower()
+    if not mb:
+        return False, ""
+    digest = _valid_sha256(delivery_sha256)
+    try:
+        cur.execute("SAVEPOINT sp_confirmed_removal")
+        cur.execute(
+            """SELECT (to_regclass('dokimasia.profile_action_outbox') IS NOT NULL
+                       AND to_regclass('dokimasia.profile_action_receipt') IS NOT NULL) AS ok"""
+        )
+        if _first_col(cur.fetchone()) is not True:
+            cur.execute("RELEASE SAVEPOINT sp_confirmed_removal")
+            return False, ""
+        cur.execute("SELECT to_regclass('dokimasia.profile_action_receipt_effective') IS NOT NULL AS ok")
+        use_effective = _first_col(cur.fetchone()) is True
+        receipt_rel = (
+            "dokimasia.profile_action_receipt_effective"
+            if use_effective
+            else "dokimasia.profile_action_receipt"
+        )
+        params: list[Any] = [mb, int(uidvalidity), int(uid)]
+        if digest:
+            binding_clause = "AND lower(coalesce(o.manual_digest, '')) = %s"
+            params.append(digest)
+        else:
+            binding_clause = "AND o.manual_folder = 'INBOX'"
+        cur.execute(
+            f"""SELECT 1
+                FROM dokimasia.profile_action_outbox o
+                JOIN {receipt_rel} r
+                  ON r.action_id = o.action_id
+               WHERE lower(o.mailbox) = %s
+                 AND o.version = 'profile_manual_v1'
+                 AND o.effective_action = 'spam_to_junk'
+                 AND o.manual_uidvalidity = %s
+                 AND o.manual_uid = %s
+                 {binding_clause}
+                 AND r.status = 'succeeded'
+                 AND NOT EXISTS (
+                     SELECT 1
+                       FROM dokimasia.profile_action_outbox rx
+                       LEFT JOIN {receipt_rel} rr
+                         ON rr.action_id = rx.action_id
+                      WHERE lower(rx.mailbox) = lower(o.mailbox)
+                        AND rx.effective_action = 'restore_inbox'
+                        AND rx.original_action_id = o.action_id
+                        AND (
+                            rx.status NOT IN ('failed', 'no_effect')
+                            OR rr.status = 'succeeded'
+                        )
+                 )
+               LIMIT 1""",
+            tuple(params),
+        )
+        found = cur.fetchone() is not None
+        cur.execute("RELEASE SAVEPOINT sp_confirmed_removal")
+        return (True, "spam_to_junk_receipt") if found else (False, "")
+    except Exception:
+        with suppress(Exception):
+            cur.execute("ROLLBACK TO SAVEPOINT sp_confirmed_removal")
+            cur.execute("RELEASE SAVEPOINT sp_confirmed_removal")
+        return False, ""
+
+
+def _can_suppress_soft_unavailable(
+    job: dict,
+    handoff,
+    *,
+    confirmed_removal: bool,
+    current_hard: bool = False,
+) -> bool:
+    """Strict fail-closed predicate for suppressing fallback_alert when a mail is confirmed removed.
+
+    Applies ONLY to ordinary automatic soft level=1 (`phase1_review`-only) deliveries with
+    verified removal proof, zero hard signals, zero incomplete inspection, and zero safety vetoes.
+    """
+    if not confirmed_removal or current_hard:
+        return False
+    if _trigger(job) != "automatic":
+        return False
+    if int(job.get("phase1_level") or 0) != 1:
+        return False
+    if getattr(handoff, "corrupt_version", False):
+        return False
+    gate_set = {str(r).strip() for r in (job.get("gate_reasons") or ()) if str(r).strip()}
+    if gate_set != {"phase1_review"}:
+        return False
+    adj = getattr(handoff, "adjudication", None)
+    sig = adj.signals if (adj is not None and isinstance(adj.signals, dict)) else {}
+    if (
+        sig.get("hard")
+        or sig.get("hard_hits")
+        or sig.get("inspection_incomplete")
+        or sig.get("body_truncated_phase1")
+        or sig.get("body_deterministic_truncated")
+    ):
+        return False
+    pay = adj.payment if (adj is not None and isinstance(adj.payment, dict)) else {}
+    if pay.get("changed"):
+        return False
+    return True
+
+
+def _enqueue_fallback_outbox(
+    cur,
+    job: dict,
+    reason: str,
+    *,
+    force_high_risk: bool = False,
+) -> bool | None:
+    """Ensure a held Phase-1 warning, required investigation, or unprotected high-risk mail is NEVER dropped."""
     payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
     is_required = bool(payload.get("required_investigation"))
-    if not job.get("hold_alert") and not is_required:
-        return
+    if not job.get("hold_alert") and not is_required and not force_high_risk:
+        return None
     phase1_level = int(job.get("phase1_level") or 0)
-    if phase1_level < 1 and not is_required:
-        return
+    if phase1_level < 1 and not is_required and not force_high_risk:
+        return None
     target_level = max(1, phase1_level)
     action, colour = investigator.LEVEL_ACTION_COLOUR.get(target_level, ("flag_only", "orange"))
     p1_reasons = list((payload.get("decision") or {}).get("reasons") or ())
@@ -738,12 +1066,29 @@ def recover_expired_leases(db, mailbox: str, *, max_attempts: int = DEFAULT_MAX_
 
 
 def expire_stale_held_jobs(
-    store, mailbox: str, *, max_age_s: int = STALE_HELD_SECONDS
+    store,
+    mailbox: str,
+    *,
+    max_age_s: int = STALE_HELD_SECONDS,
+    catchup_max_age_s: int | None = None,
 ) -> int:
-    """Fail-closed backstop: if a hold_alert job sits uncompleted past max_age_s, emit fallback_alert."""
+    """Fail-closed backstop: expire held/required jobs only when the mailbox worker is actually stalled.
+
+    Healthy backlogs (an active running lease with ``lease_until > now()`` or recent job
+    completion/failure progress) must never be expired due to queue wait time, and actively
+    running jobs with valid leases are never expired mid-flight. Historical catch-up jobs use a
+    longer true-stall window (``catchup_max_age_s``, default ``max(4 * max_age_s, 3600)``).
+    """
     db = getattr(store, "db", None)
     if db is None or not getattr(store, "dsn", None) or not mailbox:
         return 0
+    mb = mailbox.strip().lower()
+    live_age_s = max(1, int(max_age_s))
+    catchup_age_s = (
+        max(live_age_s, int(catchup_max_age_s))
+        if catchup_max_age_s is not None
+        else max(live_age_s * 4, CATCHUP_STALE_HELD_MIN_SECONDS)
+    )
     expired_n = 0
     try:
         with _pg_tx(db), db.cursor(cursor_factory=RealDictCursor) as cur:
@@ -751,15 +1096,66 @@ def expire_stale_held_jobs(
             if not cur.fetchone()["ok"]:
                 return 0
             cur.execute(
-                """UPDATE dokimasia.investigator_job
+                """SELECT EXISTS (
+                    SELECT 1 FROM dokimasia.investigator_job
+                    WHERE mailbox = %s
+                      AND status IN ('queued', 'running')
+                      AND (hold_alert = true OR COALESCE(payload->>'required_investigation', 'false') = 'true')
+                ) AS has_candidates""",
+                (mb,),
+            )
+            if not cur.fetchone()["has_candidates"]:
+                return 0
+            cur.execute(
+                """WITH liveness AS (
+                    SELECT
+                        EXISTS (
+                            SELECT 1 FROM dokimasia.investigator_job
+                            WHERE mailbox = %s
+                              AND status = 'running'
+                              AND lease_until IS NOT NULL
+                              AND lease_until > now()
+                        ) AS has_active_lease,
+                        EXISTS (
+                            SELECT 1 FROM dokimasia.investigator_job
+                            WHERE mailbox = %s
+                              AND status IN ('completed', 'failed')
+                              AND finished_at IS NOT NULL
+                              AND finished_at > now() - (%s || ' seconds')::interval
+                        ) AS recent_live_progress,
+                        EXISTS (
+                            SELECT 1 FROM dokimasia.investigator_job
+                            WHERE mailbox = %s
+                              AND status IN ('completed', 'failed')
+                              AND finished_at IS NOT NULL
+                              AND finished_at > now() - (%s || ' seconds')::interval
+                        ) AS recent_catchup_progress
+                )
+                UPDATE dokimasia.investigator_job j
                 SET status = 'expired', lease_until = NULL,
                     error_detail = 'stale_hold_timeout', finished_at = now()
-                WHERE mailbox = %s
-                  AND (hold_alert = true OR COALESCE(payload->>'required_investigation', 'false') = 'true')
-                  AND status IN ('queued', 'running')
-                  AND created_at < now() - (%s || ' seconds')::interval
-                RETURNING *""",
-                (mailbox.strip().lower(), int(max_age_s)),
+                FROM liveness l
+                WHERE j.mailbox = %s
+                  AND NOT l.has_active_lease
+                  AND (j.hold_alert = true OR COALESCE(j.payload->>'required_investigation', 'false') = 'true')
+                  AND (
+                      j.status = 'queued'
+                      OR (j.status = 'running' AND (j.lease_until IS NULL OR j.lease_until <= now()))
+                  )
+                  AND (
+                      (
+                          COALESCE(j.payload->>'catchup', 'false') <> 'true'
+                          AND NOT l.recent_live_progress
+                          AND j.created_at < now() - (%s || ' seconds')::interval
+                      )
+                      OR (
+                          COALESCE(j.payload->>'catchup', 'false') = 'true'
+                          AND NOT l.recent_catchup_progress
+                          AND j.created_at < now() - (%s || ' seconds')::interval
+                      )
+                  )
+                RETURNING j.*""",
+                (mb, mb, live_age_s, mb, catchup_age_s, mb, live_age_s, catchup_age_s),
             )
             expired = cur.fetchall()
             for job in expired:
@@ -772,10 +1168,37 @@ def expire_stale_held_jobs(
     return expired_n
 
 
+def _release_unstarted_claim(db, job_id: int, claimed_attempt: int) -> bool:
+    """Release a freshly claimed job back to queued when IMAP connect fails before execution starts.
+
+    Prevents failing worker threads from stranding Priority-0 jobs under phantom active leases
+    that would block sibling workers and mask fail-closed stale-hold expiration.
+    """
+    try:
+        with _pg_tx(db), db.cursor() as cur:
+            cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL AS ok")
+            if _first_col(cur.fetchone()) is not True:
+                return False
+            cur.execute(
+                """UPDATE dokimasia.investigator_job
+                SET status = 'queued',
+                    attempts = GREATEST(0, attempts - 1),
+                    lease_until = NULL
+                WHERE job_id = %s
+                  AND status = 'running'
+                  AND attempts = %s""",
+                (int(job_id), int(claimed_attempt)),
+            )
+            return cur.rowcount == 1
+    except Exception as exc:
+        log.warning("failed to release unstarted investigator claim #%s (%s)", job_id, type(exc).__name__)
+        return False
+
+
 def claim_next_job(
     db, mailbox: str, *, lease_seconds: int = DEFAULT_LEASE_SECONDS, max_attempts: int = DEFAULT_MAX_ATTEMPTS
 ) -> dict | None:
-    """Atomically claim one queued investigation job using a single CTE (safe under autocommit)."""
+    """Atomically claim one queued investigation job using priority-ordered FOR UPDATE SKIP LOCKED."""
     recover_expired_leases(db, mailbox, max_attempts=max_attempts)
     with db, db.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL AS ok")
@@ -786,7 +1209,22 @@ def claim_next_job(
                 SELECT job_id
                 FROM dokimasia.investigator_job
                 WHERE mailbox = %s AND status = 'queued' AND attempts < %s
-                ORDER BY created_at ASC, job_id ASC
+                ORDER BY
+                    CASE
+                        WHEN 'human_requested' = ANY(gate_reasons)
+                             OR (
+                                 COALESCE(payload->>'catchup', 'false') <> 'true'
+                                 AND (hold_alert = true OR COALESCE(payload->>'required_investigation', 'false') = 'true')
+                             )
+                            THEN 0
+                        WHEN COALESCE(payload->>'catchup', 'false') <> 'true'
+                            THEN 1
+                        WHEN hold_alert = true OR COALESCE(payload->>'required_investigation', 'false') = 'true'
+                            THEN 2
+                        ELSE 3
+                    END ASC,
+                    created_at ASC,
+                    job_id ASC
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
             )
@@ -848,7 +1286,11 @@ def _is_forbidden_readonly_folder(
         for f in norm_extra
     ):
         return True
-    return imap_context.is_forbidden_folder(clean, box=box)
+    return (
+        imap_context.is_forbidden_folder(clean, box=box)
+        or imap_context.is_draft_folder(clean, box=box)
+        or imap_context.is_nonselectable_folder(clean, box=box)
+    )
 
 
 def _search_folder_by_mid_readonly(
@@ -857,12 +1299,24 @@ def _search_folder_by_mid_readonly(
     expected_mid: str,
     *,
     extra_forbidden: frozenset[str] | set[str] | tuple[str, ...] = (),
+    expected_sha256: str = "",
+    require_digest: bool = False,
+    context_exclude: tuple[str, ...] = (),
+    apply_context_exclude: bool = False,
+    status_out: dict[str, Any] | None = None,
 ) -> bytes | None:
     """Strictly read-only EXAMINE + Message-ID search + BODY.PEEK[] in a non-INBOX folder."""
     clean = (folder or "").strip()
     if not clean or clean.upper() == "INBOX" or not expected_mid:
         return None
     if _is_forbidden_readonly_folder(box, clean, extra_forbidden=extra_forbidden):
+        return None
+    if apply_context_exclude and context_exclude and imap_context.folder_matches_exclude(clean, context_exclude):
+        return None
+    expected_digest = _valid_sha256(expected_sha256)
+    if require_digest and not expected_digest:
+        if status_out is not None:
+            status_out["missing_digest"] = True
         return None
     expected_norm = (imap_context._normalize_mid(expected_mid) or expected_mid).strip().lower()
     if not expected_norm:
@@ -871,12 +1325,23 @@ def _search_folder_by_mid_readonly(
         box.select(clean, readonly=True)
     except RuntimeError:
         return None
+    except Exception:
+        if status_out is not None:
+            status_out["inconclusive"] = True
+            status_out["reason"] = "select_error"
+        return None
 
     uids: list[int] = []
     search_fn = getattr(box, "search_mid", None)
     if callable(search_fn):
-        raw_uids = search_fn(expected_mid.strip())
-        uids = sorted({int(u) for u in (raw_uids or ()) if int(u) > 0})
+        try:
+            raw_uids = search_fn(expected_mid.strip())
+            uids = sorted({int(u) for u in (raw_uids or ()) if int(u) > 0})
+        except Exception:
+            if status_out is not None:
+                status_out["inconclusive"] = True
+                status_out["reason"] = "search_error"
+            return None
     else:
         conn = getattr(box, "conn", None)
         uid_fn = getattr(conn, "uid", None)
@@ -886,22 +1351,44 @@ def _search_folder_by_mid_readonly(
         quoted = imap_context._imap_quote(norm_mid)
         if not quoted:
             return None
-        typ, data = uid_fn("SEARCH", None, "HEADER", "Message-ID", quoted)
-        if typ == "OK":
+        try:
+            typ, data = uid_fn("SEARCH", None, "HEADER", "Message-ID", quoted)
+            if typ != "OK":
+                if status_out is not None:
+                    status_out["inconclusive"] = True
+                    status_out["reason"] = "search_failed"
+                return None
             uids = imap_context._parse_uid_list(data)
-        if not uids:
-            bare = imap_context._clean_imap_term(norm_mid, max_len=120)
-            if bare and " " not in bare and bare != quoted:
-                typ2, data2 = uid_fn("SEARCH", None, "HEADER", "Message-ID", bare)
-                if typ2 == "OK":
-                    uids = imap_context._parse_uid_list(data2)
+            if not uids:
+                bare = imap_context._clean_imap_term(norm_mid, max_len=120)
+                if bare and " " not in bare and bare != quoted:
+                    typ2, data2 = uid_fn("SEARCH", None, "HEADER", "Message-ID", bare)
+                    if typ2 == "OK":
+                        uids = imap_context._parse_uid_list(data2)
+        except Exception:
+            if status_out is not None:
+                status_out["inconclusive"] = True
+                status_out["reason"] = "search_error"
+            return None
 
     for cand_uid in reversed(uids[-5:]):
+        if apply_context_exclude:
+            if imap_context._uid_excluded_on_all_mail(
+                box,
+                clean,
+                cand_uid,
+                context_exclude,
+                allow_quarantine=True,
+            ):
+                continue
         try:
             raw = box.fetch_raw(cand_uid)
         except Exception as exc:
             if _is_missing_uid_error(exc):
                 continue
+            if status_out is not None:
+                status_out["inconclusive"] = True
+                status_out["reason"] = "fetch_error"
             raise
         if not raw:
             continue
@@ -909,10 +1396,16 @@ def _search_folder_by_mid_readonly(
             msg = features.parse_message(raw)
             actual_raw = str(msg.get("Message-ID") or "").strip()
             actual_norm = (imap_context._normalize_mid(actual_raw) or actual_raw).strip().lower()
-            if actual_norm and actual_norm == expected_norm:
-                return raw
+            if not actual_norm or actual_norm != expected_norm:
+                continue
         except Exception:
             continue
+        if expected_digest:
+            if sha256(raw).hexdigest().lower() != expected_digest:
+                if status_out is not None:
+                    status_out["digest_mismatch_skipped"] = True
+                continue
+        return raw
     return None
 
 
@@ -924,27 +1417,54 @@ def _fetch_raw_peek_readonly(
     *,
     source_folder: str = "",
     fallback_folders: tuple[str, ...] = (),
+    archive_and_extra_folders: tuple[str, ...] = (),
     extra_forbidden: frozenset[str] | set[str] | tuple[str, ...] = (),
+    expected_sha256: str = "",
+    context_exclude: tuple[str, ...] = (),
+    details: dict[str, Any] | None = None,
 ) -> bytes | None:
-    """Strictly read-only EXAMINE + BODY.PEEK[] fetch across INBOX and safe quarantine folders."""
+    """Strictly read-only EXAMINE + BODY.PEEK[] fetch across INBOX, quarantine, Archive, and extras."""
     if box is None:
+        if details is not None:
+            details.update({
+                "outcome": "inconclusive",
+                "inbox_present": None,
+                "found_folder": "",
+                "found_kind": "",
+                "reason": "no_box",
+            })
         return None
 
+    expected_digest = _valid_sha256(expected_sha256)
     selected_non_inbox = False
+    inbox_checked = False
+    inbox_present: bool | None = None
+    inconclusive = False
+    inconcl_reason = ""
+    found_folder = ""
+    found_kind = ""
 
     def _peek_inbox() -> bytes | None:
-        nonlocal selected_non_inbox
+        nonlocal selected_non_inbox, inbox_checked, inbox_present, inconclusive, inconcl_reason
         uv = box.select("INBOX", readonly=True)
         selected_non_inbox = False
+        inbox_checked = True
         if uv and uidvalidity and int(uv) != int(uidvalidity):
+            inconclusive = True
+            inconcl_reason = "uidvalidity_mismatch"
+            inbox_present = None
             return None
         try:
             raw_bytes = box.fetch_raw(uid)
         except Exception as exc:
             if _is_missing_uid_error(exc):
+                inbox_present = False
                 return None
+            inconclusive = True
+            inconcl_reason = "inbox_fetch_error"
             raise
         if not raw_bytes:
+            inbox_present = False
             return None
         if expected_mid:
             expected_norm = (imap_context._normalize_mid(expected_mid) or expected_mid).strip().lower()
@@ -952,25 +1472,60 @@ def _fetch_raw_peek_readonly(
                 msg = features.parse_message(raw_bytes)
                 actual_raw = str(msg.get("Message-ID") or "").strip()
                 actual_norm = (imap_context._normalize_mid(actual_raw) or actual_raw).strip().lower()
-                if actual_norm and actual_norm != expected_norm:
+                if not actual_norm or actual_norm != expected_norm:
+                    inbox_present = False
                     return None
             except Exception:
+                inconclusive = True
+                inconcl_reason = "parse_error"
                 return None
+        if expected_digest and sha256(raw_bytes).hexdigest().lower() != expected_digest:
+            inbox_present = False
+            return None
+        inbox_present = True
         return raw_bytes
 
-    def _search_non_inbox(folder: str) -> bytes | None:
-        nonlocal selected_non_inbox
+    def _search_non_inbox(
+        folder: str,
+        *,
+        require_digest: bool,
+        apply_context_exclude: bool,
+    ) -> bytes | None:
+        nonlocal selected_non_inbox, inconclusive, inconcl_reason
         selected_non_inbox = True
-        return _search_folder_by_mid_readonly(
-            box, folder, expected_mid, extra_forbidden=extra_forbidden,
+        st: dict[str, Any] = {}
+        res = _search_folder_by_mid_readonly(
+            box,
+            folder,
+            expected_mid,
+            extra_forbidden=extra_forbidden,
+            expected_sha256=expected_digest,
+            require_digest=require_digest,
+            context_exclude=context_exclude,
+            apply_context_exclude=apply_context_exclude,
+            status_out=st,
         )
+        if st.get("inconclusive") and not inconclusive:
+            inconclusive = True
+            inconcl_reason = str(st.get("reason") or "search_error")
+        return res
 
     src_clean = (source_folder or "").strip()
     src_is_non_inbox = bool(src_clean and src_clean.upper() != "INBOX")
+    known_quarantine_low = {
+        f.strip().lower()
+        for f in (
+            *fallback_folders,
+            policy.DEFAULT_QUARANTINE_FOLDER,
+            *policy.KNOWN_QUARANTINE_FOLDERS,
+        )
+        if str(f or "").strip()
+    }
+    src_is_quarantine = bool(src_is_non_inbox and src_clean.lower() in known_quarantine_low)
 
-    candidates: list[str] = []
+    quarantine_candidates: list[str] = []
     seen_low: set[str] = set()
-    for folder in (src_clean, *fallback_folders):
+    for folder in fallback_folders:
         clean = (folder or "").strip()
         if not clean or clean.upper() == "INBOX":
             continue
@@ -978,32 +1533,105 @@ def _fetch_raw_peek_readonly(
         if low in seen_low or _is_forbidden_readonly_folder(box, clean, extra_forbidden=extra_forbidden):
             continue
         seen_low.add(low)
-        candidates.append(clean)
+        quarantine_candidates.append(clean)
+
+    moved_candidates: list[str] = []
+    for folder in archive_and_extra_folders:
+        clean = (folder or "").strip()
+        if not clean or clean.upper() == "INBOX":
+            continue
+        low = clean.lower()
+        if low in seen_low or _is_forbidden_readonly_folder(box, clean, extra_forbidden=extra_forbidden):
+            continue
+        if context_exclude and imap_context.folder_matches_exclude(clean, context_exclude):
+            continue
+        seen_low.add(low)
+        moved_candidates.append(clean)
 
     raw: bytes | None = None
-    if src_is_non_inbox and expected_mid:
-        if not _is_forbidden_readonly_folder(box, src_clean, extra_forbidden=extra_forbidden):
-            raw = _search_non_inbox(src_clean)
-        if raw is None:
+    try:
+        if src_is_non_inbox and expected_mid:
+            if not _is_forbidden_readonly_folder(box, src_clean, extra_forbidden=extra_forbidden):
+                raw = _search_non_inbox(
+                    src_clean,
+                    require_digest=not src_is_quarantine,
+                    apply_context_exclude=not src_is_quarantine,
+                )
+                if raw is not None:
+                    found_folder = src_clean
+                    found_kind = "quarantine" if src_is_quarantine else "archive_or_custom"
+            if raw is None:
+                raw = _peek_inbox()
+                if raw is not None:
+                    found_folder = "INBOX"
+                    found_kind = "inbox"
+            if raw is None:
+                for folder in quarantine_candidates:
+                    if folder.lower() == src_clean.lower():
+                        continue
+                    raw = _search_non_inbox(folder, require_digest=False, apply_context_exclude=False)
+                    if raw is not None:
+                        found_folder = folder
+                        found_kind = "quarantine"
+                        break
+            if raw is None:
+                for folder in moved_candidates:
+                    if folder.lower() == src_clean.lower():
+                        continue
+                    raw = _search_non_inbox(folder, require_digest=True, apply_context_exclude=True)
+                    if raw is not None:
+                        found_folder = folder
+                        found_kind = "archive_or_custom"
+                        break
+        else:
             raw = _peek_inbox()
-        if raw is None:
-            for folder in candidates:
-                if folder.lower() == src_clean.lower():
-                    continue
-                raw = _search_non_inbox(folder)
-                if raw is not None:
-                    break
-    else:
-        raw = _peek_inbox()
-        if raw is None and expected_mid:
-            for folder in candidates:
-                raw = _search_non_inbox(folder)
-                if raw is not None:
-                    break
+            if raw is not None:
+                found_folder = "INBOX"
+                found_kind = "inbox"
+            if raw is None and expected_mid:
+                for folder in quarantine_candidates:
+                    raw = _search_non_inbox(folder, require_digest=False, apply_context_exclude=False)
+                    if raw is not None:
+                        found_folder = folder
+                        found_kind = "quarantine"
+                        break
+            if raw is None and expected_mid:
+                for folder in moved_candidates:
+                    raw = _search_non_inbox(folder, require_digest=True, apply_context_exclude=True)
+                    if raw is not None:
+                        found_folder = folder
+                        found_kind = "archive_or_custom"
+                        break
+    finally:
+        if selected_non_inbox:
+            with suppress(Exception):
+                box.select("INBOX", readonly=True)
 
-    if selected_non_inbox:
-        with suppress(RuntimeError):
-            box.select("INBOX", readonly=True)
+    if details is not None:
+        if raw is not None:
+            details.update({
+                "outcome": "verified_copy",
+                "inbox_present": bool(inbox_present) if inbox_checked else (found_kind == "inbox"),
+                "found_folder": found_folder if found_kind in ("inbox", "quarantine") else found_kind,
+                "found_kind": found_kind,
+                "reason": "inbox_uid" if found_kind == "inbox" else "moved_copy_verified",
+            })
+        elif inconclusive:
+            details.update({
+                "outcome": "inconclusive",
+                "inbox_present": inbox_present,
+                "found_folder": "",
+                "found_kind": "",
+                "reason": inconcl_reason or "refetch_inconclusive",
+            })
+        else:
+            details.update({
+                "outcome": "absent_from_searched",
+                "inbox_present": False if inbox_checked else None,
+                "found_folder": "",
+                "found_kind": "",
+                "reason": "absent_from_searched",
+            })
     return raw
 
 
@@ -1190,43 +1818,57 @@ def _reconcile_dsn_sent_status(db, store, box, mailbox: str, msg, cfg) -> str:
                     pass
 
     # Step 2: Live read-only IMAP Sent verification (EXAMINE + UID SEARCH HEADER Message-ID).
-    # Only a clean OK search with zero matches across all resolved Sent folders yields 'searched_no_match'.
+    # Only a clean OK search with zero matches across the exact resolved Sent role yields 'searched_no_match'.
     if box is None or getattr(box, "conn", None) is None or not norm_mid:
         return "unknown"
     quoted = imap_context._imap_quote(norm_mid)
     if not quoted:
         return "unknown"
 
-    configured_sent = str(getattr(getattr(cfg, "folders", None), "sent", "") or "").strip()
-    sent_folders: list[str] = []
+    folders_cfg = getattr(cfg, "folders", None)
+    configured_sent = str(getattr(folders_cfg, "sent", "") or "").strip()
+    configured_arch = str(getattr(folders_cfg, "archive", "") or "").strip()
+    configured_review = str(getattr(folders_cfg, "review", "") or "").strip()
+    configured_spam = str(getattr(folders_cfg, "spam", "") or "").strip()
+    configured_exclude = tuple(getattr(folders_cfg, "context_exclude", ()) or ())
     try:
-        if hasattr(box, "resolve_sent_folder"):
-            resolved = str(box.resolve_sent_folder(configured_sent) or "").strip()
-            if resolved:
-                sent_folders.append(resolved)
-        elif configured_sent and configured_sent.lower() != "auto":
-            sent_folders.append(configured_sent)
-        for folder in imap_context.resolve_context_folders(box, preferred=tuple(sent_folders)):
-            if imap_context.is_sent_folder(folder, box=box) and folder not in sent_folders:
-                sent_folders.append(folder)
+        scope = imap_context.resolve_context_scope(
+            box,
+            preferred=("INBOX", "Archive", "Sent"),
+            sent_folder=configured_sent,
+            archive_folder=configured_arch,
+            review_folder=configured_review,
+            spam_folder=configured_spam,
+            context_exclude=configured_exclude,
+        )
     except Exception:
         return "unknown"
 
-    if not sent_folders:
+    target_sent = scope.sent_folder
+    if not target_sent:
         return "unknown"
 
-    searched_any = False
-    for folder in sent_folders:
-        if not imap_context._select_readonly(box, folder):
+    raw_prev = getattr(box, "selected", None)
+    prev_folder = raw_prev if isinstance(raw_prev, str) and raw_prev.strip() else None
+    try:
+        if not imap_context._select_readonly(
+            box,
+            target_sent,
+            review_folder=scope.review_folder,
+            spam_folder=scope.spam_folder,
+            context_exclude=scope.context_exclude,
+        ):
             return "unknown"
         uids = imap_context._uid_search_checked(box, "HEADER", "Message-ID", quoted)
         if uids is None:
             return "unknown"
         if uids:
             return "matched"
-        searched_any = True
-
-    return "searched_no_match" if searched_any else "unknown"
+        return "searched_no_match"
+    finally:
+        if prev_folder:
+            with suppress(Exception):
+                box.select(prev_folder, readonly=True)
 
 
 def _upgrade_signals(job, payload, raw=None):
@@ -1332,8 +1974,22 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
     message_id = str(job.get("message_id") or "")
     hold_alert = bool(job.get("hold_alert"))
     payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
-    source_folder = str(payload.get("source_folder") or "").strip()
-    cfg_review = str(getattr(getattr(cfg, "folders", None), "review", "") or "").strip()
+    handoff = round_handoff.load_handoff(job)
+    source_folder = handoff.binding.source_folder
+    folders_cfg = getattr(cfg, "folders", None)
+    cfg_review = str(getattr(folders_cfg, "review", "") or "").strip()
+    cfg_sent = str(getattr(folders_cfg, "sent", "") or "").strip()
+    cfg_archive = str(getattr(folders_cfg, "archive", "") or "").strip()
+    cfg_spam = str(getattr(folders_cfg, "spam", "") or "").strip()
+    raw_context_extra = tuple(getattr(folders_cfg, "context_extra", ()) or ())
+    raw_context_exclude = tuple(getattr(folders_cfg, "context_exclude", ()) or ())
+    from . import profile_behavior as _pb
+    cfg_context_extra, cfg_context_exclude = _pb.load_stage2_context_folders(
+        db,
+        mailbox,
+        cfg_extra=raw_context_extra,
+        cfg_exclude=raw_context_exclude,
+    )
     fallback_folders = tuple(
         f for f in (
             cfg_review,
@@ -1343,6 +1999,28 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
         if f
     )
     extra_forbidden = _configured_spam_folders(cfg, box)
+    expected_sha256 = _valid_sha256(handoff.binding.delivery_sha256 or payload.get("raw_sha256"))
+    archive_and_extra: list[str] = []
+    if box is not None:
+        try:
+            refetch_scope = imap_context.resolve_context_scope(
+                box,
+                preferred=("INBOX", "Archive", "Sent"),
+                sent_folder=cfg_sent,
+                archive_folder=cfg_archive,
+                review_folder=cfg_review,
+                spam_folder=cfg_spam,
+                context_extra=cfg_context_extra,
+                context_exclude=cfg_context_exclude,
+            )
+            if refetch_scope.archive_folder:
+                archive_and_extra.append(refetch_scope.archive_folder)
+            for fname in refetch_scope.folders:
+                if refetch_scope.folder_roles.get(fname, "").startswith("custom_") and fname not in archive_and_extra:
+                    archive_and_extra.append(fname)
+        except Exception:
+            pass
+    refetch_details: dict[str, Any] = {}
 
     try:
         with telemetry.span("refetch") as step:
@@ -1353,24 +2031,120 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                 message_id,
                 source_folder=source_folder,
                 fallback_folders=fallback_folders,
+                archive_and_extra_folders=tuple(archive_and_extra),
                 extra_forbidden=extra_forbidden,
+                expected_sha256=expected_sha256,
+                context_exclude=cfg_context_exclude,
+                details=refetch_details,
             )
             step.finish("message_unavailable" if raw is None else "ok")
         if raw is None:
             decision_trace.check("investigator_refetch", "insufficient_evidence", "message_unavailable")
+            refetch_outcome = str(refetch_details.get("outcome") or "absent_from_searched")
+            if refetch_outcome == "inconclusive" and claimed_attempt < int(max_attempts):
+                lease_lost = False
+                with _pg_tx(db), db.cursor() as cur:
+                    if not _lease_still_owned(cur, job_id, claimed_attempt):
+                        lease_lost = True
+                    else:
+                        cur.execute(
+                            """UPDATE dokimasia.investigator_job
+                            SET status = 'queued', lease_until = NULL,
+                                error_detail = 'refetch_inconclusive_retry'
+                            WHERE job_id = %s""",
+                            (job_id,),
+                        )
+                if lease_lost:
+                    telemetry.event("job_status", "skipped", 0, hold_alert=hold_alert)
+                    decision_trace.transition("investigation_dispatch", "outbox_conflict",
+                                              queued=False, level=job.get("phase1_level"), held=hold_alert)
+                    run.finish("skipped")
+                    return {"job_id": job_id, "status": "lease_lost", "outcome": "skipped"}
+                decision_trace.transition("investigation_retry", "message_unavailable",
+                                          queued=True, level=job.get("phase1_level"), held=hold_alert)
+                run.finish("retry")
+                return {"job_id": job_id, "status": "queued", "outcome": "retry"}
+
             lease_lost = False
             inserted = None
+            suppressed_soft = False
+            inbox_absent = (
+                refetch_outcome == "absent_from_searched"
+                and refetch_details.get("inbox_present") is False
+            )
             with _pg_tx(db), db.cursor() as cur:
                 if not _lease_still_owned(cur, job_id, claimed_attempt):
                     lease_lost = True
                 else:
-                    cur.execute(
-                        """UPDATE dokimasia.investigator_job
-                        SET status = 'completed', error_detail = 'message_unavailable', finished_at = now()
-                        WHERE job_id = %s""",
-                        (job_id,),
-                    )
-                    inserted = _enqueue_fallback_outbox(cur, job, "message_unavailable")
+                    confirmed_removal = False
+                    if refetch_outcome == "absent_from_searched":
+                        confirmed_removal, _ = _has_confirmed_removal_proof(
+                            cur,
+                            mailbox,
+                            uidvalidity,
+                            uid,
+                            delivery_sha256=expected_sha256,
+                        )
+                    current_hard = _delivery_has_hard_evidence(cur, mailbox, uidvalidity, uid)
+                    if _can_suppress_soft_unavailable(
+                        job,
+                        handoff,
+                        confirmed_removal=confirmed_removal,
+                        current_hard=current_hard,
+                    ):
+                        suppressed_soft = True
+                        cur.execute(
+                            """UPDATE dokimasia.investigator_job
+                            SET status = 'completed',
+                                error_detail = 'message_unavailable_soft_gone',
+                                finished_at = now()
+                            WHERE job_id = %s""",
+                            (job_id,),
+                        )
+                    else:
+                        adj_sig = handoff.adjudication.signals if isinstance(handoff.adjudication.signals, dict) else {}
+                        is_high_risk = bool(
+                            int(job.get("phase1_level") or 0) >= 2
+                            or current_hard
+                            or adj_sig.get("hard")
+                            or adj_sig.get("hard_hits")
+                        )
+                        force_high_risk = bool(
+                            is_high_risk
+                            and not hold_alert
+                            and not payload.get("required_investigation")
+                            and not _delivery_has_durable_warning(cur, mailbox, uidvalidity, uid)
+                        )
+                        patch_payload: dict[str, Any] = {}
+                        if inbox_absent:
+                            patch_payload["refetch_inbox_absent"] = True
+                        if force_high_risk:
+                            patch_payload["refetch_force_high_risk_alert"] = True
+                        if patch_payload:
+                            cur.execute(
+                                """UPDATE dokimasia.investigator_job
+                                SET status = 'completed',
+                                    error_detail = 'message_unavailable',
+                                    payload = COALESCE(payload, '{}'::jsonb) || %s::jsonb,
+                                    finished_at = now()
+                                WHERE job_id = %s""",
+                                (json.dumps(patch_payload), job_id),
+                            )
+                        else:
+                            cur.execute(
+                                """UPDATE dokimasia.investigator_job
+                                SET status = 'completed',
+                                    error_detail = 'message_unavailable',
+                                    finished_at = now()
+                                WHERE job_id = %s""",
+                                (job_id,),
+                            )
+                        inserted = _enqueue_fallback_outbox(
+                            cur,
+                            job,
+                            "message_unavailable",
+                            force_high_risk=force_high_risk,
+                        )
             if lease_lost:
                 telemetry.event("job_status", "skipped", 0, hold_alert=hold_alert)
                 decision_trace.transition("investigation_dispatch", "outbox_conflict",
@@ -1381,53 +2155,80 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                                       "outbox_conflict" if inserted is False else "message_unavailable",
                                       queued=inserted is True, level=job.get("phase1_level"), held=hold_alert)
             run.finish("message_unavailable")
-            return {"job_id": job_id, "status": "completed", "outcome": "message_unavailable"}
+            return {
+                "job_id": job_id,
+                "status": "completed",
+                "outcome": "message_unavailable",
+                **({"suppressed": True} if suppressed_soft else {}),
+            }
 
-        msg = features.parse_message(raw)
-        body = features.body_text(msg)
         from . import config as _cfg_mod
+        eff_inv_llm = _cfg_mod.effective_investigator_llm(cfg)
+        stage2_body_budget = min(
+            int(
+                getattr(eff_inv_llm, "max_body_chars", _cfg_mod.DEFAULT_INVESTIGATOR_MAX_BODY_CHARS)
+                or _cfg_mod.DEFAULT_INVESTIGATOR_MAX_BODY_CHARS
+            ),
+            features.DETERMINISTIC_BODY_SCAN_CHARS,
+        )
+        with features.message_decoding():
+            msg = features.parse_message(raw)
+            body_info = features.body_analysis(
+                msg,
+                stage2_body_budget,
+                scan_chars=features.DETERMINISTIC_BODY_SCAN_CHARS,
+            )
+            rehydrate_soft_limits = features.message_soft_limits()
+        body = body_info["text"]
+        body_full = body_info["full_text"]
+        body_chars_total = body_info["body_chars_total"]
+        body_det_truncated = bool(
+            body_info.get("deterministic_truncated")
+            or rehydrate_soft_limits
+            or (payload.get("signals") or {}).get("body_deterministic_truncated")
+        )
         share_pdf = _cfg_mod.share_pdf_text_enabled(cfg)
         ocr_excerpt = ""
         pdf_excerpt = ""
         ocr_recheck_failed = False
-        need_ocr_recheck = bool(payload.get("ocr_used") or payload.get("ocr_timed_out"))
+        need_ocr_recheck = bool(handoff.adjudication.ocr_used or handoff.adjudication.ocr_timed_out)
         need_pdf_recheck = bool(
             share_pdf and (
-                payload.get("pdf_has_text")
+                handoff.adjudication.pdf_has_text
                 or any(".pdf" in str(a).lower() or "application/pdf" in str(a).lower()
-                       for a in (payload.get("attachments") or ()))
+                       for a in handoff.adjudication.attachments)
             )
         )
         att_extract_on = os.environ.get("DOKIMASIA_ATTACHMENT_EXTRACTION") == "1"
         if att_extract_on and need_pdf_recheck:
             ocr_excerpt, pdf_excerpt, ocr_recheck_failed = _recheck_attachment_text(
                 msg,
-                expected_ocr_text=bool(payload.get("ocr_has_text")),
-                expected_pdf_text=bool(payload.get("pdf_has_text")),
+                expected_ocr_text=bool(handoff.adjudication.ocr_has_text),
+                expected_pdf_text=bool(handoff.adjudication.pdf_has_text),
                 share_pdf_text=share_pdf,
             )
         elif att_extract_on and need_ocr_recheck:
-            ocr_excerpt, ocr_recheck_failed = _recheck_ocr(msg, bool(payload.get("ocr_has_text")))
-        elif (payload.get("ocr_has_text") or (payload.get("pdf_has_text") and share_pdf)) and not att_extract_on:
+            ocr_excerpt, ocr_recheck_failed = _recheck_ocr(msg, bool(handoff.adjudication.ocr_has_text))
+        elif (handoff.adjudication.ocr_has_text or (handoff.adjudication.pdf_has_text and share_pdf)) and not att_extract_on:
             telemetry.event("ocr_recheck", "skipped", 0, recheck_reason="disabled")
             ocr_recheck_failed = True
         telemetry.checkpoint()
-        facts = payload.get("facts") or {}
-        auth = payload.get("auth") or {}
+        facts = handoff.adjudication.facts
+        auth = handoff.adjudication.auth
         signals = _upgrade_signals(job, payload, raw)
         dsn_sent_status = (
             _reconcile_dsn_sent_status(db, store, box, mailbox, msg, cfg)
             if signals.get("structural_dsn") is True else "unknown"
         )
-        snapshot = payload.get("investigation_evidence") or {}
+        snapshot = handoff.adjudication.investigation_evidence
         link_history = evidence.link_history(payload)
-        effective_links = payload.get("links")
+        effective_links = handoff.adjudication.links
         # Replays can lose trust (configuration changed), but never gain it.
         signals["trusted_bill"] = (
             signals.get("trusted_bill") is True and snapshot.get("trusted_bill") is True
             and evidence.configured_bill_sender(cfg, facts.get("from_addr"))
         )
-        verdict_obj = _rehydrate_verdict(payload.get("verdict"))
+        verdict_obj = _rehydrate_verdict(handoff.adjudication.verdict)
         recon_links, recon_history, cleared_clipping = evidence.reconstruct_payment_links(
             payload, cfg=cfg, mailbox=mailbox, raw=raw, msg=msg, verdict=verdict_obj,
         )
@@ -1435,11 +2236,15 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             effective_links = recon_links
             link_history = recon_history
         worker_incomplete_reasons: list[str] = []
+        if handoff.corrupt_version:
+            worker_incomplete_reasons.append("corrupt_handoff_version")
+        if body_det_truncated:
+            worker_incomplete_reasons.append("body_truncated_deterministic")
         if ocr_recheck_failed:
             worker_incomplete_reasons.append("ocr_recheck_failed")
-        if payload.get("ocr_has_text") and not ocr_excerpt:
+        if handoff.adjudication.ocr_has_text and not ocr_excerpt:
             worker_incomplete_reasons.append("ocr_text_missing")
-        if payload.get("pdf_has_text") and share_pdf and not pdf_excerpt:
+        if handoff.adjudication.pdf_has_text and share_pdf and not pdf_excerpt:
             worker_incomplete_reasons.append("pdf_text_missing")
         worker_incomplete_reasons.extend(
             evidence.replay_incomplete_reasons(
@@ -1455,45 +2260,62 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             link_history = None
         elif cleared_clipping and not (payload.get("signals") or {}).get("inspection_incomplete"):
             signals.pop("inspection_incomplete", None)
+        incomplete_reasons_for_model: list[str] = []
         if signals.get("inspection_incomplete"):
-            reasons = list(dict.fromkeys(
+            incomplete_reasons_for_model = list(dict.fromkeys(
                 worker_incomplete_reasons
-                or [str(r) for r in (payload.get("inspection_incomplete_reasons") or ()) if isinstance(r, str) and r]
+                or list(handoff.adjudication.inspection_incomplete_reasons)
                 or ["payload_incomplete"]
             ))
             decision_trace.check(
                 "investigator_inspection", "insufficient_evidence", "inspection_incomplete",
-                incomplete_reasons=reasons,
+                incomplete_reasons=incomplete_reasons_for_model,
             )
         else:
             decision_trace.check("investigator_inspection", "no_match", "inspection_not_flagged")
-        decision_obj = _rehydrate_decision(payload.get("decision"))
+        decision_obj = _rehydrate_decision(handoff.adjudication.decision)
 
+        # Keep ToolBelt context strictly blinded from Stage-1 AI opinion (no claimed_org/asks/verdict).
         msg_ctx = {
             "msg": msg,
             "facts": facts,
             "auth": auth,
-            "refs": payload.get("refs") or [],
-            "subject_key_text": payload.get("subject_key_text") or "",
+            "refs": handoff.adjudication.refs,
+            "subject_key_text": handoff.adjudication.subject_key_text,
             "exclude_uid": uid,
+            "uidvalidity": handoff.binding.uidvalidity,
             "exclude_mid": message_id,
             "own_mailbox": mailbox,
-            "sent_folder": str(getattr(getattr(cfg, "folders", None), "sent", "") or ""),
-            "archive_folder": str(getattr(getattr(cfg, "folders", None), "archive", "") or ""),
-            "claimed_org": verdict_obj.claimed_org,
-            "payment": payload.get("payment"),
-            "relation": payload.get("relation"),
-            "domain_relation": payload.get("domain_relation"),
-            "identity_ctx": payload.get("identity_ctx"),
-            "thread_pivot": payload.get("thread_pivot"),
-            "style_drift": payload.get("style_drift"),
-            "infra_drift": payload.get("infra_drift"),
+            "sent_folder": cfg_sent,
+            "archive_folder": cfg_archive,
+            "review_folder": cfg_review,
+            "spam_folder": cfg_spam,
+            "context_extra": cfg_context_extra,
+            "context_exclude": cfg_context_exclude,
+            "payment": handoff.adjudication.payment,
+            "relation": handoff.adjudication.relation,
+            "domain_relation": handoff.adjudication.domain_relation,
+            "identity_ctx": handoff.adjudication.identity_ctx,
+            "thread_pivot": handoff.adjudication.thread_pivot,
+            "style_drift": handoff.adjudication.style_drift,
+            "infra_drift": handoff.adjudication.infra_drift,
+            "pre_model": payload.get("pre_model") if isinstance(payload.get("pre_model"), dict) else None,
         }
 
         eff_web_search = _cfg_mod.effective_web_search(cfg) if hasattr(cfg, "imap") else None
         eff_a2a_agents = _cfg_mod.effective_a2a_agents(cfg) if hasattr(cfg, "imap") else ()
 
-        is_required = bool(payload.get("required_investigation"))
+        is_required = bool(handoff.adjudication.required_investigation)
+        raw_has_att = features.has_any_attachment(msg) if msg is not None else None
+        snap_has_att = handoff.adjudication.has_attachments
+        if raw_has_att is True or snap_has_att is True:
+            eff_has_attachments: bool | None = True
+        elif raw_has_att is False and not signals.get("inspection_incomplete"):
+            eff_has_attachments = False
+        elif raw_has_att is None and bool(handoff.adjudication.attachments):
+            eff_has_attachments = True
+        else:
+            eff_has_attachments = None
         trace = investigator.run_investigation(
             cfg=cfg,
             store=store,
@@ -1505,25 +2327,30 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             verdict_obj=verdict_obj,
             decision=decision_obj,
             body=body,
+            body_full=body_full,
+            body_chars_total=body_chars_total,
+            body_deterministic_truncated=body_det_truncated,
             ocr_excerpt=ocr_excerpt,
             pdf_text_excerpt=pdf_excerpt,
-            link_summary=payload.get("link_summary"),
+            link_summary=handoff.adjudication.link_summary,
             dsn_sent_status=dsn_sent_status,
             links=effective_links,
             link_history=link_history,
-            attachments=payload.get("attachments"),
-            payment=payload.get("payment"),
-            relation=payload.get("relation"),
-            domain_relation=payload.get("domain_relation"),
-            identity_ctx=payload.get("identity_ctx"),
-            thread_pivot=payload.get("thread_pivot"),
-            style_drift=payload.get("style_drift"),
-            infra_drift=payload.get("infra_drift"),
-            pub_intel=payload.get("pub_intel"),
-            rdap_young=bool(payload.get("rdap_young")),
-            brand_verified=bool(payload.get("brand_verified")),
-            bill_warning=payload.get("bill_warning"),
-            doubt_reasons=list(job.get("gate_reasons") or ()),
+            attachments=handoff.adjudication.attachments,
+            has_attachments=eff_has_attachments,
+            payment=handoff.adjudication.payment,
+            relation=handoff.adjudication.relation,
+            domain_relation=handoff.adjudication.domain_relation,
+            identity_ctx=handoff.adjudication.identity_ctx,
+            thread_pivot=handoff.adjudication.thread_pivot,
+            style_drift=handoff.adjudication.style_drift,
+            infra_drift=handoff.adjudication.infra_drift,
+            composite_drift=handoff.adjudication.composite_drift,
+            pub_intel=handoff.adjudication.pub_intel,
+            rdap_young=handoff.adjudication.rdap_young,
+            brand_verified=handoff.adjudication.brand_verified,
+            bill_warning=handoff.adjudication.bill_warning,
+            doubt_reasons=list(handoff.adjudication.gate_reasons),
             message_context=msg_ctx,
             passive_intel_fn=passive_intel_fn,
             web_search_cfg=eff_web_search,
@@ -1531,8 +2358,10 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             transport=transport,
             full_body_search=full_body_search,
             readonly_imap=True,
-            mailbox_profile=payload.get("mailbox_profile") or getattr(cfg, "mailbox_profile", None),
+            mailbox_profile=handoff.adjudication.mailbox_profile or getattr(cfg, "mailbox_profile", None),
             required_investigation=is_required,
+            pre_model=payload.get("pre_model") if isinstance(payload.get("pre_model"), dict) else None,
+            inspection_incomplete_reasons=incomplete_reasons_for_model,
         )
         contract = trace["contract"]
         outcome = str(contract["outcome"])
@@ -1847,6 +2676,11 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                     )
                     inserted = cur.rowcount == 1
 
+                cleared_asks = [
+                    str(k)
+                    for k in (contract.get("disputed_asks_cleared") or ())
+                    if isinstance(k, str) and k in investigator.INVESTIGATOR_ASK_KEYS
+                ]
                 if outbox_outcome == "upgrade":
                     tool_rdap_y, tool_ct_y = investigator._extract_tool_domain_young_flags(
                         trace.get("tool_evidence") or {}
@@ -1865,6 +2699,14 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                             payload = jsonb_set(COALESCE(payload, '{}'::jsonb), '{stage2_upgrade_meta}', %s::jsonb, true)
                         WHERE job_id = %s""",
                         (_pg_json(upgrade_meta), job_id),
+                    )
+                elif cleared_asks and outbox_outcome in ("soft_clear", "iban_verified_clear", "iban_observed_clear"):
+                    cur.execute(
+                        """UPDATE dokimasia.investigator_job
+                        SET status = 'completed', lease_until = NULL, finished_at = now(),
+                            payload = jsonb_set(COALESCE(payload, '{}'::jsonb), '{disputed_asks_cleared}', %s::jsonb, true)
+                        WHERE job_id = %s""",
+                        (_pg_json(cleared_asks), job_id),
                     )
                 else:
                     cur.execute(
@@ -1941,6 +2783,36 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
         return {"job_id": job_id, "status": "failed", "error": err_name}
 
 
+class _WakeBroadcaster:
+    """Broadcasts wake signals to one or more per-worker ``threading.Event`` objects."""
+
+    def __init__(self, events: list[threading.Event]) -> None:
+        self._events = tuple(events)
+
+    def set(self) -> None:
+        for ev in self._events:
+            ev.set()
+
+    def clear(self) -> None:
+        for ev in self._events:
+            ev.clear()
+
+    def is_set(self) -> bool:
+        return any(ev.is_set() for ev in self._events)
+
+
+class _StopEvent(threading.Event):
+    """Stop event that wakes all sleeping Investigator worker threads immediately."""
+
+    def __init__(self, wake: _WakeBroadcaster) -> None:
+        super().__init__()
+        self._wake = wake
+
+    def set(self) -> None:
+        super().set()
+        self._wake.set()
+
+
 class InvestigatorThread(threading.Thread):
     """Per-mailbox read-only background worker running inside the mailbox daemon."""
 
@@ -1953,8 +2825,11 @@ class InvestigatorThread(threading.Thread):
         wake_event: threading.Event,
         poll_interval: float = DEFAULT_POLL_INTERVAL,
         full_body_search: bool = True,
+        worker_index: int | None = None,
     ) -> None:
-        super().__init__(name=f"investigator-{cfg.imap.mailbox}", daemon=True)
+        mb = cfg.imap.mailbox
+        name = f"investigator-{mb}" if worker_index is None else f"investigator-{mb}-{int(worker_index)}"
+        super().__init__(name=name, daemon=True)
         self.cfg = cfg
         self.dsn = dsn
         self.stop_event = stop_event
@@ -1981,14 +2856,28 @@ class InvestigatorThread(threading.Thread):
                     self.wake_event.clear()
                     backoff = 5.0
                     continue
-                if box is None or not box.alive():
-                    box = Mailbox(
-                        self.cfg.imap.host,
-                        self.cfg.imap.port,
-                        self.cfg.imap.mailbox,
-                        self.cfg.imap.password,
+                try:
+                    if box is not None and not box.alive():
+                        try:
+                            box.close()
+                        except Exception:
+                            pass
+                        box = None
+                    if box is None:
+                        box = Mailbox(
+                            self.cfg.imap.host,
+                            self.cfg.imap.port,
+                            self.cfg.imap.mailbox,
+                            self.cfg.imap.password,
+                        )
+                        box.connect()
+                except Exception:
+                    _release_unstarted_claim(
+                        store.db,
+                        int(job["job_id"]),
+                        int(job.get("attempts") or 1),
                     )
-                    box.connect()
+                    raise
                 process_one_job(
                     store.db,
                     self.cfg,
@@ -2032,23 +2921,37 @@ def start_worker(
     *,
     poll_interval: float = DEFAULT_POLL_INTERVAL,
     full_body_search: bool = True,
-) -> tuple[threading.Event, threading.Event, InvestigatorThread] | None:
-    """Start the per-mailbox read-only Investigator background thread."""
+    concurrency: int | None = None,
+) -> tuple[threading.Event, _WakeBroadcaster, list[InvestigatorThread]] | None:
+    """Start per-mailbox read-only Investigator background thread(s) (default 1, configurable up to 4)."""
     if not dsn:
         return None
-    stop_event = threading.Event()
-    wake_event = threading.Event()
-    thread = InvestigatorThread(
-        cfg,
-        dsn,
-        stop_event=stop_event,
-        wake_event=wake_event,
-        poll_interval=poll_interval,
-        full_body_search=full_body_search,
+    if concurrency is None:
+        n_workers = effective_concurrency(cfg)
+    else:
+        n_workers = max(1, min(MAX_WORKER_CONCURRENCY, int(concurrency)))
+    worker_wakes = [threading.Event() for _ in range(n_workers)]
+    wake = _WakeBroadcaster(worker_wakes)
+    stop_event = _StopEvent(wake)
+    threads: list[InvestigatorThread] = []
+    for idx, w_ev in enumerate(worker_wakes, start=1):
+        thread = InvestigatorThread(
+            cfg,
+            dsn,
+            stop_event=stop_event,
+            wake_event=w_ev,
+            poll_interval=poll_interval,
+            full_body_search=full_body_search,
+            worker_index=None if n_workers == 1 else idx,
+        )
+        thread.start()
+        threads.append(thread)
+    log.info(
+        "investigator worker started: mailbox=%s concurrency=%d",
+        getattr(getattr(cfg, "imap", None), "mailbox", ""),
+        n_workers,
     )
-    thread.start()
-    log.info("investigator worker started: mailbox=%s", getattr(getattr(cfg, "imap", None), "mailbox", ""))
-    return stop_event, wake_event, thread
+    return stop_event, wake, threads
 
 
 # --- Single-Writer CONDSTORE Outbox Drainer ----------------------------------
@@ -2388,6 +3291,33 @@ def _has_adverse_human_decision(cur, mailbox: str, message_id: str, uidvalidity:
     return row is not None and _first_col(row) == 1
 
 
+def _cleared_disputed_asks(ev: dict[str, Any]) -> set[str]:
+    """Return finite allowlisted ask keys cleared by Stage-2 reassessment (never mutating Stage-1 audit)."""
+    out: set[str] = set()
+    sources = [ev.get("disputed_asks_cleared")]
+    inv_ev = ev.get("investigator")
+    if isinstance(inv_ev, dict):
+        sources.append(inv_ev.get("disputed_asks_cleared"))
+    for src in sources:
+        if isinstance(src, (list, tuple, set)):
+            for item in src:
+                if isinstance(item, str) and item in investigator.INVESTIGATOR_ASK_KEYS:
+                    out.add(item)
+    return out
+
+
+def _filter_deferred_asks(raw_asks: Any, cleared: set[str]) -> dict[str, Any] | None:
+    """Return a copy of asks_for with any Stage-2 cleared disputed asks set to False."""
+    if not isinstance(raw_asks, dict):
+        return None
+    if not cleared:
+        return dict(raw_asks)
+    filtered = dict(raw_asks)
+    for key in cleared:
+        filtered[key] = False
+    return filtered
+
+
 def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int) -> bool:
     """Idempotently commit a deferred thread_turn_snapshot from mail.decision_evidence after Investigator clear."""
     db = getattr(store, "db", None)
@@ -2395,6 +3325,7 @@ def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int
         return False
     try:
         tx_ctx = _pg_tx(db) if hasattr(db, "__enter__") else nullcontext()
+        cleared_asks: set[str] = set()
         with tx_ctx, db.cursor() as cur:
             cur.execute(
                 """SELECT decision_evidence, message_id FROM dokimasia.mail
@@ -2414,7 +3345,17 @@ def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int
             ev = json.loads(raw_ev) if isinstance(raw_ev, str) and raw_ev.strip().startswith("{") else (
                 dict(raw_ev) if isinstance(raw_ev, dict) else {}
             )
-            if not isinstance(ev, dict) or ev.get("hard") or ev.get("deferred_thread_turn_committed"):
+            if (
+                not isinstance(ev, dict)
+                or ev.get("hard")
+                or ev.get("vt_late_malicious")
+                or ev.get("deferred_learning_vetoed")
+                or ev.get("vt_deferred_pending")
+                or ev.get("deferred_thread_turn_committed")
+            ):
+                return False
+            from . import virustotal as _vt
+            if _vt.has_pending_deferred_vt(cur, mailbox, uidvalidity, uid):
                 return False
             snap = ev.get("thread_turn_snapshot")
             if not isinstance(snap, dict):
@@ -2424,6 +3365,7 @@ def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int
             mid = str(snap.get("message_id") or row_mid or "")
             if _has_adverse_human_decision(cur, mailbox, mid, uidvalidity, uid):
                 return False
+            cleared_asks = _cleared_disputed_asks(ev)
             ev["deferred_thread_turn_committed"] = True
             cur.execute(
                 """UPDATE dokimasia.mail
@@ -2441,7 +3383,7 @@ def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int
             from_addr=str(snap.get("from_addr") or ""),
             reply_to_domain=str(snap.get("reply_to_domain") or ""),
             cc_addrs=list(snap.get("cc_addrs") or ()),
-            asks_for=snap.get("asks_for") if isinstance(snap.get("asks_for"), dict) else None,
+            asks_for=_filter_deferred_asks(snap.get("asks_for"), cleared_asks),
             initiated_by=str(snap.get("initiated_by") or "external"),
             has_external_links=bool(snap.get("has_external_links")),
             has_attachments=bool(snap.get("has_attachments")),
@@ -2458,16 +3400,20 @@ def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int
 
 
 def _commit_deferred_learning(store, mailbox: str, uidvalidity: int, uid: int) -> bool:
-    """Idempotently commit deferred sender/domain/contact baselines after validated Investigator safe clear.
+    """Idempotently commit deferred sender/domain/contact baselines after validated safe clear and VT completion.
 
-    Never commits if already committed (replay-safe), if hard-flagged, or if a human already
-    recorded an adverse decision (review_spam/hold/block) for this message.
+    Never commits if already committed (replay-safe), if hard-flagged, if deferred VT is still pending
+    or recorded a late malicious hit, or if a human already recorded an adverse decision. Marks
+    `deferred_learning_committed` only after baseline updates succeed (crash-safe).
     """
     db = getattr(store, "db", None)
     if db is None or not mailbox or uidvalidity <= 0 or uid <= 0:
         return False
     try:
+        from . import virustotal as _vt
         tx_ctx = _pg_tx(db) if hasattr(db, "__enter__") else nullcontext()
+        snap = None
+        cleared_asks: set[str] = set()
         with tx_ctx, db.cursor() as cur:
             cur.execute(
                 """SELECT decision_evidence, message_id FROM dokimasia.mail
@@ -2487,21 +3433,28 @@ def _commit_deferred_learning(store, mailbox: str, uidvalidity: int, uid: int) -
             ev = json.loads(raw_ev) if isinstance(raw_ev, str) and raw_ev.strip().startswith("{") else (
                 dict(raw_ev) if isinstance(raw_ev, dict) else {}
             )
-            if not isinstance(ev, dict) or ev.get("hard") or ev.get("deferred_learning_committed"):
+            if (
+                not isinstance(ev, dict)
+                or ev.get("hard")
+                or ev.get("vt_late_malicious")
+                or ev.get("deferred_learning_vetoed")
+                or ev.get("vt_deferred_pending")
+                or ev.get("deferred_learning_committed")
+            ):
                 return False
-            snap = ev.get("deferred_learning")
-            if not isinstance(snap, dict):
+            if _vt.has_pending_deferred_vt(cur, mailbox, uidvalidity, uid):
                 return False
-            mid = str(snap.get("message_id") or row_mid or "")
+            cand_snap = ev.get("deferred_learning")
+            if not isinstance(cand_snap, dict):
+                return False
+            mid = str(cand_snap.get("message_id") or row_mid or "")
             if _has_adverse_human_decision(cur, mailbox, mid, uidvalidity, uid):
                 return False
-            ev["deferred_learning_committed"] = True
-            cur.execute(
-                """UPDATE dokimasia.mail
-                SET decision_evidence = %s
-                WHERE mailbox = %s AND uidvalidity = %s AND uid = %s""",
-                (json.dumps(ev, ensure_ascii=False, default=str), mailbox, int(uidvalidity), int(uid)),
-            )
+            cleared_asks = _cleared_disputed_asks(ev)
+            snap = dict(cand_snap)
+
+        if snap is None:
+            return False
 
         from_addr = str(snap.get("from_addr") or "").strip().lower()
         domain = str(snap.get("domain") or "").strip().lower()
@@ -2509,7 +3462,7 @@ def _commit_deferred_learning(store, mailbox: str, uidvalidity: int, uid: int) -
         auth_ok = bool(snap.get("auth_ok"))
         dmarc_pass = bool(snap.get("dmarc_pass"))
         established_contact = bool(snap.get("established_contact"))
-        asks_for = snap.get("asks_for") if isinstance(snap.get("asks_for"), dict) else {}
+        asks_for = _filter_deferred_asks(snap.get("asks_for"), cleared_asks) or {}
         intent = str(snap.get("intent") or "")
         infra_facts = {
             "from_domain": str(snap.get("from_domain") or ""),
@@ -2578,6 +3531,30 @@ def _commit_deferred_learning(store, mailbox: str, uidvalidity: int, uid: int) -
                     )
                 except Exception as exc:
                     log.warning("deferred contact_identity_graph update unavailable: %s", type(exc).__name__)
+
+        tx_ctx2 = _pg_tx(db) if hasattr(db, "__enter__") else nullcontext()
+        with tx_ctx2, db.cursor() as cur:
+            cur.execute(
+                """SELECT decision_evidence FROM dokimasia.mail
+                WHERE mailbox = %s AND uidvalidity = %s AND uid = %s
+                FOR UPDATE""",
+                (mailbox, int(uidvalidity), int(uid)),
+            )
+            mrow2 = cur.fetchone()
+            if mrow2 is not None:
+                raw_ev2 = mrow2.get("decision_evidence") if isinstance(mrow2, dict) else mrow2[0]
+                ev2 = json.loads(raw_ev2) if isinstance(raw_ev2, str) and raw_ev2.strip().startswith("{") else (
+                    dict(raw_ev2) if isinstance(raw_ev2, dict) else {}
+                )
+                if not ev2.get("hard") and not ev2.get("vt_late_malicious") and not ev2.get("deferred_learning_vetoed"):
+                    ev2["deferred_learning_committed"] = True
+                    ev2["deferred_learning_effect_key"] = f"dl:{int(uidvalidity)}:{int(uid)}"
+                    cur.execute(
+                        """UPDATE dokimasia.mail
+                        SET decision_evidence = %s
+                        WHERE mailbox = %s AND uidvalidity = %s AND uid = %s""",
+                        (json.dumps(ev2, ensure_ascii=False, default=str), mailbox, int(uidvalidity), int(uid)),
+                    )
         return True
     except Exception:
         try:
@@ -2620,7 +3597,15 @@ def _delayed_clear_blocked_reason(
         f"uid:{int(uidvalidity)}:{int(uid)}",
         (expected_mid or "").strip(),
     ) if s]
-    use_savepoint = not bool(getattr(db, "autocommit", True))
+    use_savepoint = False
+    if hasattr(db, "get_transaction_status"):
+        try:
+            from psycopg2.extensions import TRANSACTION_STATUS_INTRANS
+            use_savepoint = db.get_transaction_status() == TRANSACTION_STATUS_INTRANS
+        except Exception:
+            use_savepoint = False
+    else:
+        use_savepoint = not bool(getattr(db, "autocommit", True))
     try:
         with db.cursor() as cur:
             if use_savepoint:
@@ -2708,6 +3693,45 @@ def _delayed_clear_blocked_reason(
                             (mailbox, int(uidvalidity), int(uid), int(job_id)),
                         )
                         if _is_hit_row(cur.fetchone()):
+                            if use_savepoint:
+                                cur.execute("RELEASE SAVEPOINT mg_delayed_clear_chk")
+                            return "warning_superseded"
+
+                cur.execute("SELECT to_regclass('dokimasia.vt_late_escalation') IS NOT NULL AS ok")
+                if _first_col(cur.fetchone()) is True:
+                    cur.execute(
+                        """SELECT 1 FROM dokimasia.vt_late_escalation
+                        WHERE lower(mailbox) = lower(%s)
+                          AND uidvalidity = %s
+                          AND uid = %s
+                          AND status IN ('queued', 'applied', 'uncertain')
+                        LIMIT 1""",
+                        (mailbox, int(uidvalidity), int(uid)),
+                    )
+                    if _is_hit_row(cur.fetchone()):
+                        if use_savepoint:
+                            cur.execute("RELEASE SAVEPOINT mg_delayed_clear_chk")
+                        return "warning_superseded"
+
+                cur.execute("SELECT to_regclass('dokimasia.mail') IS NOT NULL AS ok")
+                if _first_col(cur.fetchone()) is True:
+                    cur.execute(
+                        """SELECT decision_evidence FROM dokimasia.mail
+                        WHERE lower(mailbox) = lower(%s)
+                          AND uidvalidity = %s
+                          AND uid = %s
+                        LIMIT 1""",
+                        (mailbox, int(uidvalidity), int(uid)),
+                    )
+                    ev_row = cur.fetchone()
+                    if ev_row is not None:
+                        raw_ev = ev_row.get("decision_evidence") if isinstance(ev_row, dict) else ev_row[0]
+                        ev_d = (
+                            json.loads(raw_ev)
+                            if isinstance(raw_ev, str) and raw_ev.strip().startswith("{")
+                            else (dict(raw_ev) if isinstance(raw_ev, dict) else {})
+                        )
+                        if ev_d.get("vt_late_malicious"):
                             if use_savepoint:
                                 cur.execute("RELEASE SAVEPOINT mg_delayed_clear_chk")
                             return "warning_superseded"
@@ -3045,6 +4069,14 @@ def _stamp_checked_after_stage2(
     )
     if delayed_block:
         return f"checked_{delayed_block}"
+    if db is not None and mailbox and uidvalidity > 0 and uid > 0:
+        from . import virustotal as _vt
+        try:
+            with _pg_tx(db), db.cursor() as vt_cur:
+                if _vt.has_pending_deferred_vt(vt_cur, mailbox, uidvalidity, uid):
+                    return "checked_vt_pending"
+        except Exception:
+            pass
     opts = actions.label_opts(cfg)
     if clear_owned_warning:
         supports_kw = getattr(box, "supports_custom_keywords", True) is not False
@@ -3119,26 +4151,29 @@ def apply_checked_for_clean_jobs(store, cfg, box, *, limit: int = 10, window_hou
                 log.warning("investigator checked sweep job #%s IMAP error (%s)", job_id, type(exc).__name__)
                 decision_trace.transition("investigation_effect", "checked_imap_error", level=0)
                 detail = f"checked_imap_error:{type(exc).__name__}"
-            try:
-                with _pg_tx(db), db.cursor() as cur:
-                    cur.execute(
-                        """UPDATE dokimasia.investigator_job
-                        SET payload = payload || jsonb_build_object('checked_marker', %s::text)
-                        WHERE job_id = %s""",
-                        (detail, job_id),
-                    )
-                    if detail == "checked":
-                        _update_mail_evidence(cur, mailbox, int(row["uidvalidity"]), int(row["uid"]), {
-                            "job_id": job_id, "outcome": "no_change", "target_level": 0, "checked": True,
-                        })
-            except Exception as exc:
-                log.warning("investigator checked sweep job #%s not recorded (%s)", job_id, type(exc).__name__)
-                run.finish("error")
+            if detail == "checked_vt_pending":
+                run.finish("blocked")
             else:
-                if detail.startswith("checked_imap_error"):
+                try:
+                    with _pg_tx(db), db.cursor() as cur:
+                        cur.execute(
+                            """UPDATE dokimasia.investigator_job
+                            SET payload = payload || jsonb_build_object('checked_marker', %s::text)
+                            WHERE job_id = %s""",
+                            (detail, job_id),
+                        )
+                        if detail == "checked":
+                            _update_mail_evidence(cur, mailbox, int(row["uidvalidity"]), int(row["uid"]), {
+                                "job_id": job_id, "outcome": "no_change", "target_level": 0, "checked": True,
+                            })
+                except Exception as exc:
+                    log.warning("investigator checked sweep job #%s not recorded (%s)", job_id, type(exc).__name__)
                     run.finish("error")
                 else:
-                    run.finish("applied" if detail == "checked" else "blocked")
+                    if detail.startswith("checked_imap_error"):
+                        run.finish("error")
+                    else:
+                        run.finish("applied" if detail == "checked" else "blocked")
         results.append({"job_id": job_id, "detail": detail})
     return results
 
@@ -3435,6 +4470,15 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
             patch["iban_trust_level"] = "verified"
         elif outcome == "iban_observed_clear":
             patch["iban_trust_level"] = "observed"
+        raw_cleared = payload.get("disputed_asks_cleared")
+        if isinstance(raw_cleared, (list, tuple)):
+            cleared_asks = [
+                str(k)
+                for k in raw_cleared
+                if isinstance(k, str) and k in investigator.INVESTIGATOR_ASK_KEYS
+            ]
+            if cleared_asks:
+                patch["disputed_asks_cleared"] = list(dict.fromkeys(cleared_asks))
         if checked_detail:
             patch["checked"] = checked_detail == "checked"
             patch["checked_detail"] = checked_detail
@@ -3464,14 +4508,19 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
     imap_labelled = False
     moved_ok = False
     level0_fail_closed = bool(phase1_level == 0 and target_level >= 1)
+    refetch_inbox_absent = bool(payload.get("refetch_inbox_absent"))
+    skip_impossible_inbox_imap = bool(outcome == "fallback_alert" and refetch_inbox_absent)
     should_mutate_imap = (
         cfg.actions.mode not in ("dark", "card_only")
         and not catchup_observe_only
+        and not skip_impossible_inbox_imap
         and box is not None
         and target_action in ("flag_only", "move_review")
         and (outcome == "upgrade" or hold_alert or level0_fail_closed)
     )
-    if cfg.actions.mode == "card_only" and (outcome == "upgrade" or hold_alert or level0_fail_closed):
+    if skip_impossible_inbox_imap:
+        imap_detail = "message_not_in_inbox"
+    elif cfg.actions.mode == "card_only" and (outcome == "upgrade" or hold_alert or level0_fail_closed):
         imap_detail = "card_only"
     elif catchup_observe_only and cfg.actions.mode != "dark" and (outcome == "upgrade" or hold_alert or level0_fail_closed):
         imap_detail = "catchup_observe_only"
@@ -3596,7 +4645,11 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
         reason = reason.removeprefix("labelled_")
     action_status = final_status
     if final_status == "applied" and not (imap_flagged or imap_labelled or moved_ok):
-        action_status = "skipped" if reason in ("no_imap_change", "outbox_queued") else "blocked"
+        action_status = (
+            "skipped"
+            if (reason in ("no_imap_change", "outbox_queued") or skip_impossible_inbox_imap)
+            else "blocked"
+        )
     telemetry.event(
         "mailbox_action", action_status, (time.monotonic_ns() - action_start) // 1_000_000,
         action_reason=reason, flagged=imap_flagged, labelled=imap_labelled, moved=moved_ok,
@@ -3608,11 +4661,17 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
     decision_trace.transition("investigation_effect", reason, level=target_level, action=effect)
 
     # Emit Decision Card alert when upgrading (unless already protected at level >= 2) or releasing a held alert.
-    already_protected_phase1 = (not hold_alert and phase1_level >= 2 and imap_detail == "message_not_in_inbox")
+    force_hr_alert = bool(outcome == "fallback_alert" and payload.get("refetch_force_high_risk_alert"))
+    already_protected_phase1 = (
+        not hold_alert
+        and phase1_level >= 2
+        and imap_detail == "message_not_in_inbox"
+        and not force_hr_alert
+    )
     emit_card = bool(
         final_status != "skipped"
         and not already_protected_phase1
-        and (outcome == "upgrade" or hold_alert or level0_fail_closed)
+        and (outcome == "upgrade" or hold_alert or level0_fail_closed or force_hr_alert)
     )
     stage2_action_id = None
     with _pg_tx(db), db.cursor() as cur:

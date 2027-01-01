@@ -197,7 +197,7 @@ def _render_mailbox_toml(
         f"model = {_toml_str(llm_model)}\n"
         'key_env = "OPENAI_API_KEY"\n'
         "timeout = 45\n"
-        "max_body_chars = 6000\n"
+        "# max_body_chars = 24000  # defaults: 24000 (Round 1), 48000 (Round 2 [investigator_llm])\n"
         "max_tokens = 2000\n\n"
         "[actions]\n"
         f"mode = {_toml_str(mode)}\n"
@@ -362,6 +362,7 @@ def initialize_workspace(
     env_path = root / ".env"
     config_dir = root / "config"
     mailboxes_dir = config_dir / "mailboxes"
+    custom_dir = config_dir / "custom"
     instance_path = config_dir / "instance.toml"
     mailbox_path = mailboxes_dir / "primary.toml"
 
@@ -374,8 +375,10 @@ def initialize_workspace(
     # and bind-mounted :ro into non-root UID 10001 containers regardless of host UID.
     config_dir.mkdir(parents=True, exist_ok=True)
     mailboxes_dir.mkdir(parents=True, exist_ok=True)
+    custom_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(config_dir, 0o755)
     os.chmod(mailboxes_dir, 0o755)
+    os.chmod(custom_dir, 0o755)
 
     generated_portal_password = ""
     portal_pw_hash = ""

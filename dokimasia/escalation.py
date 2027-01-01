@@ -42,7 +42,7 @@ from dataclasses import replace
 # broke the first time (commit ca6af66).
 from .baseline import DORMANT_DAYS, human_trusted, own_domain_status, raising_devs
 from .classify import CATEGORIES
-from .features import _words, bulk_reason
+from .features import _words, bulk_reason, bulk_suppression_authenticated
 from .signals import DEV_TEXTS
 from . import attachment_channel, bills, decision_trace as trace, policy
 
@@ -250,7 +250,8 @@ def _has_external_payment_link(links, sender_domain: str, link_history=None, *, 
         if not host:
             continue
         td = tenant_domain(host)
-        if td in SHORTENERS:
+        from .brand_domains import BUILTIN_REGISTRY as _BUILTIN_BRANDS
+        if td in SHORTENERS or _BUILTIN_BRANDS.is_shortener_domain(host):
             return True
         if own_td and td == own_td:
             continue
@@ -471,10 +472,11 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
 
     from urllib.parse import unquote as _url_unquote
     from . import fp_domains
+    from .brand_domains import BUILTIN_REGISTRY as _BUILTIN_BRANDS
     from .signals import unwrapped_destinations
 
     def _is_verified_esp_click_wrapper(norm_href: str, parsed_url, host_l: str, td_l: str) -> bool:
-        if td_l in SHORTENERS or parsed_url.params:
+        if td_l in SHORTENERS or _BUILTIN_BRANDS.is_shortener_domain(host_l) or parsed_url.params:
             return False
         if any(segment in {".", ".."} for segment in parsed_url.path.split("/")):
             return False
@@ -525,7 +527,7 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
         if parsed.scheme.lower() not in ("http", "https") or not host:
             return False
         td = tenant_domain(host)
-        if not td or td in SHORTENERS:
+        if not td or td in SHORTENERS or _BUILTIN_BRANDS.is_shortener_domain(host):
             return False
         if td != own_td and not _is_verified_esp_click_wrapper(norm_href, parsed, host, td):
             return False
@@ -649,7 +651,9 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
     )
     uncertain = low_conf_or_invalid or other_uncertain
     wants, _ = channel_signals(verdict=verdict, body=body, links=links, attachments=attachments)
-    routine = bool(signals.get('bulk')) or verdict.category in ('notification', 'newsletter', 'bill')
+    _sig_auth = signals.get('auth') if isinstance(signals.get('auth'), dict) else {}
+    _trusted_bulk = bool(signals.get('bulk') and bulk_suppression_authenticated(_sig_auth))
+    routine = _trusted_bulk or verdict.category in ('notification', 'newsletter', 'bill')
     changed = pay.get('changed')
     if changed or any(key != 'attachment_open' for key in severer):
         kind = 'D'
@@ -932,7 +936,7 @@ def should_escalate(*, msg, facts: dict, verdict, auth: dict, history_hits: int,
             # decides after the shared sanity gates.
 
     bulk = bulk_reason(msg)
-    if bulk:
+    if bulk and bulk_suppression_authenticated(auth):
         trace.check("escalation", "suppressed", "bulk_mail")
         return False, [f"bulkmail ({bulk})"]
     if getattr(verdict, "category", "") in ("newsletter", "notification"):

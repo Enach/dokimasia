@@ -30,25 +30,27 @@ Keep secrets (`.env`, `.env.portal`, `config/instance.toml`, `config/mailboxes/*
 | Two branches editing `compose.yaml` or overlays | **No** | Conflicting service definitions |
 | Two branches adding SQL migrations in `deploy/sql/` | **No (unless numbers coordinated)** | Sequential migration numbers collide |
 
-## Delivery Chain
+## Delivery Chain (4-Tier Cadence)
 
-1. **Build & test in a worktree:**
+1. **Tier 0 — Inner coding loop (`<15s`):** Run `ruff check`, targeted `python3 -m unittest tests/test_<module>.py` (or `python3 scripts/test_disposable_pg.py --no-pg`), and `python3 scripts/eval_precision_recall.py --baseline tests/fixtures/eval_baseline_manifest.json` when touching detection/triage.
+2. **Tier 1 — Feature / fix PR → `dev` (`~1–2m` CI):**
    ```bash
    ruff check dokimasia scripts tests
-   python3 -m unittest discover -s tests -t .
    python3 scripts/test_disposable_pg.py
    python3 scripts/oss_privacy_audit.py --strict-export
    python3 scripts/validate_detection_packs.py --json
-   python3 scripts/replay_gap_suite.py --benchmark
+   python3 scripts/eval_precision_recall.py --baseline tests/fixtures/eval_baseline_manifest.json
    ```
-   *(For scoring, baseline, or triage changes, also run `python3 scripts/replay_false_positives.py`.)*
-2. **Independent read-only review:** Run the read-only `code-review` audit against the **exact candidate commit SHA** before merging into `dev` and as a final batch audit on `dev -> main` before merging or releasing.
-3. **Merge (with explicit human approval):**
-   - **Feature / fix -> `dev`:** Pass CI (`changes` fast-paths pure docs PRs so heavy PG/Docker jobs skip safely) and `code-review`.
-   - **Batch promotion `dev -> main`:** Pass full multi-arch CI + Trivy and batch `code-review`, then merge via a **regular merge commit**.
-4. **Release (two-track model):**
-   - **CalVer releases (`vYYYY.M.N` or `vYYYY.M.N.P`):** Tag on `main` to publish multi-arch standard and attested images to GHCR and Docker Hub ([`docs/public-release-checklist.md`](public-release-checklist.md)).
-   - **Between releases (`:edge` / `:sha-<40hex>`):** Merges to `main` publish `:edge` without advancing `:latest`.
+   *(`test_disposable_pg.py` already runs all `tests/test_*.py` unit and PostgreSQL modules in parallel — do not run `unittest discover` beforehand. `dev` PR CI skips `--coverage`, `measure_processing.py`, and multi-arch Docker builds so feature merges stay fast, and skips duplicate post-merge `push` CI on `dev`.)*
+3. **Independent read-only review:** Run the read-only `code-review` audit against the **exact candidate commit SHA** before merging into `dev` (focused on the PR diff) and as a final cross-PR batch audit on `dev -> main` before merging or releasing.
+4. **Tier 2 — Batch promotion `dev -> main` (`~4.5m` CI):**
+   - Fold the CalVer version bump, `CHANGELOG.md`, and `docs/releases/vYYYY.M.N.md` onto `dev` before opening `dev -> main` (no separate `chore/release` PR required).
+   - `dev -> main` runs full `--coverage`, `measure_processing.py`, unified precision/recall manifest verification, multi-arch `docker-build` (`amd64` + `arm64`, splitting `verify_fresh_install.py` umasks `022`/`077` in parallel across architectures), `verify-bootstrap.sh`, Trivy zero-CVE scans, and full 3-language CodeQL.
+   - Merge via a **regular merge commit** after explicit human approval.
+5. **Tier 3 — Tag & Weekly Maintenance:**
+   - **CalVer releases (`vYYYY.M.N` or `vYYYY.M.N.P`):** Tag on `main`. `.github/workflows/release.yml` checks if verified `:sha-<SHA>` multi-arch digests already exist on GHCR and promotes them directly to `:YYYY.M.N`, `:latest`, and Docker Hub in ~30s without rebuilding (falling back to a full build only if `:sha-<SHA>` is absent; see [`docs/public-release-checklist.md`](public-release-checklist.md)).
+   - **Between releases (`:edge` / `:sha-<40hex>`):** Merges to `main` publish `:edge` and `:sha-<40hex>` without advancing `:latest`.
+   - **Weekly schedule (Monday 06:00 UTC):** Full uncached multi-arch rebuild, Trivy CVE rescan, full CodeQL, and full PG + coverage verification.
 
 ## Mandatory Release Sequence (Attested Operator Deployments)
 

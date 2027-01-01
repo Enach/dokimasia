@@ -24,6 +24,16 @@ comparison between successive waves. The separate 2,304-case test freezes
 the lowering outcomes, targets and primary reasons across level,
 confidence, authentication, request type, sent proof, history and payment URL.
 
+## Grounding sensitivity audit (`--sensitivity`)
+
+Run `python3 scripts/replay_false_positives.py --sensitivity` (optionally with
+`--output /tmp/sensitivity.json`) to verify deterministic grounding contracts
+across four offline ToolBelt outcome modes: `none`, `dns_only`, `aged_domain`,
+and `correspondence`. It confirms zero harmful misses, zero direct-vs-worker
+disagreements, audit pivots staying held in every mode, and soft lookalikes
+clearing strictly under `aged_domain` corroboration — printing aggregate counts
+only to stdout (`passed`, `modes`, `failures`).
+
 ## Dual-lens evaluation
 
 Every replay summary also reports a dual-lens view to verify both universal
@@ -47,8 +57,8 @@ safety and multi-mailbox adaptation:
 ## Shared mailbox provider checks
 
 Run `python3 tests/test_provider_replay.py --compare ../previous` from the newer
-tree. This additional 100-message synthetic comparison isolates the curated
-brand and personal vendor checks, then runs both together. It compares 26
+tree. This additional 109-message synthetic comparison isolates the curated
+brand and personal vendor checks, then runs both together. It compares 35
 benign, 45 harmful and 29 ambiguous messages, including first risky turns
 with and without history. Both trees use the same fixtures, fixed model
 answers and simulated thread history. The comparison fails on unexpected
@@ -71,6 +81,15 @@ change to a harmful or ambiguous case. The comparator rejects unexpected
 changes to verdicts, reasons, mailbox actions and evidence. The PostgreSQL
 integration tests separately exercise ownership, the alert, the requested
 action and actual writer operations against an offline mailbox.
+
+## Offline replay manifest comparator
+
+Run `python3 scripts/compare_replay_manifests.py /tmp/before.json /tmp/after.json`
+to compare two local JSON or CSV replay manifests keyed by `(suite, case_id)`.
+It fails nonzero on swapped move/flag outcomes (even when aggregate totals match),
+lost warnings, missing or duplicate case IDs, changed or dropped input fingerprints,
+relabeled classes, deferred clearances, or unverified moves — without reading or
+emitting raw mail, addresses, or domains.
 
 ## Extending the corpus
 

@@ -549,22 +549,113 @@ class CtFirstSeenTests(unittest.TestCase):
         self.assertEqual(r_empty["ct_status"], "not_found")
         self.assertFalse(r_empty["ct_young"])
 
-    def test_oversized_truncated_json_extracts_earliest_not_before_safely(self):
+    def test_oversized_and_short_truncated_json_fail_closed_without_false_youth(self):
         now = datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc)
-        entry_old = json.dumps({"id": 1, "not_before": "2021-03-10T00:00:00", "common_name": "example.org"})
-        entry_pad = json.dumps({"id": 2, "not_before": "2026-11-01T00:00:00", "common_name": "a" * 200})
-        # Construct a > MAX_BYTES payload that ends mid-object when sliced at MAX_BYTES
-        chunks = ["[", entry_old]
+        # crt.sh returns newest-first: truncated > MAX_BYTES omits older certs and must NEVER
+        # synthesize ct_young=True or unearned maturity.
+        entry_recent = json.dumps({"id": 2, "not_before": "2026-11-24T00:00:00", "common_name": "a" * 200})
+        chunks = ["[", entry_recent]
         while sum(len(c) for c in chunks) <= pi.MAX_BYTES + 2048:
-            chunks.append("," + entry_pad)
-        oversized = "".join(chunks).encode("utf-8")  # intentionally unclosed / > MAX_BYTES
+            chunks.append("," + entry_recent)
+        oversized = "".join(chunks).encode("utf-8")
         self.assertGreater(len(oversized), pi.MAX_BYTES)
 
         res = pi.fetch_ct_first_seen("example.org", transport=lambda u, t: (200, oversized), now=now)
-        self.assertEqual(res["ct_status"], "ok")
-        self.assertEqual(res["ct_first_seen"], "2021-03-10T00:00:00+00:00")
-        self.assertGreater(res["ct_age_days"], 1000)
+        self.assertEqual(res["ct_status"], "unavailable")
+        self.assertEqual(res.get("reason"), "truncated")
+        self.assertIsNone(res["ct_first_seen"])
+        self.assertIsNone(res["ct_age_days"])
         self.assertFalse(res["ct_young"])
+
+        # Short malformed JSON array read must also classify as truncated / unavailable.
+        short_cut = b'[{"id": 1, "not_before": "2026-11-24T00:00:00"}, {"id": 2, "not_be'
+        res_short = pi.fetch_ct_first_seen("example.org", transport=lambda u, t: (200, short_cut), now=now)
+        self.assertEqual(res_short["ct_status"], "unavailable")
+        self.assertEqual(res_short.get("reason"), "truncated")
+        self.assertIsNone(res_short["ct_first_seen"])
+        self.assertIsNone(res_short["ct_age_days"])
+        self.assertFalse(res_short["ct_young"])
+
+    def test_ct_deduplicate_url_boundary_ages_and_single_5xx_retry(self):
+        now = datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc)
+        seen_urls = []
+        seen_timeouts = []
+        sleeps = []
+
+        # 1. Verify deduplicate=Y query parameter and exact 29/30/364/365-day boundaries.
+        for days, exp_young in ((29, True), (30, False), (364, False), (365, False)):
+            ts = (now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            body = json.dumps([{"not_before": ts}]).encode()
+            seen_urls.clear()
+            res = pi.fetch_ct_first_seen(
+                "example.org",
+                transport=lambda u, t, b=body: (seen_urls.append(u) or (200, b)),
+                now=now,
+            )
+            self.assertEqual(len(seen_urls), 1)
+            self.assertIn("deduplicate=Y", seen_urls[0])
+            self.assertEqual(res["ct_status"], "ok")
+            self.assertEqual(res["ct_age_days"], days)
+            self.assertEqual(res["ct_young"], exp_young)
+
+        # 2. Transient 502/503/504 retries at most once within the single total deadline.
+        for code in (502, 503, 504):
+            attempts = {"n": 0}
+            seen_timeouts.clear()
+            sleeps.clear()
+
+            def flaky(url, timeout, c=code):
+                attempts["n"] += 1
+                seen_timeouts.append(timeout)
+                if attempts["n"] == 1:
+                    return c, b""
+                return 200, json.dumps([{"not_before": "2024-01-01T00:00:00Z"}]).encode()
+
+            res_ok = pi.fetch_ct_first_seen(
+                "example.org",
+                timeout=5.0,
+                transport=flaky,
+                now=now,
+                _sleep=sleeps.append,
+            )
+            self.assertEqual(attempts["n"], 2)
+            self.assertEqual(len(sleeps), 1)
+            self.assertLessEqual(max(seen_timeouts), 5.05)
+            self.assertEqual(res_ok["ct_status"], "ok")
+            self.assertGreaterEqual(res_ok["ct_age_days"], 365)
+
+        # 3. Persistent 502 stops after 2 total attempts (1 retry) and degrades to http_5xx.
+        attempts_fail = {"n": 0}
+        sleeps.clear()
+
+        def always_502(url, timeout):
+            attempts_fail["n"] += 1
+            return 502, b""
+
+        res_502 = pi.fetch_ct_first_seen(
+            "example.org",
+            timeout=5.0,
+            transport=always_502,
+            now=now,
+            _sleep=sleeps.append,
+        )
+        self.assertEqual(attempts_fail["n"], 2)
+        self.assertEqual(len(sleeps), 1)
+        self.assertEqual(res_502["ct_status"], "unavailable")
+        self.assertEqual(res_502.get("reason"), "http_5xx")
+
+        # 4. Non-retryable 500 or 429 does NOT retry.
+        for code, exp_reason in ((500, "http_5xx"), (429, "http_429")):
+            calls = {"n": 0}
+            res_nr = pi.fetch_ct_first_seen(
+                "example.org",
+                transport=lambda u, t, c=code: (calls.__setitem__("n", calls["n"] + 1) or (c, b"")),
+                now=now,
+                _sleep=sleeps.append,
+            )
+            self.assertEqual(calls["n"], 1)
+            self.assertEqual(res_nr["ct_status"], "unavailable")
+            self.assertEqual(res_nr.get("reason"), exp_reason)
 
     def test_redirect_refusal_and_network_exception_fail_open(self):
         redir = pi._NoRedirect()
@@ -812,6 +903,54 @@ class LookupDomainBundleTests(unittest.TestCase):
         self.assertTrue(res2["cached"])
         self.assertFalse(res2["dns"]["has_bimi"])
         self.assertFalse(res2["dns"]["bimi_has_vmc"])
+
+    def test_truncated_ct_cold_and_warm_pg_cache_parity(self):
+        now = datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc)
+        store = _FakePgStore()
+        entry_recent = json.dumps({"id": 1, "not_before": "2026-11-24T00:00:00", "common_name": "x" * 200})
+        chunks = ["[", entry_recent]
+        while sum(len(c) for c in chunks) <= pi.MAX_BYTES + 2048:
+            chunks.append("," + entry_recent)
+        oversized = "".join(chunks).encode("utf-8")
+
+        def dns_q(name: str, qtype: str, timeout: float):
+            if qtype == "MX":
+                return ["10 mx.mature-example.de."]
+            if name.startswith("_dmarc."):
+                return ["v=DMARC1; p=reject"]
+            if name.startswith("default._bimi."):
+                return []
+            return ["v=spf1 -all"]
+
+        cold = pi.lookup_domain_bundle(
+            store,
+            "mature-example.de",
+            dns_query=dns_q,
+            ct_transport=lambda u, t: (200, oversized),
+            now=now,
+        )
+        self.assertFalse(cold["cached"])
+        self.assertEqual(cold["ct"]["ct_status"], "unavailable")
+        self.assertIsNone(cold["ct"]["ct_first_seen"])
+        self.assertIsNone(cold["ct"]["ct_age_days"])
+        self.assertFalse(cold["ct"]["ct_young"])
+        self.assertFalse(cold["young_domain"])
+
+        # Warm PG cache hit (within TRANSIENT_CT_RETRY_MINUTES) must preserve identical semantics:
+        # ct_status='unavailable', ct_young=False, ct_age_days=None (neither false youth nor maturity).
+        warm = pi.lookup_domain_bundle(
+            store,
+            "mature-example.de",
+            dns_query=dns_q,
+            ct_transport=lambda u, t: self.fail("warm cache should serve transient unavailable within retry TTL"),
+            now=now + timedelta(minutes=2),
+        )
+        self.assertTrue(warm["cached"])
+        self.assertEqual(warm["ct"]["ct_status"], "unavailable")
+        self.assertIsNone(warm["ct"]["ct_first_seen"])
+        self.assertIsNone(warm["ct"]["ct_age_days"])
+        self.assertFalse(warm["ct"]["ct_young"])
+        self.assertFalse(warm["young_domain"])
 
 
 if __name__ == "__main__":

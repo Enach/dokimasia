@@ -58,6 +58,11 @@ class FrenchDetectionTests(unittest.TestCase):
         self.assertNotIn("01 23 45 67 89", str(callback))
         self.assertFalse(features.extract_callback_signals(body + " https://example.test/")["matched"])
         self.assertTrue(features.is_security_or_financial_alert("Alerte de sécurité", ""))
+        registry = brand_domains.load_brand_registry(("fr",))
+        self.assertTrue(features.is_security_or_financial_alert(
+            "Votre paiement", "", from_domain="info.ameli.fr", brand_domains=registry))
+        self.assertFalse(features.is_security_or_financial_alert(
+            "Votre paiement", "", from_domain="unrelated.example", brand_domains=registry))
         self.assertEqual(features.subject_key("TR: Rép: Votre facture"), "votre facture")
         self.assertTrue(features.has_reply_prefix("Réf: Votre facture"))
         self.assertFalse(features.has_reply_prefix("TR: Votre facture"))
@@ -117,13 +122,14 @@ class FrenchDetectionTests(unittest.TestCase):
 
     def test_french_senders_follow_shared_lookalike_rules(self):
         brands = brand_domains.load_brand_packs(("global", "fr", "nl"))
-        for domain in ("enac.fr", "engine.com", "party.com"):
+        # Standard-tier utilities share the same exact-SLD review path as other packs.
+        for domain in ("enac.fr", "engine.com", "party.com", "edf.org"):
             with self.subTest(domain=domain):
                 plain = signals.rule_signals(self._mail(domain), brand_domains=brands)
                 self.assertFalse(plain["hard"], plain["hard_hits"])
                 self.assertEqual(plain["floor"], "review")
                 self.assertIn("lookalike_domain_soft", plain["signal_codes"])
-        for domain, display in (("enac.fr", "FNAC"), ("edf.org", "Newsletter"),
+        for domain, display in (("enac.fr", "FNAC"), ("edf.org", "EDF"),
                                 ("caf.com", "Newsletter"), ("abnamr0.nl", "Newsletter")):
             with self.subTest(domain=domain, display=display):
                 hit = signals.rule_signals(self._mail(domain, display), brand_domains=brands)
@@ -198,6 +204,23 @@ class FrenchDetectionTests(unittest.TestCase):
                 self.assertIn("freemail_reply_to", sig["signal_codes"])
                 self.assertEqual(bool(sig.get("independent_reply_redirect")), independent)
 
+    def test_french_registry_resolves_aliases_only_in_the_active_pack(self):
+        french = brand_domains.load_brand_registry(("fr",))
+        other = brand_domains.load_brand_registry(("global", "nl", "de"))
+        for alias, name, domain in (("Assurance Maladie", "Ameli", "ameli.fr"),
+                                    ("Colissimo", "La Poste", "laposte.fr"),
+                                    ("impots.gouv.fr", "DGFiP", "impots.gouv.fr")):
+            with self.subTest(alias=alias):
+                self.assertEqual(french.claimed(alias), (name,))
+                self.assertEqual(french.owners(domain, exclusive=True), {name.casefold()})
+                self.assertFalse(other.claimed(alias))
+                self.assertFalse(other.owners(domain, exclusive=True))
+                spoof = signals.rule_signals(self._mail("orange.fr", alias), brand_domains=french)
+                self.assertIn("brand_mismatch", spoof["signal_codes"])
+        for text in ("caf.fr", "caf paiement", "caf sécurité"):
+            self.assertIn("CAF", french.claimed(text))
+        self.assertNotIn("CAF", french.claimed("Caf. Dupont"))
+
     def test_same_verified_french_brand_aliases_do_not_break_sister_link(self):
         brands = brand_domains.load_brand_packs(("global", "fr"))
         self.assertEqual(signals.brand_owners("assurance-maladie.fr", brands), {"ameli"})
@@ -207,7 +230,7 @@ class FrenchDetectionTests(unittest.TestCase):
         bad = signals.rule_signals(self._mail("app.assurance-maladie.fr", "Assurance Maladie", href="https://fake.example/"), brand_domains=brands)
         self.assertIn("link_text_mismatch", bad["signal_codes"])
         self.assertTrue(bad["hard"])
-        brands["Assurance Maladie"] += ("unrelated.example",)
+        brands["Assurance Maladie"] = (*brands["Ameli"], "unrelated.example")
         self.assertEqual(signals.brand_owners("ameli.fr", brands), {"ameli", "assurance maladie"})
 
     def test_authenticated_contact_pivot_to_french_qr_lookalike(self):

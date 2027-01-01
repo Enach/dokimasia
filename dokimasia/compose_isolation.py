@@ -150,6 +150,21 @@ def render_isolated_compose(config_dir: Path) -> tuple[str, list[dict[str, str]]
         "",
     ])
 
+    pack_mounts = service_env.custom_pack_mounts(config_dir)
+    admin_extra = [
+        (hp, cp) for hp, cp in pack_mounts.get("admin", [])
+        if not cp.startswith("/config/custom/")
+    ]
+    if admin_extra:
+        lines.extend([
+            "  admin:",
+            "    volumes:",
+        ])
+        for hp, cp in admin_extra:
+            rel_p = hp.relative_to(config_dir.resolve()).as_posix()
+            lines.append(f"      - ${{DOKIMASIA_CONFIG_DIR:-./config}}/{rel_p}:{cp}:ro")
+        lines.append("")
+
     for label in active_labels:
         entry = inst.mailboxes[label]
         mb_file = service_env.mailbox_path(config_dir, label, entry.config)
@@ -160,6 +175,10 @@ def render_isolated_compose(config_dir: Path) -> tuple[str, list[dict[str, str]]
         env_key = service_env.mailbox_db_env_key(label)
         vol_name = f"dokimasia_state_{slug}"
         svc_name = f"dokimasia-{label}"
+        mb_pack_lines = [
+            f"      - ${{DOKIMASIA_CONFIG_DIR:-./config}}/{hp.relative_to(config_dir.resolve()).as_posix()}:{cp}:ro"
+            for hp, cp in pack_mounts.get(svc_name, [])
+        ]
         mailbox_meta.append({
             "label": label,
             "service": svc_name,
@@ -205,6 +224,7 @@ def render_isolated_compose(config_dir: Path) -> tuple[str, list[dict[str, str]]
             "    volumes:",
             "      - ${DOKIMASIA_CONFIG_DIR:-./config}/instance.toml:/config/instance.toml:ro",
             f"      - ${{DOKIMASIA_CONFIG_DIR:-./config}}/{rel_mb}:{container_mb}:ro",
+            *mb_pack_lines,
             f"      - {vol_name}:/state",
             "      - attachment-channel:/run/dokimasia-extractor:ro",
             "    depends_on:",
@@ -247,6 +267,37 @@ def render_isolated_compose(config_dir: Path) -> tuple[str, list[dict[str, str]]
         lines.append(f"  {item['volume']}:")
     lines.append("")
     return "\n".join(lines), mailbox_meta
+
+
+def render_custom_packs_overlay(config_dir: Path) -> str:
+    """Render read-only Compose volume mounts for legacy custom pack files outside `config/custom/`."""
+    pack_mounts = service_env.custom_pack_mounts(config_dir)
+    cfg_root = config_dir.resolve()
+    shared_extra = [
+        (hp, cp) for hp, cp in pack_mounts.get("dokimasia", [])
+        if not cp.startswith("/config/custom/")
+    ]
+    admin_extra = [
+        (hp, cp) for hp, cp in pack_mounts.get("admin", [])
+        if not cp.startswith("/config/custom/")
+    ]
+    lines = [
+        "# Generated custom pack read-only mount overlay for legacy paths outside config/custom/.",
+        "services:",
+    ]
+    if shared_extra:
+        lines.extend(["  dokimasia:", "    volumes:"])
+        for hp, cp in shared_extra:
+            rel_p = hp.relative_to(cfg_root).as_posix()
+            lines.append(f"      - ${{DOKIMASIA_CONFIG_DIR:-./config}}/{rel_p}:{cp}:ro")
+    if admin_extra:
+        lines.extend(["  admin:", "    volumes:"])
+        for hp, cp in admin_extra:
+            rel_p = hp.relative_to(cfg_root).as_posix()
+            lines.append(f"      - ${{DOKIMASIA_CONFIG_DIR:-./config}}/{rel_p}:{cp}:ro")
+    if not shared_extra and not admin_extra:
+        return "# No legacy custom pack mounts outside config/custom/ required.\nservices: {}\n"
+    return "\n".join(lines) + "\n"
 
 
 def generate_isolated_overlay(

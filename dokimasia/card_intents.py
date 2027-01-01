@@ -993,7 +993,7 @@ def _deep_investigate(
     if not _is_pg(conn) or store is None or enqueue_investigator is None:
         return _skip(conn, row, "investigator_unavailable")
     from hashlib import sha256
-    from . import actions, features, investigation_evidence as evidence
+    from . import actions, features, investigation_evidence as evidence, round_handoff
     from .classify import PAYMENT_KINDS, Verdict
     from .policy import Decision
 
@@ -1061,10 +1061,13 @@ def _deep_investigate(
     }
     auth = {}
     links = []
+    link_summary = None
     attachments = []
+    has_attachments: bool | None = None
     refs = ()
     subj_key = features.subject_key(facts["subject"])
     digest = None
+    fetched_msg = None
     if not source_forbidden:
         selected_non_inbox = norm_source.upper() != "INBOX" and box is not None
         try:
@@ -1074,6 +1077,7 @@ def _deep_investigate(
                     box.select(source, readonly=True)
                     raw = box.fetch_raw(found[0])
                     msg = features.parse_message(raw)
+                    fetched_msg = msg
                     brand_names = getattr(getattr(cfg, "brands", None), "names", ()) if cfg else ()
                     parsed_facts = features.sender_facts(msg, brand_names)
                     parsed_facts["subject"] = str(msg.get("Subject", "") or facts["subject"])
@@ -1082,8 +1086,17 @@ def _deep_investigate(
                     link_limit = evidence.effective_link_limit(
                         getattr(getattr(cfg, "limits", None), "max_links", None)
                     )
-                    links = features.extract_links(msg, link_limit, include_plain=True)
+                    scan_limit = max(link_limit, features.LINK_SCAN_LIMIT)
+                    links = features.extract_links(msg, scan_limit, include_plain=True)
+                    ordered_summary_links = features.extract_ordered_content_links(msg, max(scan_limit, 100))
+                    brand_reg = getattr(getattr(cfg, "brands", None), "registry", None)
+                    link_summary = features.summarize_link_roles(
+                        ordered_summary_links or links,
+                        from_domain=facts.get("from_domain") or "",
+                        ownership_sets=brand_reg,
+                    )
                     attachments = features.attachments_summary(msg)
+                    has_attachments = features.has_any_attachment(msg)
                     refs = features.thread_refs(msg)
                     subj_key = features.subject_key(facts["subject"])
                     if (len(found) == 1 and mid and str(msg.get("Message-ID") or "").strip() == mid
@@ -1183,6 +1196,31 @@ def _deep_investigate(
     }
     if sig["upgrade_evidence_bound"] and "freemail_reply_to" in sig["signal_codes"]:
         sig["independent_reply_redirect"] = features.independent_reply_redirect(msg)
+    fresh_pre = round_handoff.capture_pre_model_snapshot(
+        facts=facts,
+        signals=sig,
+        msg=fetched_msg,
+    )
+    stored_pre = ev.get("pre_model") if isinstance(ev.get("pre_model"), dict) else None
+    if stored_pre is not None:
+        pre_model = {
+            **fresh_pre,
+            "signal_codes": round_handoff.filter_deterministic_signal_codes(stored_pre.get("signal_codes") or ()),
+            "hits": round_handoff.filter_deterministic_hits(stored_pre.get("hits") or ()),
+            "verified_apple_relay": stored_pre.get("verified_apple_relay") is True,
+        }
+        if isinstance(stored_pre.get("thread_pivot"), dict):
+            pre_model["thread_pivot"] = round_handoff.sanitize_pre_model_thread_pivot(stored_pre["thread_pivot"])
+        if isinstance(stored_pre.get("rspamd"), dict):
+            pre_model["rspamd"] = round_handoff.compact_rspamd(
+                stored_pre["rspamd"], caught=bool(sig.get("rspamd_caught"))
+            )
+        if isinstance(stored_pre.get("sender_domain_posture"), dict):
+            stored_posture = round_handoff.compact_sender_domain_posture(stored_pre["sender_domain_posture"])
+            if stored_posture is not None:
+                pre_model["sender_domain_posture"] = stored_posture
+    else:
+        pre_model = fresh_pre
     import inspect as _inspect
     extra_kw: dict = {}
     try:
@@ -1204,6 +1242,9 @@ def _deep_investigate(
                 getattr(getattr(cfg, "limits", None), "max_links", None)
             ),
             "mailbox_profile": getattr(cfg, "mailbox_profile", None),
+            "pre_model": pre_model,
+            "link_summary": link_summary if isinstance(link_summary, dict) and link_summary.get("total") else None,
+            "has_attachments": has_attachments,
         }
         extra_kw = {key: value for key, value in options.items() if has_varkw or key in params}
     except (TypeError, ValueError):

@@ -19,8 +19,12 @@ CREATE TABLE IF NOT EXISTS vt_cache (
  mailbox TEXT NOT NULL, host TEXT NOT NULL, result TEXT NOT NULL,
  expires_at DOUBLE PRECISION NOT NULL, PRIMARY KEY(mailbox,host));
 CREATE TABLE IF NOT EXISTS vt_quota_state (
- id INTEGER PRIMARY KEY, disabled_until DOUBLE PRECISION NOT NULL, reason TEXT NOT NULL);
+ id INTEGER PRIMARY KEY, disabled_until DOUBLE PRECISION NOT NULL, reason TEXT NOT NULL,
+ last_paced_at DOUBLE PRECISION NOT NULL DEFAULT 0);
 INSERT INTO vt_quota_state(id,disabled_until,reason) VALUES(1,0,'') ON CONFLICT(id) DO NOTHING;
+CREATE TABLE IF NOT EXISTS vt_delivery_budget (
+ mailbox TEXT NOT NULL, uidvalidity BIGINT NOT NULL, uid BIGINT NOT NULL,
+ live_requests INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(mailbox,uidvalidity,uid));
 CREATE TABLE IF NOT EXISTS vt_counts (bucket TEXT PRIMARY KEY, n INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS vt_requests (token TEXT PRIMARY KEY, requested_at DOUBLE PRECISION NOT NULL);
 CREATE INDEX IF NOT EXISTS vt_request_time ON vt_requests(requested_at);
@@ -241,7 +245,30 @@ class ScopedLedger:
             self._write('ROLLBACK')
             raise
 
-    def vt_reserve(self, *, now):
+    def vt_quota_disabled_until(self):
+        rows = self._rows('SELECT disabled_until FROM vt_quota_state WHERE id=1')
+        return float(rows[0]['disabled_until']) if rows else 0.0
+
+    def _has_vt_delivery_budget_locked(self):
+        if hasattr(self, 'dsn'):
+            rows = self._rows(
+                "SELECT (to_regclass('dokimasia.vt_delivery_budget') IS NOT NULL "
+                "OR to_regclass('vt_delivery_budget') IS NOT NULL) AS ok"
+            )
+            return bool(rows and rows[0]['ok'])
+        rows = self._rows("SELECT name FROM sqlite_master WHERE type='table' AND name='vt_delivery_budget'")
+        return bool(rows)
+
+    def vt_reserve(
+        self,
+        *,
+        now,
+        background=False,
+        delivery_key=None,
+        max_delivery_live=10,
+        paced_min_interval_s=16.0,
+        paced_minute_reserve=1,
+    ):
         from datetime import datetime, timezone, timedelta
         dt = datetime.fromtimestamp(now, timezone.utc)
         day_end = dt.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
@@ -249,10 +276,23 @@ class ScopedLedger:
         windows = [(f'minute:{int(now // 60)}', 4, (int(now // 60)+1)*60),
                    (f'day:{dt:%Y-%m-%d}', 500, day_end.timestamp()),
                    (f'month:{dt:%Y-%m}', 15500, month_end.timestamp())]
+        norm_dk = None
+        if isinstance(delivery_key, (tuple, list)) and len(delivery_key) == 3:
+            dk_mb = str(delivery_key[0] or '').strip().lower()
+            try:
+                dk_uv = int(delivery_key[1])
+                dk_uid = int(delivery_key[2])
+            except (TypeError, ValueError):
+                dk_mb = ''
+                dk_uv = -1
+                dk_uid = -1
+            if dk_mb and dk_uv >= 0 and dk_uid >= 0:
+                norm_dk = (dk_mb, dk_uv, dk_uid)
         self._vt_lock()
         try:
             status = 'disabled'
-            if self._rows('SELECT disabled_until FROM vt_quota_state WHERE id=1')[0]['disabled_until'] <= now:
+            qrow = self._rows('SELECT * FROM vt_quota_state WHERE id=1')[0]
+            if float(qrow['disabled_until']) <= now:
                 status = 'ok'
                 # Check the longest window first; no counters are ever reset/deleted.
                 for bucket, limit, end in reversed(windows[1:]):
@@ -265,12 +305,39 @@ class ScopedLedger:
                 if status == 'ok' and recent['n'] >= 4:
                     status = 'quota'
                     self._vt_disable_locked(float(recent['first']) + 60, 'minute_limit', now, notify=False)
+                if status == 'ok' and background:
+                    bg_minute_cap = max(1, 4 - max(0, int(paced_minute_reserve)))
+                    if recent['n'] >= bg_minute_cap:
+                        status = 'reserved'
+                    else:
+                        last_paced = float(qrow.get('last_paced_at') or 0.0) if hasattr(qrow, 'get') else float(qrow['last_paced_at']) if 'last_paced_at' in qrow.keys() else 0.0
+                        if last_paced > 0.0 and (now - last_paced) < float(paced_min_interval_s):
+                            status = 'paced'
+                has_budget_tbl = False
+                if status == 'ok' and norm_dk is not None:
+                    has_budget_tbl = self._has_vt_delivery_budget_locked()
+                    if has_budget_tbl:
+                        brows = self._rows(
+                            'SELECT live_requests FROM vt_delivery_budget WHERE mailbox=? AND uidvalidity=? AND uid=?',
+                            norm_dk,
+                        )
+                        used = int(brows[0]['live_requests']) if brows else 0
+                        if used >= max(1, int(max_delivery_live)):
+                            status = 'delivery_cap'
                 if status == 'ok':
                     import uuid
                     self._write('DELETE FROM vt_requests WHERE requested_at<?', (now - 7200,))
                     self._write('INSERT INTO vt_requests(token,requested_at) VALUES(?,?)', (uuid.uuid4().hex, now))
                     for bucket, _, _ in windows:
                         self._write('INSERT INTO vt_counts(bucket,n) VALUES(?,1) ON CONFLICT(bucket) DO UPDATE SET n=vt_counts.n+1', (bucket,))
+                    if background and ('last_paced_at' in qrow.keys()):
+                        self._write('UPDATE vt_quota_state SET last_paced_at=? WHERE id=1', (float(now),))
+                    if norm_dk is not None and has_budget_tbl:
+                        self._write(
+                            'INSERT INTO vt_delivery_budget(mailbox,uidvalidity,uid,live_requests) VALUES(?,?,?,1) '
+                            'ON CONFLICT(mailbox,uidvalidity,uid) DO UPDATE SET live_requests=vt_delivery_budget.live_requests+1',
+                            norm_dk,
+                        )
             self._write('COMMIT')
             return status
         except BaseException:
@@ -374,6 +441,45 @@ class ScopedLedger:
 
     def payment_anchors(self, from_addr):
         return self._rows('SELECT * FROM payment_anchors WHERE mailbox=? AND lower(from_addr)=lower(?)',(self._scope(),from_addr))
+
+    def domain_payment_anchors(self, from_addr, registrable_domain):
+        """Return mailbox-scoped payment_anchors for sibling addresses at the same non-shared domain.
+
+        Excludes the exact `from_addr` and strictly verifies `tenant_registrable_domain` in Python
+        so subdomains, case differences, and multi-tenant private suffixes stay safely isolated.
+        """
+        from . import baseline as _baseline, features as _features
+
+        sender = str(from_addr or '').strip().lower()
+        raw_dom = str(registrable_domain or '').strip().lower().rstrip('.')
+        if not raw_dom:
+            return []
+        target_reg = _features.tenant_registrable_domain(raw_dom)
+        if (
+            not target_reg
+            or '.' not in target_reg
+            or _baseline.is_shared_sender_domain(raw_dom)
+            or _features.is_shared_mailbox_domain(raw_dom)
+            or _baseline.is_shared_sender_domain(target_reg)
+            or _features.is_shared_mailbox_domain(target_reg)
+        ):
+            return []
+        scope = self._scope()
+        rows = self._rows(
+            "SELECT * FROM payment_anchors WHERE mailbox=? AND lower(from_addr) != lower(?) "
+            "AND (lower(from_addr) LIKE ? OR lower(from_addr) LIKE ?)",
+            (scope, sender, f'%@{target_reg}', f'%@%.{target_reg}'),
+        )
+        out = []
+        for row in rows:
+            cand = str((row.get('from_addr') if isinstance(row, dict) else '') or '').strip().lower()
+            if not cand or cand == sender or '@' not in cand:
+                continue
+            cand_dom = cand.rsplit('@', 1)[-1].strip().rstrip('.')
+            if _features.tenant_registrable_domain(cand_dom) != target_reg:
+                continue
+            out.append(row)
+        return out
 
     def record_observed_first_iban_anchor(self, from_addr, iban, *, source_message_id, verified_by='observed:investigator_context'):
         """Atomically record a first-time IBAN baseline ONLY when this sender has zero existing anchors.

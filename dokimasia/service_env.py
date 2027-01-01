@@ -21,7 +21,13 @@ from .instance import (
 
 COMPOSE_SCHEMA_TARGET = 2
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-DEFAULT_MAILBOX_KEYS = {"OLLAMA_API_KEY", "DEEPINFRA_API_KEY", "OPENAI_API_KEY", "DOKIMASIA_IMAP_PW_PRIMARY"}
+DEFAULT_MAILBOX_KEYS = {
+    "OLLAMA_API_KEY",
+    "DEEPINFRA_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "DOKIMASIA_IMAP_PW_PRIMARY",
+}
 _OWNER = {"PGPASSWORD", "POSTGRES_PASSWORD", "DOKIMASIA_DSN", "DOKIMASIA_PG_DSN"}
 _CARDS_DB = {"DOKIMASIA_CARDS_PGPASSWORD", "DOKIMASIA_CARDS_DSN"}
 _WORKER_DB = {"DOKIMASIA_WORKER_PGPASSWORD", "DOKIMASIA_WORKER_DSN"}
@@ -368,6 +374,158 @@ def mailbox_path(config: Path, label: str, configured: str) -> Path:
             if (base / name).is_file():
                 return base / name
     raise FileNotFoundError("missing mailbox TOML")
+
+
+_RESERVED_CONFIG_FILES = frozenset({"instance.toml", "deployed.json"})
+
+
+def resolve_custom_pack_file(config: Path, raw: str) -> tuple[Path, str]:
+    """Validate and resolve a custom pack file path under `config` for read-only mounting.
+
+    Accepts portable container `/config/...` paths or relative paths under `config`
+    (e.g. `custom/brands-custom.toml`). Rejects non-`/config/` absolute host paths,
+    Compose/YAML delimiter or control characters (`:`, `$`, CR/LF, NUL), symlinks,
+    traversal, internal dot-files, `mailboxes/`, reserved instance files, directories,
+    and missing files so Docker never creates a directory for a missing bind mount.
+    """
+    text = str(raw or "").strip()
+    if not text or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        raise ValueError("custom pack path must be a non-empty string without control characters")
+    if ":" in text or "$" in text:
+        raise ValueError(
+            f"custom pack path contains forbidden Compose/YAML delimiter character (':' or '$'): {raw!r}"
+        )
+    cfg_root = config.resolve()
+    p = Path(os.path.expanduser(text))
+    if p.is_absolute():
+        container_root = Path("/config")
+        if p.is_relative_to(container_root):
+            rel = p.relative_to(container_root)
+        else:
+            raise ValueError(
+                f"custom pack path must use '/config/...' or a config-relative path (not a host-absolute path): {raw!r}"
+            )
+    else:
+        rel = p
+    if not rel.parts or any(part in ("", ".", "..") for part in rel.parts):
+        raise ValueError(f"invalid or traversing custom pack path: {raw!r}")
+    top = rel.parts[0]
+    if top.startswith(".") or top == "mailboxes" or rel.as_posix() in _RESERVED_CONFIG_FILES:
+        raise ValueError(f"custom pack path targets forbidden config location: {raw!r}")
+    if any(part.startswith(".") for part in rel.parts):
+        raise ValueError(f"custom pack path cannot reference hidden config entries: {raw!r}")
+    cur = cfg_root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"custom pack path cannot traverse or target a symbolic link: {raw!r}")
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(cfg_root):
+        raise ValueError(f"custom pack path escapes config directory: {raw!r}")
+    if cur.is_dir():
+        raise ValueError(f"custom pack path must be a regular file, not a directory: {raw!r}")
+    if not cur.is_file():
+        raise FileNotFoundError(
+            f"configured custom pack file not found: {cur} (configured as {raw!r}); "
+            "place custom pack files under config/custom/ (e.g. "
+            '"/config/custom/brands-custom.toml")'
+        )
+    container_path = f"/config/{rel.as_posix()}"
+    return cur, container_path
+
+
+def custom_pack_mounts(config: Path, *, validate_schemas: bool = True) -> dict[str, list[tuple[Path, str]]]:
+    """Resolve and validate effective custom pack mounts per service.
+
+    Returns a mapping with keys `"dokimasia"`, `"admin"`, and `"dokimasia-<label>"` for
+    each active mailbox. Each isolated worker receives only its own effective packs;
+    `admin` receives only the instance `[brands].custom_file` required by
+    `deployed.instance_config_proof()`.
+    """
+    from . import brand_domains, detection_packs
+    from .instance import InstanceDetectionPacksCfg, parse_detection_packs_table
+
+    inst = load_instance(config / "instance.toml")
+    validated_brands: set[tuple[tuple[str, ...], Path]] = set()
+    validated_saas: set[tuple[tuple[str, ...], Path]] = set()
+    validated_tactic: set[tuple[tuple[str, ...], Path]] = set()
+    validated_tax: set[tuple[tuple[str, ...], Path]] = set()
+
+    def _add(target: list[tuple[Path, str]], seen_targets: dict[str, Path], raw: str, kind: str, packs: tuple[str, ...]) -> None:
+        if not str(raw or "").strip():
+            return
+        host_p, container_p = resolve_custom_pack_file(config, raw)
+        prev = seen_targets.get(container_p)
+        if prev is not None and prev != host_p:
+            raise ValueError(f"custom pack mount target collision on {container_p}")
+        if validate_schemas:
+            cache_key = (tuple(packs), host_p)
+            if kind == "brands" and cache_key not in validated_brands:
+                brand_domains.load_brand_packs(packs, custom_file=host_p)
+                validated_brands.add(cache_key)
+            elif kind == "saas" and cache_key not in validated_saas:
+                detection_packs.load_saas_packs(packs, custom_file=host_p)
+                validated_saas.add(cache_key)
+            elif kind == "tactic" and cache_key not in validated_tactic:
+                detection_packs.load_tactic_packs(packs, custom_file=host_p)
+                validated_tactic.add(cache_key)
+            elif kind == "taxonomy" and cache_key not in validated_tax:
+                detection_packs.load_taxonomy_packs(packs, custom_file=host_p)
+                validated_tax.add(cache_key)
+        if prev is None:
+            seen_targets[container_p] = host_p
+            target.append((host_p, container_p))
+
+    out: dict[str, list[tuple[Path, str]]] = {"dokimasia": [], "admin": []}
+    shared_seen: dict[str, Path] = {}
+    admin_seen: dict[str, Path] = {}
+
+    if inst.brands.custom_file:
+        _add(out["admin"], admin_seen, inst.brands.custom_file, "brands", inst.brands.packs)
+        _add(out["dokimasia"], shared_seen, inst.brands.custom_file, "brands", inst.brands.packs)
+    idp = inst.detection_packs
+    _add(out["dokimasia"], shared_seen, idp.custom_saas_file, "saas", idp.saas_packs)
+    _add(out["dokimasia"], shared_seen, idp.custom_tactic_file, "tactic", idp.tactic_packs)
+    _add(out["dokimasia"], shared_seen, idp.custom_taxonomy_file, "taxonomy", idp.taxonomy_packs)
+
+    for label, entry in sorted(inst.mailboxes.items()):
+        if getattr(entry, "portal_only", False):
+            continue
+        mb_raw = _load_mailbox_raw_for_host(config, label, entry.config)
+        mb_mounts: list[tuple[Path, str]] = []
+        mb_seen: dict[str, Path] = {}
+        brands_raw = mb_raw.get("brands") or {}
+        if brand_domains.mailbox_inherits_instance_brands(brands_raw) and inst.brands.custom_file:
+            _add(mb_mounts, mb_seen, inst.brands.custom_file, "brands", inst.brands.packs)
+        # Share exact inheritance semantics with config.effective_detection_packs() without
+        # importing dokimasia.config into health/status component import closures.
+        mb_dp = parse_detection_packs_table(mb_raw.get("detection_packs"))
+        if mb_dp == InstanceDetectionPacksCfg():
+            saas_packs = idp.saas_packs
+            tactic_packs = idp.tactic_packs
+            tax_packs = idp.taxonomy_packs
+            c_saas = idp.custom_saas_file
+            c_tactic = idp.custom_tactic_file
+            c_tax = idp.custom_taxonomy_file
+        else:
+            saas_packs = mb_dp.saas_packs
+            tactic_packs = mb_dp.tactic_packs
+            tax_packs = mb_dp.taxonomy_packs
+            c_saas = mb_dp.custom_saas_file
+            c_tactic = mb_dp.custom_tactic_file
+            c_tax = mb_dp.custom_taxonomy_file
+        for kind, cpath, pnames in (
+            ("saas", c_saas, saas_packs),
+            ("tactic", c_tactic, tactic_packs),
+            ("taxonomy", c_tax, tax_packs),
+        ):
+            _add(mb_mounts, mb_seen, cpath, kind, pnames)
+            _add(out["dokimasia"], shared_seen, cpath, kind, pnames)
+        out[f"dokimasia-{label}"] = sorted(mb_mounts, key=lambda item: item[1])
+
+    out["dokimasia"] = sorted(out["dokimasia"], key=lambda item: item[1])
+    out["admin"] = sorted(out["admin"], key=lambda item: item[1])
+    return out
 
 
 def _mailbox_slug(label: str) -> str:
@@ -892,7 +1050,13 @@ def build_egress_allowlist(config: Path, *, env_map: dict[str, str] | None = Non
 def prepare(config: Path, *, env_file: Path | None = None) -> None:
     mappings = projections(config)
     per_mb = mailbox_projections(config, env_file=env_file)
+    custom_pack_mounts(config)
     _prepare_initdb(config.parent)
+    custom_dir = config / "custom"
+    if custom_dir.is_symlink():
+        raise ValueError("custom pack directory cannot be a symbolic link")
+    custom_dir.mkdir(mode=0o755, exist_ok=True)
+    custom_dir.chmod(0o755)
     dest = config / ".service-env"
     if dest.is_symlink():
         raise ValueError("service environment directory cannot be a symbolic link")
@@ -1023,13 +1187,19 @@ def validate_rendered(config: Path, rendered: dict, *, env_file: Path | None = N
                 ):
                     raise ValueError(f"{role} must not mount privileged admin volume {src or tgt}")
                 if role in {"ops", "portal", "watchdog", "status", "egress-proxy"}:
-                    if "/mailboxes" in tgt or tgt.endswith(".service-env") or "/.service-env" in tgt:
-                        raise ValueError(f"{role} must not mount mailbox configs or .service-env ({tgt})")
+                    if (
+                        "/mailboxes" in tgt
+                        or tgt.endswith(".service-env")
+                        or "/.service-env" in tgt
+                        or tgt == "/config/custom"
+                        or tgt.startswith("/config/custom/")
+                    ):
+                        raise ValueError(f"{role} must not mount mailbox configs, custom packs, or .service-env ({tgt})")
                 if role.startswith("dokimasia-"):
                     mb_label = role[len("dokimasia-"):]
                     if mb_label in per_mb:
-                        if tgt in {"/config", "/config/mailboxes"} or "/.service-env" in tgt:
-                            raise ValueError(f"{role} must mount only its own mailbox TOML, not {tgt}")
+                        if tgt in {"/config", "/config/mailboxes", "/config/custom"} or "/.service-env" in tgt:
+                            raise ValueError(f"{role} must mount only its own mailbox/pack files, not {tgt}")
                         for other_label in per_mb:
                             if other_label != mb_label and (
                                 tgt.endswith(f"/{other_label}.toml")

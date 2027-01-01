@@ -33,10 +33,11 @@ from . import rdap
 
 log = logging.getLogger(__name__)
 
-CT_URL_TEMPLATE = "https://crt.sh/?q={domain}&output=json"
+CT_URL_TEMPLATE = "https://crt.sh/?q={domain}&deduplicate=Y&output=json"
 DNS_TIMEOUT_S = 2.0
-CT_TIMEOUT_S = 2.5
-MAX_BYTES = 131_072
+CT_TIMEOUT_S = 5.0
+CT_RETRY_BACKOFF_S = 0.4
+MAX_BYTES = 262_144
 MAX_MX_HOSTS = 3
 CACHE_TTL_DAYS = 7
 NEG_CACHE_HOURS = 24
@@ -612,48 +613,48 @@ def _default_ct_transport(url: str, timeout: float) -> tuple[int, bytes]:
 
 
 def _extract_ct_dates(raw: bytes) -> tuple[str, list[datetime]]:
-    """Extract UTC `not_before` timestamps from a bounded crt.sh JSON response.
+    """Extract UTC `not_before` timestamps from a complete, bounded crt.sh JSON response.
 
-    Returns (kind, dates) where kind is 'ok', 'not_found', or 'unavailable'.
-    Handles oversized/truncated JSON arrays safely without buffering beyond MAX_BYTES.
+    Returns (kind, dates) where kind is 'ok', 'not_found', 'truncated', or 'unavailable'.
+    crt.sh returns rows newest-first, so a truncated response (> MAX_BYTES) omits older
+    certificates and can establish neither youth nor maturity; it must return 'truncated'
+    so both cold lookups and warm PostgreSQL cache reads stay `ct_status='unavailable'`.
     """
-    truncated = len(raw) > MAX_BYTES
-    bounded = raw[:MAX_BYTES] if truncated else raw
-    text = bounded.decode("utf-8", errors="replace")
-
-    if not truncated:
-        try:
-            payload = json.loads(text)
-        except ValueError:
-            payload = None
-        if payload is not None:
-            if not isinstance(payload, list):
-                return "unavailable", []
-            if not payload:
-                return "not_found", []
-            dates: list[datetime] = []
-            for item in payload:
-                if not isinstance(item, dict):
-                    continue
-                dt = _parse_iso_utc(item.get("not_before"))
-                if dt is not None:
-                    dates.append(dt)
-            return ("ok", dates) if dates else ("not_found", [])
-
-    # Bounded fallback for oversized or truncated JSON arrays from mature domains.
-    if not text.lstrip().startswith("["):
+    if len(raw) > MAX_BYTES:
+        return "truncated", []
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        if text.lstrip().startswith("["):
+            return "truncated", []
         return "unavailable", []
-    dates = []
-    for match in _CT_NOT_BEFORE_RE.finditer(text):
-        dt = _parse_iso_utc(match.group(1))
+    if not isinstance(payload, list):
+        return "unavailable", []
+    if not payload:
+        return "not_found", []
+    dates: list[datetime] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        dt = _parse_iso_utc(item.get("not_before"))
         if dt is not None:
             dates.append(dt)
-    return ("ok", dates) if dates else ("unavailable", [])
+    return ("ok", dates) if dates else ("not_found", [])
+
+
+_CT_RETRYABLE_STATUSES = frozenset({502, 503, 504})
 
 
 def fetch_ct_first_seen(domain: str, *, timeout: float = CT_TIMEOUT_S,
-                        transport=None, now: datetime | None = None) -> dict:
-    """Fetch earliest Certificate Transparency `not_before` age from crt.sh (fail-open)."""
+                        transport=None, now: datetime | None = None,
+                        _sleep=None) -> dict:
+    """Fetch earliest Certificate Transparency `not_before` age from crt.sh (fail-open).
+
+    Enforces a single total wall-clock deadline (`timeout`) across at most 1 bounded retry
+    on transient 502/503/504 responses, and represents truncated/partial payloads as
+    `ct_status='unavailable'` with `reason='truncated'` (`ct_young=False`).
+    """
     dom = _norm_domain(domain)
     empty = _empty_ct(dom)
     if not rdap.public_registration(dom):
@@ -664,11 +665,30 @@ def fetch_ct_first_seen(domain: str, *, timeout: float = CT_TIMEOUT_S,
         now_dt = datetime.now(timezone.utc)
 
     fetch_fn = transport if transport is not None else _default_ct_transport
+    sleep_fn = _sleep if _sleep is not None else time.sleep
     url = CT_URL_TEMPLATE.format(domain=dom)
-    try:
-        status_code, raw = fetch_fn(url, timeout)
-    except Exception:
-        return {**empty, "reason": "network_error"}
+    total_timeout = max(0.2, float(timeout))
+    deadline = time.monotonic() + total_timeout
+
+    status_code = 0
+    raw = b""
+    for attempt in range(2):
+        remaining = deadline - time.monotonic()
+        if attempt > 0 and remaining <= 0.1:
+            break
+        attempt_timeout = max(0.2, remaining)
+        try:
+            status_code, raw = fetch_fn(url, attempt_timeout)
+        except Exception:
+            return {**empty, "reason": "network_error"}
+        if status_code not in _CT_RETRYABLE_STATUSES:
+            break
+        if attempt == 0:
+            left = deadline - time.monotonic()
+            if left > CT_RETRY_BACKOFF_S + 0.25:
+                sleep_fn(CT_RETRY_BACKOFF_S)
+            else:
+                break
 
     if status_code == 404:
         return {**empty, "ct_status": "not_found", "reason": "ct_empty"}
@@ -680,6 +700,8 @@ def fetch_ct_first_seen(domain: str, *, timeout: float = CT_TIMEOUT_S,
         return {**empty, "reason": "http_error" if status_code != 200 else "invalid_response"}
 
     kind, dates = _extract_ct_dates(raw)
+    if kind == "truncated":
+        return {**empty, "ct_status": "unavailable", "reason": "truncated"}
     if kind == "not_found":
         return {**empty, "ct_status": "not_found", "reason": "ct_empty"}
     if kind != "ok" or not dates:
@@ -1117,6 +1139,154 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
         "ct": ct_res,
         "vt": vt_res,
         "young_domain": bool(rdap_res.get("young") or ct_res["ct_young"]),
+    }
+
+
+def lookup_sender_age_posture_r1(
+    store,
+    domain: str,
+    *,
+    live_budget_s: float = 2.0,
+    allow_live: bool = True,
+    dns_query=None,
+    rdap_transport=None,
+    now: datetime | None = None,
+) -> dict:
+    """Wave 3B: Cache-first + bounded selective live RDAP/DNS posture for cold custom sender domains.
+
+    Safety & quota invariants:
+    - Public, non-shared, non-multi-tenant registrable domains only.
+    - Step 1 checks existing PG caches first (zero network I/O, zero quota spend).
+    - Step 2 (only when `allow_live=True` and RDAP/DNS missed cache) runs selective live RDAP
+      (under existing `rdap_quota` and IANA bootstrap; unsupported TLDs skip immediately) and/or
+      UDP DNS mail posture within `live_budget_s` (<=2.0s default).
+    - NEVER calls live Certificate Transparency (`crt.sh`) — guarantees CT daily quota is never
+      spent unintentionally in Round 1.
+    - Retains distinct `rdap` and `ct` findings (`rdap_young` vs `ct_young`). Unknown, unsupported
+      TLD, timeout, cache miss, or stale results are NEVER treated as positive evidence.
+    """
+    from . import features as _features
+
+    dom = _norm_domain(domain)
+    empty_rdap = _empty_rdap(dom)
+    empty_dns = _strip_dns_bundle(_empty_dns_posture(dom))
+    empty_ct = _strip_ct_bundle(_empty_ct(dom))
+
+    if (
+        not dom
+        or not rdap.public_registration(dom)
+        or _features.is_shared_or_multi_tenant_host(dom)
+    ):
+        return {
+            "eligible": False,
+            "domain": dom,
+            "cached": False,
+            "rdap": empty_rdap,
+            "dns": empty_dns,
+            "ct": empty_ct,
+            "rdap_young": False,
+            "ct_young": False,
+            "timed_out": False,
+        }
+
+    now_dt = _parse_iso_utc(now) if now is not None else datetime.now(timezone.utc)
+    if now_dt is None:
+        now_dt = datetime.now(timezone.utc)
+
+    # Step 1: Strictly cache-only read first (zero network I/O, zero quota spend).
+    cached_bundle = lookup_domain_bundle(
+        store,
+        dom,
+        now=now_dt,
+        cache_only=True,
+    )
+    rdap_res = dict(cached_bundle.get("rdap") or empty_rdap)
+    dns_res = dict(cached_bundle.get("dns") or empty_dns)
+    ct_res = dict(cached_bundle.get("ct") or empty_ct)
+
+    rdap_resolved = bool(
+        rdap_res.get("cached")
+        or rdap_res.get("status") in ("ok", "registered_no_age", "not_found")
+        or rdap_res.get("reason") in ("unsupported_tld", "non_public_domain", "quota")
+    )
+    dns_resolved = bool(
+        cached_bundle.get("cached")
+        or any((dns_res.get("has_mx"), dns_res.get("has_spf"), dns_res.get("has_dmarc")))
+    )
+
+    timed_out = False
+    budget_s = max(0.05, min(2.0, float(live_budget_s)))
+    if allow_live and (not rdap_resolved or not dns_resolved):
+        deadline = time.monotonic() + budget_s
+        need_rdap = False
+        if not rdap_resolved:
+            # Main thread ONLY: check cache/bootstrap and reserve RDAP quota BEFORE spawning
+            # any network worker thread, so `store.db` is never touched off-thread.
+            should_fetch_rdap, pre_rdap = rdap.reserve_live_rdap_slot(store, dom, now=now_dt)
+            if should_fetch_rdap:
+                need_rdap = True
+            elif isinstance(pre_rdap, dict) and pre_rdap:
+                rdap_res = pre_rdap
+        need_dns = not dns_resolved
+
+        if need_rdap or need_dns:
+            def _do_rdap_net() -> dict:
+                rem = max(0.05, min(rdap.TIMEOUT_S, deadline - time.monotonic()))
+                if rdap_transport is not None:
+                    res = rdap.fetch_domain_age(dom, timeout=rem, transport=rdap_transport, now=now_dt)
+                else:
+                    res = rdap.fetch_domain_age(dom, timeout=rem, now=now_dt)
+                return {**res, "cached": False}
+
+            def _do_dns_net() -> dict:
+                rem = max(0.05, min(DNS_TIMEOUT_S, deadline - time.monotonic()))
+                return _strip_dns_bundle(dns_mail_posture(dom, dns_query=dns_query, timeout=rem))
+
+            rdap_completed = False
+            pool = ThreadPoolExecutor(max_workers=2)
+            try:
+                fut_rdap = pool.submit(_do_rdap_net) if need_rdap else None
+                fut_dns = pool.submit(_do_dns_net) if need_dns else None
+                if fut_rdap is not None:
+                    rem = max(0.01, deadline - time.monotonic())
+                    try:
+                        rdap_res = fut_rdap.result(timeout=rem)
+                        rdap_completed = True
+                    except Exception:
+                        timed_out = True
+                if fut_dns is not None:
+                    rem = max(0.01, deadline - time.monotonic())
+                    try:
+                        dns_res = fut_dns.result(timeout=rem)
+                    except Exception:
+                        timed_out = True
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+
+            # Main thread ONLY: persist RDAP cache only if fetch finished before deadline.
+            if rdap_completed:
+                rdap.write_rdap_cache(store, dom, rdap_res, now=now_dt)
+
+    rdap_young = bool(
+        rdap_res.get("status") == "ok"
+        and rdap_res.get("age_days") is not None
+        and rdap_res.get("young") is True
+    )
+    ct_young = bool(
+        ct_res.get("ct_status") == "ok"
+        and ct_res.get("ct_age_days") is not None
+        and ct_res.get("ct_young") is True
+    )
+    return {
+        "eligible": True,
+        "domain": dom,
+        "cached": bool(cached_bundle.get("cached") and rdap_res.get("cached")),
+        "rdap": rdap_res,
+        "dns": dns_res,
+        "ct": ct_res,
+        "rdap_young": rdap_young,
+        "ct_young": ct_young,
+        "timed_out": timed_out,
     }
 
 

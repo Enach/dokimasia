@@ -12,7 +12,7 @@ from dokimasia import brand_candidates as C, brand_domains as D, classify, featu
 from dokimasia.config import BrandsCfg, load_config
 from tests._fake_store import Store
 
-SETS = {'DHL': D.VERIFIED['DHL'], 'ABN AMRO': ('abnamro.nl',), 'PostNL': ('postnl.nl',), 'DPD': ('dpd.nl', 'dpd.com')}
+SETS = {'DHL': D.VERIFIED['DHL'], 'ABN AMRO': ('abnamro.nl',), 'PostNL': ('postnl.nl',), 'DPD': D.VERIFIED['DPD']}
 CAND = 'abn-amro-berichten.net'
 MAILBOX = 'test@example.org'
 
@@ -88,7 +88,7 @@ class BrandSets(unittest.TestCase):
         for brand, domains in D.CARRIER_DOMAINS.items():
             for domain in domains:
                 self.assertEqual(taxonomy.rule_intent({'from_dom':domain}),('order/delivery','carrier-domain'))
-                sig=signals.rule_signals(mail(domain,brand),brands=tuple(SETS),brand_domains=SETS,history_hits=75)
+                sig=signals.rule_signals(mail(domain,brand),brands=tuple(D.VERIFIED),brand_domains=D.VERIFIED,history_hits=75)
                 self.assertEqual(sig['floor'],'safe')
         self.assertNotEqual(taxonomy.rule_intent({'from_dom':'dhl-attacker.nl'}),('order/delivery','carrier-domain'))
 
@@ -141,8 +141,11 @@ class CandidateGates(unittest.TestCase):
             s = Store(str(pathlib.Path(tmp)/'test.db')); s.mailbox = MAILBOX
             with patch.object(virustotal, 'fetch', side_effect=result) as fetch:
                 out = virustotal.lookup(msg, s, api_key='TEST', extra_hosts=(CAND,), now=100)
-                self.assertEqual({v['host'] for v in out},
+                by_host = {v['host']: v for v in out}
+                self.assertEqual({h for h, v in by_host.items() if v['status'] == 'ok'},
                                  {'first.example.com', 'second.example.com', 'third.example.com'})
+                self.assertEqual(by_host[CAND]['status'], 'unknown')
+                self.assertEqual(by_host[CAND]['reason'], 'live_budget')
                 self.assertEqual(fetch.call_count, 3)
             self.assertEqual(gates(msg, vt=out), [])
             sig = signals.rule_signals(msg, brands=tuple(SETS), brand_domains=SETS,

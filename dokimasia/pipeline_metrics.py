@@ -29,15 +29,19 @@ ENUMS = {
         "sender_style_drift", "infra_drift", "composite_behavioral_drift",
         "mailbox_ask_surprise", "flood_buried_alert_candidate", "abused_saas_novelty",
         "payment_anchor_changed", "unanchored_or_changed_iban", "identity_impersonation",
+        "body_truncated_phase1", "inspection_incomplete",
+        "cross_domain_reply_to", "cold_attachment_open_limited",
     }),
     "signals": frozenset({
         "dmarc_fail", "brand_dmarc_fail", "spf_fail_dkim_not_pass", "missing_auth_results",
         "own_address_spoof", "foreign_authenticated_sender", "rspamd_threshold", "brand_mismatch",
-        "lookalike_domain", "lookalike_domain_soft", "freemail_reply_to", "punycode_link", "shortened_link",
+        "lookalike_domain", "lookalike_domain_soft", "freemail_reply_to", "cross_domain_reply_to",
+        "punycode_link", "shortened_link",
         "link_text_mismatch", "opaque_click_wrapper",
         "virustotal_malicious", "risky_attachment", "mime_divergence", "thread_previously_flagged",
         "human_blocked", "nieuwe_vorm", "intentie_verschuiving", "antwoordpatroon_gebroken",
         "slapend", "eerste_contact", "own_domain_deviation", "payment_iban_changed", "disposable_email",
+        "public_intel_url_exact", "public_intel_corroborated_host",
         "openphish_multi_tenant_host", "openphish_host", "infra_tone_drift", "qr_lookalike_domain",
         "qr_punycode_domain", "qr_link", "prompt_injection_suspected", "hidden_html_text",
         "personal_display_impersonation", "personal_domain_lookalike", "thread_cc_drop",
@@ -78,7 +82,7 @@ def timed_lookup(stage):
                 outcome = "ok"
                 if result.get("reason") == "quota":
                     outcome = "limit"
-                elif stage == "rdap" and result.get("reason") == "unsupported_tld":
+                elif stage == "rdap" and result.get("reason") in ("unsupported_tld", "shared_platform_host"):
                     outcome = "skipped"
                 elif stage == "rdap" and result.get("status") == "registered_no_age":
                     outcome = "partial"

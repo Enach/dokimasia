@@ -16,6 +16,7 @@ import tomllib
 import unicodedata
 
 from .instance import DEFAULT_LLM_BASE_URL, DEFAULT_LLM_KEY_ENV
+from .llm_transport import VALID_API_FORMATS, resolve_api_format
 from .policy import (
     DEFAULT_QUARANTINE_FOLDER,
     KNOWN_QUARANTINE_FOLDERS,
@@ -25,6 +26,7 @@ from .policy import (
 
 MODES = ("dark", "card_only", "flag_only", "move")
 VALID_REASONING_EFFORTS = ("", "none", "minimal", "low", "medium", "high", "xhigh", "max")
+VALID_NEWSLETTER_PAYMENT_REASSESSMENT = ("enabled", "shadow", "disabled")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -46,6 +48,9 @@ class FoldersCfg:
     spam: str = "Junk"          # "" disables Junk moves; "auto" discovers \Junk via RFC 6154
     sent: str = ""              # "" auto-discovers \Sent via RFC 6154 (fallback "Sent")
     archive: str = ""           # "" auto-discovers \Archive or \All via RFC 6154
+    context_extra: tuple[str, ...] = ()
+    context_exclude: tuple[str, ...] = ()
+    auto_discover_context_folders: bool = True
 
     @property
     def quarantine(self) -> str:
@@ -57,13 +62,19 @@ class DeliveryCfg:
     matrix_dm: str = ""
 
 
+DEFAULT_LLM_MAX_BODY_CHARS = 24000
+DEFAULT_INVESTIGATOR_MAX_BODY_CHARS = 48000
+MAX_CONFIGURED_BODY_CHARS = 131_072
+MAX_INVESTIGATOR_CONCURRENCY = 4
+
+
 @dataclasses.dataclass(frozen=True)
 class LlmCfg:
     base_url: str = DEFAULT_LLM_BASE_URL
     model: str = "deepseek-v4.1-flash"
     key_env: str = DEFAULT_LLM_KEY_ENV
     timeout: int = 45
-    max_body_chars: int = 6000
+    max_body_chars: int = DEFAULT_LLM_MAX_BODY_CHARS
     # A cap, not a spend: 0 means unlimited (omit max_tokens from request payload), which avoids
     # truncating reasoning models whose hidden thinking tokens count against completion_tokens.
     max_tokens: int = 2000
@@ -72,6 +83,14 @@ class LlmCfg:
     # Default-on transient visible PDF text excerpt in prompts when DOKIMASIA_ATTACHMENT_EXTRACTION=1.
     # Set false (or DOKIMASIA_SHARE_PDF_TEXT=0) to opt out; Office raw text is never sent.
     share_pdf_text: bool = True
+    # Tracks whether [llm].max_body_chars was explicitly configured so Round 2 never silently
+    # enlarges an operator's explicit body/sharing limit when [investigator_llm].max_body_chars is omitted.
+    max_body_chars_explicit: bool = False
+    # API wire dialect: "auto" (Anthropic when host is api.anthropic.com or path ends with /messages),
+    # "openai" (/chat/completions), or "anthropic" (native /v1/messages).
+    api_format: str = "auto"
+    # Tracks whether temperature was explicitly set in TOML so Anthropic endpoints auto-omit unset defaults.
+    temperature_explicit: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -79,21 +98,29 @@ class InvestigatorLlmCfg:
     """Optional dedicated LLM config for the Phase-2 investigator harness (`[investigator_llm]`).
 
     Unset (`""` / `None`) fields fall back field-by-field to `[llm]` via
-    `effective_investigator_llm(cfg)`. Explicit `max_tokens = 0` means unlimited (omit cap),
-    and explicit `temperature = "omit"` sets `temperature_omit = True` so `[investigator_llm]`
-    can omit `temperature` even when `[llm]` specifies a numeric value.
+    `effective_investigator_llm(cfg)`, except `max_body_chars`: when neither `[llm]` nor
+    `[investigator_llm]` specifies an explicit limit, Round 2 resolves independently to
+    `DEFAULT_INVESTIGATOR_MAX_BODY_CHARS` (48,000); when `[llm].max_body_chars` is explicitly
+    configured, Round 2 preserves it unless `[investigator_llm].max_body_chars` overrides it.
+    Explicit `max_tokens = 0` means unlimited (omit cap), and explicit `temperature = "omit"`
+    sets `temperature_omit = True` so `[investigator_llm]` can omit `temperature` even when
+    `[llm]` specifies a numeric value. `concurrency` controls how many read-only Stage-2 worker
+    threads run per mailbox (default 1, valid range 1..4).
     """
 
     base_url: str = ""
     model: str = ""
     key_env: str = ""
     timeout: int | None = None
+    max_body_chars: int | None = None
     max_tokens: int | None = None
     max_steps: int = 8
     wall_clock_s: float = 300.0
     reasoning_effort: str = ""
     temperature: float | None = None
     temperature_omit: bool = False
+    api_format: str = ""
+    concurrency: int = 1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -211,6 +238,51 @@ def _actions(raw: object, mode: str) -> ActionsCfg:
     return cfg
 
 
+def _validate_folder_list(raw: object, key: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
+        raise ValueError(f"[folders].{key} must be a list of non-empty strings")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError(f"[folders].{key} entries must be strings")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in item):
+            raise ValueError(f"[folders].{key} entries must not contain control characters or CR/LF")
+        clean = item.strip()
+        if not clean:
+            raise ValueError(f"[folders].{key} entries must not be empty")
+        if clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return tuple(out)
+
+
+def _folders(raw: object) -> FoldersCfg:
+    if raw is None:
+        return FoldersCfg()
+    if not isinstance(raw, dict):
+        raise ValueError("[folders] must be a TOML table")
+    quarantine_folder = str(
+        raw.get("quarantine")
+        or raw.get("review")
+        or DEFAULT_QUARANTINE_FOLDER
+    )
+    auto_disc = raw.get("auto_discover_context_folders", True)
+    if type(auto_disc) is not bool:
+        raise ValueError(f"[folders].auto_discover_context_folders must be true or false, got {auto_disc!r}")
+    return FoldersCfg(
+        review=quarantine_folder,
+        spam=str(raw.get("spam", "Junk")),
+        sent=str(raw.get("sent", "") or "").strip(),
+        archive=str(raw.get("archive", "") or "").strip(),
+        context_extra=_validate_folder_list(raw.get("context_extra"), "context_extra"),
+        context_exclude=_validate_folder_list(raw.get("context_exclude"), "context_exclude"),
+        auto_discover_context_folders=auto_disc,
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class BillsCfg:
     trusted_senders: tuple[str, ...] = ()
@@ -240,10 +312,17 @@ class DbCfg:
 class BrandsCfg:
     names: tuple[str, ...] = ()
     domains: dict[str, tuple[str, ...]] | tuple[str, ...] = ()
+    registry: object = None
 
     def __post_init__(self):
-        from .brand_domains import domain_sets
-        sets = domain_sets(self.names, self.domains)
+        from .brand_domains import BrandRegistry, domain_sets, resolve_brand_registry
+        if isinstance(self.registry, BrandRegistry):
+            reg = self.registry
+            sets = reg.identity_domain_sets()
+        else:
+            sets = domain_sets(self.names, self.domains)
+            reg = resolve_brand_registry(self.names, sets)
+        object.__setattr__(self, 'registry', reg)
         object.__setattr__(self, 'domains', sets)
         object.__setattr__(self, 'names', tuple(dict.fromkeys((*self.names, *sets))))
 
@@ -342,6 +421,7 @@ class MailboxProfileCfg:
     policy_preset: str = "balanced"
     share_role_description: bool = True
     share_measured_norms: bool = True
+    newsletter_payment_reassessment: str = "enabled"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -425,31 +505,47 @@ def load_config(path: str | pathlib.Path) -> Config:
     if mode not in MODES:
         raise ValueError(f"[actions].mode must be one of {MODES}, got {mode!r}")
     brands_raw = data.get("brands") or {}
+    if not isinstance(brands_raw, dict):
+        raise ValueError("[brands] must be a table")
+    from .brand_domains import (
+        domain_sets as _brand_domain_sets,
+        load_brand_registry,
+        mailbox_inherits_instance_brands,
+        merge_brand_registries,
+        resolve_brand_registry,
+    )
+    inherits_instance_brands = mailbox_inherits_instance_brands(brands_raw)
     brand_names = tuple(brands_raw.get("names", ()))
     brand_domains = brands_raw.get("domains", ())
-    if not brand_names and not brand_domains:
+    brand_registry = None
+    if inherits_instance_brands:
         from . import instance as _instance
         if _instance.has_explicit_instance():
             inst = _instance.current_instance()
-            from .brand_domains import load_brand_packs
-            custom = str(inst.resolve_path(inst.brands.custom_file)) if inst.brands.custom_file else ""
-            pack_sets = load_brand_packs(inst.brands.packs, custom_file=custom)
-            brand_names = tuple(pack_sets.keys())
-            brand_domains = pack_sets
-    folders_raw = data.get("folders") or {}
-    quarantine_folder = str(
-        folders_raw.get("quarantine")
-        or folders_raw.get("review")
-        or DEFAULT_QUARANTINE_FOLDER
-    )
+            custom = str(inst.resolve_config_path(inst.brands.custom_file)) if inst.brands.custom_file else ""
+            try:
+                pack_registry = load_brand_registry(inst.brands.packs, custom_file=custom)
+            except FileNotFoundError as exc:
+                if custom and not pathlib.Path(custom).is_file():
+                    raise FileNotFoundError(
+                        f"configured [brands].custom_file not found at {custom!r}; "
+                        "place custom pack files under config/custom/ (e.g. "
+                        'custom_file = "/config/custom/brands-custom.toml") or mount them read-only in Compose'
+                    ) from exc
+                raise
+            if brand_names or brand_domains:
+                inline_sets = _brand_domain_sets(brand_names, brand_domains)
+                inline_registry = resolve_brand_registry(brand_names, inline_sets)
+                brand_registry = merge_brand_registries(pack_registry, inline_registry)
+            else:
+                brand_registry = pack_registry
+            merged_sets = brand_registry.identity_domain_sets()
+            brand_names = tuple(merged_sets.keys())
+            brand_domains = merged_sets
+    folders_raw = data.get("folders")
     return Config(
         imap=imap,
-        folders=FoldersCfg(
-            review=quarantine_folder,
-            spam=str(folders_raw.get("spam", "Junk")),
-            sent=str(folders_raw.get("sent", "") or "").strip(),
-            archive=str(folders_raw.get("archive", "") or "").strip(),
-        ),
+        folders=_folders(folders_raw),
         delivery=DeliveryCfg(matrix_dm=(data.get("delivery") or {}).get("matrix_dm", "")),
         llm=_llm(data.get("llm")),
         limits=_limits(data.get("limits")),
@@ -457,7 +553,7 @@ def load_config(path: str | pathlib.Path) -> Config:
         bills=BillsCfg(**{k: tuple(v) if isinstance(v, list) else v
                           for k, v in (data.get("bills") or {}).items()
                           if k in BillsCfg.__dataclass_fields__}),
-        brands=BrandsCfg(names=brand_names, domains=brand_domains),
+        brands=BrandsCfg(names=brand_names, domains=brand_domains, registry=brand_registry),
         rspamd=RspamdCfg(review_score=float((data.get("rspamd") or {}).get("review_score", 8.0))),
         escalation=_escalation(data.get("escalation") or {}),
         trusted_senders=tuple((data.get("trusted_senders") or {}).get("addresses", ())),
@@ -475,9 +571,13 @@ def load_config(path: str | pathlib.Path) -> Config:
 _MAX_ROLE_SCAN_CHARS = 65536
 _ROLE_DELIM_RE = re.compile(
     r"\[\s*/?\s*(?:metadata|links|gemeten\s+feiten|fase\s+1\s+aanleiding|"
-    r"mailtekst[^\n\]]*|ocr-bijlage[^\n\]]*|ocr_excerpt|"
-    r"phase_1_dossier|untrusted_email_content)\s*\]"
-    r"|\[\s*/?\s*(?:mailtekst|ocr-bijlage|phase_1_dossier|untrusted_email_content)\b"
+    r"mailtekst[^\n\]]*|email_body[^\n\]]*|e-mail-text[^\n\]]*|"
+    r"ocr-bijlage[^\n\]]*|ocr_attachment[^\n\]]*|ocr-anhang[^\n\]]*|ocr_excerpt|"
+    r"pdf-bijlage[^\n\]]*|pdf_attachment[^\n\]]*|pdf-anhang[^\n\]]*|"
+    r"bijgevoegd\s+bericht|attached\s+message|angehängte\s+nachricht|"
+    r"phase_1_dossier|investigation_dossier|untrusted_email_content)\s*\]"
+    r"|\[\s*/?\s*(?:mailtekst|email_body|e-mail-text|ocr-bijlage|ocr_attachment|ocr-anhang|"
+    r"pdf-bijlage|pdf_attachment|pdf-anhang|phase_1_dossier|investigation_dossier|untrusted_email_content)\b"
     r"|<\s*/?\s*(?:mail|untrusted_[^\n>]*)\s*>"
     r"|<\s*/?\s*untrusted_\w*",
     re.IGNORECASE,
@@ -523,7 +623,13 @@ def _mailbox_profile(raw: object) -> MailboxProfileCfg:
     for forbidden in ("api_key", "token", "secret", "password"):
         if forbidden in raw:
             raise ValueError(f"[mailbox_profile].{forbidden} is forbidden")
-    allowed = {"role_description", "policy_preset", "share_role_description", "share_measured_norms"}
+    allowed = {
+        "role_description",
+        "policy_preset",
+        "share_role_description",
+        "share_measured_norms",
+        "newsletter_payment_reassessment",
+    }
     unknown = sorted(set(raw.keys()) - allowed)
     if unknown:
         raise ValueError(f"[mailbox_profile] contains unknown key(s): {', '.join(unknown)}")
@@ -544,11 +650,21 @@ def _mailbox_profile(raw: object) -> MailboxProfileCfg:
     share_norms = raw.get("share_measured_norms", True)
     if type(share_norms) is not bool:
         raise ValueError("[mailbox_profile].share_measured_norms must be a boolean")
+    reassess_raw = raw.get("newsletter_payment_reassessment", "enabled")
+    if not isinstance(reassess_raw, str):
+        raise ValueError("[mailbox_profile].newsletter_payment_reassessment must be a string")
+    reassess = reassess_raw.strip().lower() or "enabled"
+    if reassess not in VALID_NEWSLETTER_PAYMENT_REASSESSMENT:
+        raise ValueError(
+            "[mailbox_profile].newsletter_payment_reassessment must be one of "
+            f"{VALID_NEWSLETTER_PAYMENT_REASSESSMENT}, got {reassess!r}"
+        )
     return MailboxProfileCfg(
         role_description=_sanitize_role_description(desc_raw),
         policy_preset=preset,
         share_role_description=share_role,
         share_measured_norms=share_norms,
+        newsletter_payment_reassessment=reassess,
     )
 
 
@@ -592,7 +708,7 @@ def effective_detection_packs(cfg: Config) -> DetectionPacksCfg:
         inst = _instance.current_instance()
         idp = getattr(inst, "detection_packs", None)
         if idp is not None and dp == DetectionPacksCfg():
-            return DetectionPacksCfg(
+            dp = DetectionPacksCfg(
                 saas_packs=idp.saas_packs,
                 custom_saas_file=idp.custom_saas_file,
                 tactic_packs=idp.tactic_packs,
@@ -600,6 +716,14 @@ def effective_detection_packs(cfg: Config) -> DetectionPacksCfg:
                 taxonomy_packs=idp.taxonomy_packs,
                 custom_taxonomy_file=idp.custom_taxonomy_file,
             )
+        return DetectionPacksCfg(
+            saas_packs=dp.saas_packs,
+            custom_saas_file=str(inst.resolve_config_path(dp.custom_saas_file)) if dp.custom_saas_file else "",
+            tactic_packs=dp.tactic_packs,
+            custom_tactic_file=str(inst.resolve_config_path(dp.custom_tactic_file)) if dp.custom_tactic_file else "",
+            taxonomy_packs=dp.taxonomy_packs,
+            custom_taxonomy_file=str(inst.resolve_config_path(dp.custom_taxonomy_file)) if dp.custom_taxonomy_file else "",
+        )
     return dp
 
 
@@ -774,6 +898,21 @@ def _limits(raw: object) -> LimitsCfg:
     )
 
 
+def _parse_api_format(raw: object, section: str, *, allow_empty: bool = False) -> str:
+    if raw is None:
+        return "" if allow_empty else "auto"
+    if not isinstance(raw, str):
+        raise ValueError(f"[{section}].api_format must be a string")
+    val = raw.strip().lower()
+    if not val:
+        return "" if allow_empty else "auto"
+    if val not in VALID_API_FORMATS:
+        raise ValueError(
+            f"[{section}].api_format must be one of {VALID_API_FORMATS}, got {val!r}"
+        )
+    return val
+
+
 def _llm(raw: object) -> LlmCfg:
     if not raw:
         return LlmCfg()
@@ -782,22 +921,29 @@ def _llm(raw: object) -> LlmCfg:
     timeout = raw.get("timeout", LlmCfg.timeout)
     if type(timeout) is not int or timeout < 1:
         raise ValueError("[llm].timeout must be an integer >= 1")
+    max_body_chars_explicit = "max_body_chars" in raw
     max_body_chars = raw.get("max_body_chars", LlmCfg.max_body_chars)
-    if type(max_body_chars) is not int or max_body_chars < 1:
-        raise ValueError("[llm].max_body_chars must be an integer >= 1")
+    if type(max_body_chars) is not int or max_body_chars < 1 or max_body_chars > MAX_CONFIGURED_BODY_CHARS:
+        raise ValueError(f"[llm].max_body_chars must be an integer between 1 and {MAX_CONFIGURED_BODY_CHARS}")
     max_tokens = raw.get("max_tokens", LlmCfg.max_tokens)
     if type(max_tokens) is not int or max_tokens < 0:
         raise ValueError("[llm].max_tokens must be an integer >= 0")
     reasoning_effort = _parse_reasoning_effort(raw.get("reasoning_effort", ""), "llm")
-    if "temperature" in raw:
+    base_url = str(raw["base_url"]).strip() if "base_url" in raw else LlmCfg.base_url
+    api_format = _parse_api_format(raw.get("api_format"), "llm", allow_empty=False)
+    resolved_fmt = resolve_api_format(base_url, api_format)
+    temperature_explicit = "temperature" in raw
+    if temperature_explicit:
         temperature, _ = _parse_temperature(raw["temperature"], "llm")
+    elif resolved_fmt == "anthropic":
+        temperature = None
     else:
         temperature = LlmCfg.temperature
     share_pdf_text = raw.get("share_pdf_text", LlmCfg.share_pdf_text)
     if not isinstance(share_pdf_text, bool):
         raise ValueError(f"[llm].share_pdf_text must be true or false, got {share_pdf_text!r}")
     return LlmCfg(
-        base_url=str(raw["base_url"]).strip() if "base_url" in raw else LlmCfg.base_url,
+        base_url=base_url,
         model=str(raw["model"]).strip() if "model" in raw else LlmCfg.model,
         key_env=str(raw["key_env"]).strip() if "key_env" in raw else LlmCfg.key_env,
         timeout=timeout,
@@ -806,6 +952,9 @@ def _llm(raw: object) -> LlmCfg:
         reasoning_effort=reasoning_effort,
         temperature=temperature,
         share_pdf_text=share_pdf_text,
+        max_body_chars_explicit=max_body_chars_explicit,
+        api_format=api_format,
+        temperature_explicit=temperature_explicit,
     )
 
 
@@ -835,6 +984,14 @@ def _investigator_llm(raw: object) -> InvestigatorLlmCfg:
         if type(t_raw) is not int or t_raw < 0:
             raise ValueError("[investigator_llm].timeout must be an integer >= 0")
         timeout = t_raw if t_raw > 0 else None
+    max_body_chars: int | None = None
+    if "max_body_chars" in raw:
+        mb_raw = raw["max_body_chars"]
+        if type(mb_raw) is not int or mb_raw < 1 or mb_raw > MAX_CONFIGURED_BODY_CHARS:
+            raise ValueError(
+                f"[investigator_llm].max_body_chars must be an integer between 1 and {MAX_CONFIGURED_BODY_CHARS}"
+            )
+        max_body_chars = mb_raw
     max_tokens: int | None = None
     if "max_tokens" in raw:
         mt_raw = raw["max_tokens"]
@@ -855,30 +1012,59 @@ def _investigator_llm(raw: object) -> InvestigatorLlmCfg:
     reasoning_effort = _parse_reasoning_effort(
         raw.get("reasoning_effort", ""), "investigator_llm"
     )
+    api_format = _parse_api_format(raw.get("api_format"), "investigator_llm", allow_empty=True)
     temperature: float | None = None
     temperature_omit = False
     if "temperature" in raw:
         temperature, temperature_omit = _parse_temperature(
             raw["temperature"], "investigator_llm"
         )
+    concurrency = raw.get("concurrency", InvestigatorLlmCfg.concurrency)
+    if (
+        type(concurrency) is not int
+        or concurrency < 1
+        or concurrency > MAX_INVESTIGATOR_CONCURRENCY
+    ):
+        raise ValueError(
+            f"[investigator_llm].concurrency must be an integer between 1 and {MAX_INVESTIGATOR_CONCURRENCY}"
+        )
     return InvestigatorLlmCfg(
         base_url=str(raw.get("base_url", "")).strip(),
         model=str(raw.get("model", "")).strip(),
         key_env=str(raw.get("key_env", "")).strip(),
         timeout=timeout,
+        max_body_chars=max_body_chars,
         max_tokens=max_tokens,
         max_steps=max_steps,
         wall_clock_s=float(wall_clock_s),
         reasoning_effort=reasoning_effort,
         temperature=temperature,
         temperature_omit=temperature_omit,
+        api_format=api_format,
+        concurrency=concurrency,
     )
 
 
 def effective_investigator_llm(cfg: Config) -> LlmCfg:
-    """Resolve the effective LlmCfg for Phase-2 lanes, falling back field-by-field to `cfg.llm`."""
+    """Resolve the effective LlmCfg for Phase-2 lanes, falling back field-by-field to `cfg.llm`.
+
+    When `[investigator_llm].max_body_chars` is omitted, preserve any explicit `[llm].max_body_chars`
+    (including small local-model limits and explicit data-sharing bounds); otherwise default
+    independently to `DEFAULT_INVESTIGATOR_MAX_BODY_CHARS` (48,000).
+    """
     inv = getattr(cfg, "investigator_llm", None) or InvestigatorLlmCfg()
     base = cfg.llm
+    eff_base_url = (inv.base_url or "").strip() or base.base_url
+    inv_fmt = (getattr(inv, "api_format", "") or "").strip().lower()
+    base_fmt = (getattr(base, "api_format", "auto") or "auto").strip().lower() or "auto"
+    url_overridden = bool((inv.base_url or "").strip() and (inv.base_url or "").strip() != (base.base_url or "").strip())
+    if inv_fmt:
+        eff_api_format = inv_fmt
+    elif url_overridden:
+        eff_api_format = "auto"
+    else:
+        eff_api_format = base_fmt
+    eff_resolved_fmt = resolve_api_format(eff_base_url, eff_api_format)
     eff_timeout = (
         int(inv.timeout)
         if (inv.timeout is not None and int(inv.timeout) > 0)
@@ -889,25 +1075,47 @@ def effective_investigator_llm(cfg: Config) -> LlmCfg:
         if inv.max_tokens is not None
         else base.max_tokens
     )
+    inv_body = getattr(inv, "max_body_chars", None)
+    base_body = int(getattr(base, "max_body_chars", DEFAULT_LLM_MAX_BODY_CHARS) or DEFAULT_LLM_MAX_BODY_CHARS)
+    base_body_explicit = bool(
+        getattr(base, "max_body_chars_explicit", False)
+        or base_body != DEFAULT_LLM_MAX_BODY_CHARS
+    )
+    if inv_body is not None:
+        eff_max_body_chars = int(inv_body)
+    elif base_body_explicit:
+        eff_max_body_chars = base_body
+    else:
+        eff_max_body_chars = DEFAULT_INVESTIGATOR_MAX_BODY_CHARS
     eff_effort = (
         (getattr(inv, "reasoning_effort", "") or "").strip().lower()
         or (getattr(base, "reasoning_effort", "") or "").strip().lower()
     )
     if getattr(inv, "temperature_omit", False):
         eff_temperature: float | None = None
+        eff_temp_explicit = True
     elif getattr(inv, "temperature", None) is not None:
         eff_temperature = float(inv.temperature)
+        eff_temp_explicit = True
+    elif eff_resolved_fmt == "anthropic" and (url_overridden or inv_fmt == "anthropic"):
+        eff_temperature = None
+        eff_temp_explicit = False
     else:
         eff_temperature = getattr(base, "temperature", 0.0)
+        eff_temp_explicit = bool(getattr(base, "temperature_explicit", False))
     return LlmCfg(
-        base_url=(inv.base_url or "").strip() or base.base_url,
+        base_url=eff_base_url,
         model=(inv.model or "").strip() or base.model,
         key_env=(inv.key_env or "").strip() or base.key_env,
         timeout=eff_timeout,
-        max_body_chars=base.max_body_chars,
+        max_body_chars=eff_max_body_chars,
         max_tokens=eff_max_tokens,
         reasoning_effort=eff_effort,
         temperature=eff_temperature,
+        share_pdf_text=getattr(base, "share_pdf_text", True),
+        max_body_chars_explicit=bool(inv_body is not None or base_body_explicit),
+        api_format=eff_api_format,
+        temperature_explicit=eff_temp_explicit,
     )
 
 

@@ -25,14 +25,28 @@ spam = "Junk"
 # Optional Sent and Archive folder overrides (leave unset or "" / "auto" to discover via RFC 6154 SPECIAL-USE).
 # sent = ""
 # archive = ""
+# Optional custom IMAP folders searched read-only by Stage-2 investigations (up to 5 total merged with Portal approvals).
+# Trash, Junk/Spam, Drafts, and Quarantine folders are always excluded regardless of config.
+# context_extra = ["Clients/KeyVendors", "Receipts"]
+# Folders (and child paths) always excluded from Stage-2 history, refetch, and Context-folder discovery.
+# context_exclude = ["Personal/Private", "Newsletters"]
+# Automatically discover active non-system IMAP folders for optional opt-in approval in Portal -> Learning (default true).
+# auto_discover_context_folders = true
 
 [llm]
-# Any OpenAI-compatible Chat Completions endpoint (OpenAI, Ollama Cloud, DeepInfra, OpenRouter, LiteLLM, local Ollama).
+# Any OpenAI-compatible Chat Completions endpoint (OpenAI, Ollama Cloud, DeepInfra, OpenRouter, LiteLLM, local Ollama)
+# or native Anthropic Messages API (https://api.anthropic.com/v1 with key_env = "ANTHROPIC_API_KEY").
 base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
 key_env = "OPENAI_API_KEY"
+# Optional API wire format: "auto" (default; selects Anthropic for api.anthropic.com or /messages URLs) | "openai" | "anthropic"
+# api_format = "auto"
 timeout = 45
-max_body_chars = 6000
+# Stage-1 body character budget (default 24000; lower for small-context local models or tighter token budgets).
+# Leave commented out to use defaults (24000 Stage 1 / 48000 Stage 2); setting [llm].max_body_chars explicitly
+# also caps [investigator_llm] unless overridden there. Messages exceeding [llm].max_body_chars set
+# body_truncated_phase1 (fail-closed) and route to Stage 2.
+# max_body_chars = 24000
 # Set max_tokens = 0 to omit the cap (recommended for reasoning models whose thinking tokens count against completion_tokens).
 max_tokens = 2000
 # Optional reasoning effort for frontier or hybrid reasoning models: "" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
@@ -47,11 +61,13 @@ max_tokens = 2000
 # [investigator_llm]
 # model = "glm-5.4"
 # timeout = 180
+# max_body_chars = 48000 # Stage-2 initial body budget (default 48000 if unset in both sections); tails fetched via read_email_body_segment
 # max_tokens = 0
 # reasoning_effort = "high"
 # temperature = "omit"
 # max_steps = 8          # capped at 10 steps
 # wall_clock_s = 300.0   # worker lease and stale-hold timers automatically align above wall_clock_s
+# concurrency = 1        # per-mailbox Stage-2 worker threads (default 1, range 1..4; raise only if your provider allows more concurrent sessions)
 
 # Optional mailbox role context and policy preset.
 # Gives the AI accurate background about what normal mail looks like for this mailbox without
@@ -60,6 +76,8 @@ max_tokens = 2000
 # [mailbox_profile]
 # policy_preset = "balanced"
 # role_description = "Personal household inbox; routine utility bills, school, and club mail are normal."
+# Narrow Round-2 reassessment for promotional newsletters misclassified as payment asks: "enabled" (default) | "shadow" | "disabled"
+# newsletter_payment_reassessment = "enabled"
 
 [actions]
 # Safe rollout ramp: "dark" (observe-only), "card_only" (cards & alerts only, no automatic IMAP writes),
@@ -120,3 +138,13 @@ review_score = 8.0
 # via smtp.auth= by your own edge (never From: alone).
 # [skip_review]
 # addresses = []
+
+# Optional: per-mailbox inline brand additions (v2026.12.25+: merged ADDITIVELY on top of
+# instance.toml's [brands].packs and [brands].custom_file by default).
+# Configure `packs` and `custom_file` in instance.toml; use `names` and `[brands.domains]` here.
+# Set replace_instance_packs = true only if this mailbox should replace instance packs completely.
+# [brands]
+# replace_instance_packs = false
+# names = ["My Company"]
+# [brands.domains]
+# "My Company" = ["mycompany.example"]

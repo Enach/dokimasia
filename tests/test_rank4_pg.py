@@ -477,6 +477,7 @@ class Rank4Upgrade(ProfileFixture, unittest.TestCase):
         constraints = "SELECT oid,pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='profile_action_receipt'::regclass ORDER BY oid"
         receipt_constraints = self.query(constraints)
         self.assertEqual(self.query(deployed.REVIEW_V4_PHASE_SQL), [('post-017',)])
+        self.assertEqual(self.query(deploy_cli.REVIEW_V4_PHASE_PROBE_SQL), [('t|post-017',)])
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)
             lockfile = run / 'watch.lock'
@@ -535,9 +536,9 @@ class W1MigrationLedgerPg(ProfileFixture, unittest.TestCase):
         import shutil
         from dokimasia.store import discover_migrations, migrate_schema, verify_migrations
 
-        # 1. Migrations 001..033 applied by fixture -> verify is green and phase is post-017.
+        # 1. Migrations 001..037 applied by fixture -> verify is green and phase is post-017.
         expected = discover_migrations()
-        self.assertEqual([m['version'] for m in expected], list(range(1, 34)))
+        self.assertEqual([m['version'] for m in expected], list(range(1, 38)))
         with self.admin.cursor() as cur:
             self.assertEqual(verify_migrations(cur), [])
             self.assertEqual(deployed.read_rollback_phase(cur), 'post-017')

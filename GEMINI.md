@@ -26,18 +26,19 @@ Follow [`docs/architecture.md`](docs/architecture.md), [`CONTRIBUTING.md`](CONTR
 - Keep docs-only commits outside attested release candidates (`docs/development-flow.md`) and never fast-forward `main` ahead of building the attested candidate image (causes `unrecorded-drift`).
 
 ## Verification & Pre-Live Review
-- Run before pushing (unset proxy env vars only for loopback HTTP test fixtures):
-  - `ruff check dokimasia scripts tests`
-  - `env -u HTTP_PROXY -u http_proxy python3 -m unittest discover -s tests -t .` *(PG-dependent tests skip without `DOKIMASIA_DSN`)*
-  - `env -u HTTP_PROXY -u http_proxy python3 scripts/test_disposable_pg.py`
-  - `python3 scripts/oss_privacy_audit.py --strict-export`
-  - `python3 scripts/validate_detection_packs.py --json`
-  - `python3 scripts/replay_gap_suite.py --benchmark`
-  - For scoring/baseline/triage changes: `python3 scripts/replay_false_positives.py`
+- **Tiered verification (never run both `unittest discover` and `test_disposable_pg.py` — `test_disposable_pg.py` already runs every `tests/test_*.py` module in parallel):**
+  - **Tier 0 (inner loop, `<15s`):** `ruff check dokimasia scripts tests`, targeted `python3 -m unittest tests/test_<module>.py` (or `env -u HTTP_PROXY -u http_proxy python3 scripts/test_disposable_pg.py --no-pg` without Docker), and `python3 scripts/eval_precision_recall.py --baseline tests/fixtures/eval_baseline_manifest.json` when touching signals, baselines, or triage.
+  - **Tier 1 (before pushing a PR to `dev`):**
+    - `ruff check dokimasia scripts tests`
+    - `env -u HTTP_PROXY -u http_proxy python3 scripts/test_disposable_pg.py`
+    - `python3 scripts/oss_privacy_audit.py --strict-export`
+    - `python3 scripts/validate_detection_packs.py --json`
+    - `python3 scripts/eval_precision_recall.py --baseline tests/fixtures/eval_baseline_manifest.json` *(runs `replay_gap_suite --benchmark`, `replay_false_positives`, and anonymized field-archetype regression cases together)*
+  - **Tier 2 (`dev -> main` release candidate):** Full `test_disposable_pg.py --coverage`, `measure_processing.py`, multi-arch Docker + Trivy + CodeQL, and exact-SHA batch `code-review`. Fold version bump & release notes directly onto `dev` before opening `dev -> main` (no standalone `chore/release` PR needed).
   - For attested operator verification: `python3 scripts/dokimasia-deploy.py verify`
-- Run the dedicated **read-only** `code-review` skill (`.agents/skills/code-review/SKILL.md`), read-only `code-reviewer` subagent, or read-only `/swarm` verifier against the **exact candidate commit SHA** before merging into `dev` and as a final batch audit on `dev -> main` before merging or releasing.
+- Run the dedicated **read-only** `code-review` skill (`.agents/skills/code-review/SKILL.md`), read-only `code-reviewer` subagent, or read-only `/swarm` verifier against the **exact candidate commit SHA** before merging into `dev` (diff-focused) and as a final batch audit on `dev -> main` before merging or releasing.
 - Never push, merge to `dev` or `main`, or deploy without explicit human approval.
 
 ## Release Documentation
-- Write every `docs/releases/vYYYY.M.N.md` (and `vYYYY.M.N.P`) release note from [`docs/releases/TEMPLATE.md`](docs/releases/TEMPLATE.md).
-- Describe changes in **plain, concrete language grouped by functionality**, state the **total PR count** in the opening summary, and place individual PR links only in **Pull Requests Included** at the bottom.
+- Write every `docs/releases/vYYYY.M.N.md` (and `vYYYY.M.N.P`) release note from [`docs/releases/TEMPLATE.md`](docs/releases/TEMPLATE.md) (and the `dokimasia-release-notes` skill), and use that file verbatim as the GitHub Release description.
+- Describe changes in **plain, concrete, friendly language grouped by functionality**, state the **total PR count** in the opening summary, include short indented **`*Example (fictional):*`** sub-bullets using RFC 2606 `.example` domains (never real people, private domains, or live-mail brands) to make user-facing changes immediately clear while showing the safety boundary that still holds, and place individual PR links only in **Pull Requests Included** at the bottom.

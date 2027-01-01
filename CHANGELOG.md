@@ -6,6 +6,164 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.26.1] — Autopay Ask Alignment, Same-Domain Payment Anchor Continuity & Review-Verify Resilience
+
+[Release notes](docs/releases/v2026.12.26.1.md) · [Upgrade guide](docs/updating.md)
+
+Standard in-place patch upgrade from `v2026.12.26` (Docker Compose >= 2.24.0; no new SQL migrations beyond `036-portal-overview-performance.sql`). Includes 3 pull requests (linked in the release notes).
+
+### Detection & Payment Continuity
+
+- **Stage 1 / Stage 2 `asks_for.payment` rubric alignment on autopay invoices:** Aligned Stage 2's prompt rubric in `dokimasia/investigator.py` with Stage 1 (`dokimasia/classify.py`) so automatic direct-debit (autopay) notices, prepaid invoices, administrative statements, and cost summaries set `asks_for.payment = false`. Narrowed `unresolved_sensitive_ask` to avoid false payment conflicts only when Stage 1 already identified a structured, non-truncated `autopay_or_prepaid` bill with invoice data or extracted accounts and zero anchor changes or pivots, while preserving all downstream payment/IBAN/compound veto gates and keeping `credentials`, `personal_data`, and `off_channel` unconditionally enforced.
+- **Authenticated same-domain sibling payment anchor continuity & Portal context:** Added mailbox-scoped `Store.domain_payment_anchors(...)` (`dokimasia/scoped_ledger.py`), `bills.sibling_anchor_auth_satisfied(...)`, and `sibling_anchors` support in `bills.payment_deviation(...)` for non-shared authenticated business domains (`DMARC=pass`, aligned `DKIM=pass` with non-failing DMARC, or local submission). Exact-sender anchors retain full precedence, domain-wide revocations always dominate fail-closed (including live revocations in Stage 2), `observed` sibling anchors never transfer across addresses, and freemail/shared/multi-tenant domains are excluded. Stage-2 ToolBelt exposes sibling anchors (`domain_payment_anchors`) with opaque handles and redacted role labels, and Portal decision cards surface `sibling_verified_from` via the existing least-privilege `portal_payment_anchors` view with localized English, Dutch, and German confirmation copy.
+
+### Worker Reliability & Log Hygiene
+
+- **Resilient worker `review-verify` across missing folders & cooldown TTL (`dokimasia/worker_jobs.py`):** Tolerated missing or unselectable IMAP folder `SELECT` errors (such as legacy removed `AI Reviewed` folders) in `_verify_review_location_ro()` while continuing across deduplicated `AI Quarantine`, primary, `Junk`, `Trash`, and `INBOX` folders, recording `folder_missing=True` when all quarantine folders are absent, and still raising on zero selectable folders or genuine IMAP transport/auth/`SEARCH` failures. Added a 6-hour cooldown TTL (`REVIEW_VERIFY_MISSING_TTL_S`) for `moved_message_missing_in_review` entries and redacted stage reason codes in worker error logs.
+- **Non-blocking attachment coverage log hygiene (`dokimasia/main.py`):** Logged `WARNING: attachment payment coverage incomplete:` only for blocking gaps (`attachment_channel.has_blocking_coverage_gap(...)`), demoting benign non-blocking attachment buckets (such as `application/xml` e-invoices alongside PDFs) to `DEBUG` without altering stored `attachment_coverage` evidence.
+
+### Documentation
+
+- **Release template & v2026.12.26 documentation refresh:** Captured the plain-language, fictional `.example` release-note style in `docs/releases/TEMPLATE.md` and refreshed architecture, decision-flow, security, and commercial comparison documentation for `v2026.12.26`.
+
+---
+
+## [2026.12.26] — Sharper Investigation Grounding, Native Anthropic Claude Support, Smarter Stage-2 Queues & Faster Portal Overviews
+
+[Release notes](docs/releases/v2026.12.26.md) · [Upgrade guide](docs/updating.md)
+
+Standard in-place upgrade from `v2026.12.25` (Docker Compose >= 2.24.0; includes idempotent SQL migration `036-portal-overview-performance.sql`). Includes 6 pull requests (linked in the release notes). Final release of 2026 — thank you to everyone for your feedback, support, and contributions, and Happy New Year!
+
+### Detection Hardening, Link Recovery & Round-2 Newsletter Reassessment
+
+- **Cross-domain reply-route hardening & correspondence-only grounding:** Added `cross_domain_reply_to` detection, required correspondence-backed tool grounding (`_CORRESPONDENCE_GROUNDING_TOOLS`) rather than bare DNS lookups for clearing identity/route warnings, enforced blinded Round-2 handoffs (`round_handoff.py`), added Step-N evidence nudges, allowed Stage-2 clearance of `off_channel_sensitive_ask` callbacks on verified user-initiated `Sent` threads without credential/payment asks, and added a 4-mode grounding sensitivity audit (`scripts/replay_false_positives.py --sensitivity`).
+- **Link-heavy message recovery & attachment precision:** Reconstructed verified transient link and intake `link_history` evidence in Stage 2 for link-heavy emails with up to `500` links (`features.LINK_SCAN_LIMIT = 500`, `investigation_evidence.py`) beyond the 25-link snapshot cap, added `has_any_attachment(msg)` (including `message/rfc822` encapsulated attachments) and `eff_has_attachments` so inline CID logos do not skew attachment cues, and aligned `host_matches_sender_or_brand()`, `max_links`, and `card_intents` parity.
+- **Narrow Round-2 newsletter payment reassessment & deferred-learning hygiene:** Added `[mailbox_profile].newsletter_payment_reassessment` (`enabled` | `shadow` | `disabled`, default `enabled`) with strict deterministic gating (`asks_for_complete`, `_non_bill_payment_links_clean`, zero IBAN/invoice/attachment/payment-portal demands) for promotional newsletters misclassified as payment requests, and filtered Stage-2-cleared disputed asks (`disputed_asks_cleared`) when committing deferred thread turns and sender baselines (`_commit_deferred_thread_turn`, `_commit_deferred_learning`) while keeping Stage-1 audit records immutable.
+
+### Native Anthropic Messages API Support
+
+- **Pure-stdlib `/v1/messages` transport (`dokimasia/llm_transport.py`):** Added native Anthropic Messages API support across Stage 1 (`[llm]`), Stage 2 (`[investigator_llm]`), `call_structured`, `second_opinion`, and `ops` relation labeling with zero new third-party dependencies, `api_format = "auto" | "openai" | "anthropic"`, automatic prompt caching (`cache_control: {"type": "ephemeral"}`), `temperature = "omit"` support, thinking-block skipping, `max_tokens` retry handling, fail-closed refusal handling, and cache-token usage accounting (standard Console API keys only; OAuth/subscription auth excluded).
+- **Secret isolation & docs:** Kept `ANTHROPIC_API_KEY` isolated to worker containers (`dokimasia/service_env.py`), added redaction in `dokimasia/auto_update.py`, registered `dokimasia/llm_transport.py` in `dokimasia/integrity.py`, and documented Anthropic and mixed-provider setups in `docs/llm-providers.md`, `.env.example`, `docs/getting-started.md`, and `config/mailbox.example.toml`.
+
+### Stage-2 Queue Lifecycle & Portal Overview Performance
+
+- **Liveness-aware holds, priority queue & optional concurrency:** Updated `expire_stale_held_jobs` to respect active worker leases and live/catch-up progress while still failing closed with fallback alerts when stalled, prioritized human-requested and live mail ahead of historical catch-up in `claim_next_job`, added catch-up backpressure (`pending_job_count >= max(8, concurrency * 4)`), and added optional per-mailbox read-only Stage-2 worker concurrency (`[investigator_llm].concurrency = 1..4`, default `1`) while preserving single-writer IMAP mutations.
+- **Migration `036` Portal indexes, narrow views & progressive pagination (`036-portal-overview-performance.sql`):** Added 12 composite/partial PostgreSQL indexes, recreated `flag_dashboard` with an index-friendly pre-filter, added 4 narrow least-privilege views (`portal_mail_stream_light`, `portal_investigator_outcomes`, `portal_mail_ocr_events`, `portal_mail_signals_light`) with per-mailbox `LATERAL` Top-N pagination and fail-open fallbacks, lowered initial list size to `20` on Mail Stream / Senders & Learning / Investigated, and added localized **Show more** (`20` / `50` / `100`) controls and off-screen `content-visibility: auto`.
+
+---
+
+## [2026.12.25] — Brand Packs v2, Exact Phishing URL Matching & Field Detection Precision
+
+[Release notes](docs/releases/v2026.12.25.md) · [Upgrade guide](docs/updating.md)
+
+Standard in-place upgrade from `v2026.12.24` / `v2026.12.24.1` (Docker Compose >= 2.24.0; includes idempotent SQL migration `035-public-intel-v2-url-hashes.sql`). Includes 6 pull requests (linked in the release notes). **Behavioral note:** per-mailbox `[brands]` settings now inherit additively on top of `instance.toml` by default (`replace_instance_packs = true` restores legacy replacement behavior).
+
+### Exact URL Threat Intelligence & Feed Freshness
+
+- **Versioned exact phishing URL SHA-256 matching (`035-public-intel-v2-url-hashes.sql`):** Added `dokimasia.public_threat_url_hash` (`dokimasia_ops` RW, `dokimasia_worker` / `dokimasia_mailbox_worker_base` / `dokimasia_backup` `SELECT`, zero privileges for `dokimasia_cards` and `dokimasia_monitor`) and `public_intel.canonicalize_url_v1()` hashing OpenPhish URLs locally **before** shared-host and IP exclusions (preserving path case, query strings, non-default ports, and `#/` SPA routes while stripping userinfo and per-victim `#fragment` lures, rejecting IPv6 zone IDs and non-HTTP schemes). Exact URL hits (`public_intel_url_exact`) remain non-lowerable Level-3 phishing quarantine across HTML/plain links (including shared platforms like `docs.google.com`, `pages.dev`, `bit.ly`, and IP literals) with zero false matches on benign sibling URLs and zero raw URLs or SHA-256 digests stored in evidence, handoff, Portal, or logs. QR, OCR, and attachment links continue to supply host-level evidence.
+- **Bare-host demotion & grounded soft public-intel clearance:** Demoted single-feed bare OpenPhish host matches (`openphish_host`) to Level-1 `review` so a single compromised page on an SMB domain does not auto-quarantine unrelated legitimate mail. Unified threat-intel adjudication (`classify_public_intel()`) ensures exact URL hits, corroborated hosts, and legacy/unparseable/missing-evidence hits stay unconditionally blocked while soft hits (`disposable_email`, `openphish_host`, `openphish_multi_tenant_host`) clear in Stage 2 only with affirmative sender- or host-specific proof (`Sent`/two-way history for disposable senders; exact flagged host in `link_history` for link hits) and never auto-observe first-time IBANs.
+- **Successful-snapshot feed TTL, pruning & feature-flag gating:** Feed freshness is now anchored strictly to the last successful sync (72h TTL for OpenPhish, 14d for disposable email, distinguishing `fresh`, `failing_usable`, `expired`, `never_synced`, and `disabled`) with automatic >30d inactive row pruning inside `replace_feed()`, consistent `[features].public_intel_feeds = false` gating across sync/lookup/Portal, and non-fatal feed health visibility in `ops` and Portal Statistics.
+- **Unified shared/multi-tenant host classifier:** Consolidated `features.classify_shared_host()` / `is_shared_or_multi_tenant_host()` across multi-tenant suffixes (including `blob.core.windows.net`), abused-SaaS domains, open & brand shorteners, shared roots, and freemail/shared mailbox domains, wired into RDAP, passive intel, aged-domain proofs, and canonical website IBAN verification so shared platforms short-circuit with zero quota spend while dedicated SMB and exclusive brand domains remain unaffected.
+
+### Brand Packs v2, Capability Separation & Risk-Tiered Lookalikes
+
+- **Brand Packs v2 schema & `BrandRegistry` (`global`/`nl`/`de`, 97 brands):** Migrated built-in brand packs to `pack_version: 2`, `pack_type: "brands"`, consolidating `brand_domains.VERIFIED` as a thin compatibility projection over `BrandRegistry`. Separated exclusive sender `domains` from `shared_service_domains`, `shortener_domains`, built-in ICANN `.brand` TLDs (`.amazon`, `.amex`, `.google`, `.microsoft`, `.apple`), and risk `tier` (`critical`, `high`, `standard`), with parity validation ensuring custom packs can never weaken built-in exclusive protection or assert arbitrary `.tld` suffixes.
+- **Order-independent tier-aware lookalikes & acronym precision:** Overlapping lookalike matches now resolve by strongest applicable tier independently of pack order; strict same-SLD different-TLD matches on `standard`-tier brands soften to `lookalike_domain_soft` under verified `DMARC=pass` with zero lure/body-claim cues and re-harden in `escalation.py` if sensitive asks emerge. Short brand acronyms (e.g. `ING`, `NS`, `KPN`, `AOK`) use raw-case precision to distinguish genuine acronyms from honorifics (`Ing.`) and prose while catching obfuscation.
+- **Additive mailbox `[brands]` inheritance & PG17 RLS approvals:** Per-mailbox inline `[brands]` additions (`names`, `[brands.domains]`) now inherit additively on top of `instance.toml`'s `[brands]` (`packs` and `custom_file`) by default (with isolated worker mount parity in `service_env.py` and opt-out via `replace_instance_packs = true`). Fixed `brand_candidates.py` pending keys for PG17 `RESTRICTIVE` RLS mailbox isolation, scoped carrier taxonomy caching to the active registry, and added a read-only Approved Brand Domains section in **Portal → Senders & Learning** backed by mailbox-scoped `dokimasia.meta` approvals.
+
+### Field Detection Precision & Operations Reliability
+
+- **Field-driven false-positive fixes:** Normalized benign trailing punctuation, optional `www.`, tracking query, and non-sensitive bare-root direct self-link formatting variants in `extract_link_occurrences()` without weakening click-tracker, subdomain, multi-tenant, or open-redirect hard checks; stopped passive `autopay_or_prepaid` notifications (with no invoice data, IBANs, or payment asks) from poisoning `is_payment_context()` and Stage-2 vetoes; recognized verified ICANN `.brand` TLDs across `brand_mismatch` and link checks; and clarified Stage-2 prompt guidance so non-contradictory `verify_sender_website_iban` HTTP 404 responses do not trigger self-downgrades before Python's deterministic IBAN safety contract runs.
+- **Deployment & attested cutover fixes:** Resolved the `admin` cutover deadlock during self-recreation, eliminated post-deploy `ops` health flaps, and aligned least-privilege proof queries (`scripts/dokimasia-release-train.py`) including `dokimasia.public_threat_url_hash`.
+
+---
+
+## [2026.12.24.1] — Auto-Update Backup Role Probe, Schema Phase Check & Failure Backoff
+
+[Release notes](docs/releases/v2026.12.24.1.md) · [Upgrade guide](docs/updating.md)
+
+Patch release fixing pre-migration auto-update role probing, schema phase ledger consistency checks, and retry-loop backoff on backup failures (Docker Compose >= 2.24.0; no new SQL migrations beyond `v2026.12.24`). Includes 3 pull requests (linked in the release notes), featuring Dokimasia's first official external community contribution from [@wndi1130-dot](https://github.com/wndi1130-dot).
+
+### Auto-Update & Deployment Reliability
+
+- **Fix `dokimasia_backup` pre-migration login probe (`::text` vs `'t'`):** Updated `_check_backup_role_login()` to emit explicit `'t'` / `'f'` / `'missing'` via `CASE WHEN rolcanlogin THEN 't' ELSE 'f' END` instead of `rolcanlogin::text` (which PostgreSQL formats as `'true'`/`'false'`), unblocking pre-migration auto-update preflight on healthy `dokimasia_backup` roles.
+- **Fix `review_v4_phase()` schema ledger consistency check:** Updated `scripts/dokimasia-deploy.py` to emit explicit `'t'`/`'f'` via `CASE WHEN to_regclass('dokimasia.schema_migration') IS NOT NULL THEN 't' ELSE 'f' END` and fail closed on unexpected values so the `MAX(version)` consistency check is no longer silently skipped.
+- **Exponential backoff for repeated unblocked backup failures:** Repeated unblocked `BackupError` (`status = "failed"`) outcomes on the same candidate SHA now persist exponential backoff (`15m` scaling up to `6h`, cleared via `--clear-blocked`, a new candidate SHA, a successful update, or a permanent SHA block) across check, spawn, and outcome cycles so pre-migration failures cannot tight-loop spawning `auto-updater-*` containers or collide with `watch.lock`.
+
+---
+
+## [2026.12.24] — Paced VirusTotal Follow-Up, Consent-Gated Context Folders & Digest-Verified Refetch
+
+[Release notes](docs/releases/v2026.12.24.md) · [Upgrade guide](docs/updating.md)
+
+Standard in-place upgrade from `v2026.12.20` through `v2026.12.23` (Docker Compose >= 2.24.0; includes idempotent SQL migrations `033-vt-deferred-queue.sql` and `034-context-folders.sql`). Includes 8 pull requests (linked in the release notes).
+
+### VirusTotal Coverage & Durable Late-Hit Protection
+
+- **Cache-first priority host ranking (up to 12 candidates) & fail-closed click-tracker coverage:** Round 1 now sweeps the local VirusTotal cache across up to 12 canonicalized public hosts from body links, QR/OCR/attachments, and eligible brand candidates before spending live API quota, then ranks remaining cold hosts deterministically (`anchor mismatch → URL shortener → QR/OCR/attachment → unfamiliar host → familiar first-party/brand → click tracker`). Unchecked or deferred click-tracker hosts stay fail-closed while unrelated `live_budget` deferrals no longer cause false newsletter link-coverage failures.
+- **Async rate-paced 10-host follow-up & durable late-hit escalation (`033-vt-deferred-queue.sql`):** Cold hosts beyond Round 1's 3 immediate live slots queue atomically inside the intake transaction for paced background domain-only lookups (`<= 1 req / 16s`, reserving at least 1 of 4 rolling-minute slots for fresh intake, hard cap of 10 total live requests per delivery) across multi-mailbox deployments. Credible late malicious hits record a durable delivery-keyed escalation drained by the single-writer mailbox daemon independently of Stage 2, veto/reverse prior learning credit, block stale Stage-2 clears (`warning_superseded`), and defer positive learning and `Dokimasia-Checked` markers while VirusTotal checks remain pending.
+
+### Custom IMAP Context Folders, Discovery & Reversible Learning
+
+- **Configured custom history folders & Stage-2 hardening:** Added `[folders].context_extra`, `[folders].context_exclude`, and `[folders].auto_discover_context_folders` with non-overridable hard exclusions for `Junk`/`Spam`, `Trash`/`Deleted`, `Drafts`, `Quarantine`, and `\Noselect`/`\NonExistent`. Fixed empty-list fallback (`preferred=()` now runs zero searches), restricted `direction="sent"` and solicitation proofs strictly to the exact resolved `Sent` folder (blocking lookalikes like `Projects/Sent`), added Gmail `\All` label-exclusion filtering, enforced timezone-invariant `INTERNALDATE` pre-delivery guards, and masked custom folder names behind opaque roles (`custom_1..custom_5`) in Stage-2 prompts and diagnostics.
+- **Hybrid folder discovery & Portal `/leren` Context folders panel (`034-context-folders.sql`):** Read-only `LIST` + `STATUS` discovery across Dovecot (`.`/`/`), Fastmail, and Gmail (with `\All` deduplication) surfaces active folders in a localized (EN/NL/DE) **Context folders** panel on `/leren` backed by a least-privilege view (`portal_context_folders`) and `SECURITY DEFINER` RPC (`portal_set_context_folder_status`) with zero base-table DML for `dokimasia_cards` and PG17 `RESTRICTIVE` RLS for workers. Users can approve folders as **Context only**, **Context + Learning**, **Exclude** (vetoing duplicate TOML extras), or **Reset**, with automatic approval suspension on folder disappearance or `UIDVALIDITY` reset.
+- **Intake-bound fast-move verification & centralized reversal:** Folders explicitly approved for **Context + Learning** waive the 15-second archive dwell floor for confirmed post-delivery moves from `INBOX` (solving 5-minute poll intervals vs rapid manual/client filing) while verifying `dokimasia.mail` intake records, `delivery_sha256` digests, `INBOX` disappearance, burst limits, and `_mail_archive_eligible`, and excluding direct server-side Sieve bypasses and concurrent copies. Synthetic copies align on `baseline.mid_hash` via `insert_mailbox_msg_copy_if_absent` (`folder_class='other'`) with exact ownership tracking; centralized IMAP-free reversal in `profile_observation` revokes owned `'archive'` and `'other'` copies across `review_spam`, `junk_transition`, manual `spam_to_junk`, Stage-2 upgrades, and delayed VirusTotal hits without deleting independently harvested rows or human labels.
+
+### Stage-2 Missing-Mail Reliability, CI & Maintenance
+
+- **Digest-verified read-only refetch & strict fail-closed `message_unavailable` handling:** Stage 2 now refetches moved messages across `INBOX`, Quarantine, `Archive`, and up to 5 allowed custom context folders with mandatory SHA-256 verification against the intake delivery digest. When a mail vanishes before Stage 2 finishes, Dokimasia cleanly skips impossible `INBOX` IMAP flag mutations while preserving required Portal review cards, suppressing `fallback_alert` strictly for ordinary soft `level=1` (`phase1_review`-only) deliveries with verified terminal removal proof.
+- **Faster test/eval loops, lean `dev` CI & runtime dependency refresh:** Added P1–P3 test speedups, `--no-pg` mode, anonymized field-archetype synthetic evaluation & precision/recall gating, lean `dev` PR CI with tag digest promotion and path-aware CodeQL, and bumped the `/deploy` Python base image from `3.14.10-slim-trixie` to `3.14.11-slim-trixie`.
+
+---
+
+## [2026.12.23] — Blinded Two-Round Investigation, Full-Body Coverage & Grounded Context
+
+[Release notes](docs/releases/v2026.12.23.md) · [Upgrade guide](docs/updating.md)
+
+Standard in-place upgrade from `v2026.12.20` through `v2026.12.22` (Docker Compose >= 2.24.0; no new SQL migrations or Compose schema changes). Includes 6 pull requests (linked in the release notes).
+
+### Two-Round Architecture & Prompt Calibration
+
+- **Blinded independent Round-1 to Round-2 handoff:** Added `dokimasia/round_handoff.py` separating delivery binding, an allowlisted `IndependentModelView` (deterministic facts, pre-model observations, and permitted message content — completely excluding Round-1 AI verdict, confidence, reasons, and model-derived labels), Python-only adjudication inputs, and transient private evidence. Stage 2 now judges messages independently without anchoring bias while Python enforces all authoritative Round-1 floors, asks, and vetoes.
+- **Aligned multilingual prompts & grounded evidence boundaries:** Aligned English, Dutch, and German Stage-1 prompts to extract category, org fit, asks, payment kind, and bill evidence before verdict and confidence with explicit confidence-band calibration guidance. Stage-2 prompts now request independent `asks_for`, `pivot_detected`, and `iban_context_logical` findings; unresolved material sensitive asks missed in Stage 1 block silent clearance (`unresolved_sensitive_ask`), empty baselines no longer count as positive grounding, and one bounded evidence-reminder turn is offered when a first-turn `safe` answer lacks tool grounding.
+
+### Full-Body Coverage & Inspection Safety
+
+- **Expanded configurable body budgets (`24,000` / `48,000` chars) & `read_email_body_segment`:** Raised defaults to `24,000` characters for `[llm].max_body_chars` and `48,000` characters for `[investigator_llm].max_body_chars` (preserving any explicitly configured `[llm].max_body_chars` when `[investigator_llm].max_body_chars` is omitted) against a `131,072`-character deterministic scan ceiling. Messages exceeding the Stage-1 limit are explicitly flagged `body_truncated_phase1` (`inspection_incomplete`) and routed to Stage 2, where the new read-only `read_email_body_segment` tool fetches remaining body ranges; clearance requires full contiguous `[0, total_chars)` coverage and never resolves deterministic truncation.
+- **Fail-closed review lifecycle & authenticated bulk-header suppression:** Preserved `body_truncated_phase1` through hold-alert expiry and fallback paths, and restricted bulk-header suppression (`List-Unsubscribe` / `Precedence: bulk`) to messages with verified `DMARC=pass` (or validated local submission / local MTA injection).
+
+### Grounded Context, Contextual Signals & Website IBAN Proof
+
+- **Enriched pre-delivery PostgreSQL & IMAP context:** Expanded Stage-2 `get_baselines_and_payments` with trusted pre-delivery receipt cutoffs (`prior_mail_summary`, `ledger_bills` with opaque IBAN handles, live `payment_anchors` supporting verified vendor IBAN rotation while keeping revocations authoritative, display-name collisions, review feedback, reputation, and trusted link/sister domains) strictly behind authorized read-only tools under the anti-exfiltration taint latch. Upgraded `Sent` solicitation lookup to `OR TO/CC` with automatic fallback, exact recipient checks, and UTF-8/NFKD search fallback (`inconclusive=true` on folded misses).
+- **Round-1 contextual sensors & bounded sender posture:** Added contextual `cross_domain_reply_to` and `cold_attachment_open_limited` investigation triggers, propagated verified attachment-only public link hosts to Stage-2 passive intel, and added cache-first + bounded (`<=2s`) selective live RDAP/DNS sender domain posture on cold custom domains (strictly main-thread DB cache/quota, never spending CT quota in Round 1, preserving distinct `rdap_young` vs `ct_young` enforcement).
+- **Complete 7-path canonical website IBAN proof ordering:** Reordered official-site canonical IBAN fetches to `/contact`, `/betalen`, `/factuur`, `/impressum`, `/`, `/over-ons`, `/about` with `MAX_CANONICAL_FETCHES = 7` and `MAX_SEARCH_CANDIDATES = 3` under the existing 25/day budget so zero working proof paths are displaced.
+
+### Performance & Reliability
+
+- **Scoped per-delivery parse caching:** Cached `dsn_report_info`, 2-level `body_analysis`, `extract_links`, and `extract_ordered_content_links` inside `features.message_decoding()` with defensive copies and exact soft-limit replay, cutting synthetic intake parse/analysis latency by `42.6%` at p50 (`94.89 ms → 54.42 ms`) and `54.1%` at p95 (`141.83 ms → 65.05 ms`) at a `69.9%` cache hit rate with bit-for-bit identical outputs.
+- **Dead inline AI cleanup & offline evaluations:** Removed provably unreachable retired inline second-opinion AI branches in `main.py` while preserving inline `flag_investigation` RDAP young-domain escalation and fallback evidence, and added offline-only evaluation suites for pending owner-approval proposals (`A2`, `A4`, `A6`, `A7`) with safe defaults retained in live runtime.
+
+## [2026.12.22] — Newsletter Link Safety, Custom Pack Mounts & Auto-Cleared Portal UX
+
+[Release notes](docs/releases/v2026.12.22.md) · [Upgrade guide](docs/updating.md)
+
+Standard in-place upgrade from `v2026.12.20` / `v2026.12.21` / `v2026.12.21.1` (Docker Compose >= 2.24.0; no new SQL migrations or Compose schema changes). Includes 5 pull requests (linked in the release notes).
+
+### Detection, Link Safety & Passive Intel
+
+- **Duplicate-link scanning for newsletters without weakening link checks:** A separate HTML5-decoded link occurrence scanner now inspects every `<a>`, `<area>`, and `<base>` link (including unquoted `href`, entity-encoded schemes, protocol-relative URLs, and image/area `alt` text) while keeping `extract_links()` indexing stable. Benign repeated links (such as an image and headline sharing the same click-tracking URL) no longer force soft bulk-newsletter wrappers into hard mismatches, while direct provider/approved-host suppression stays strict and any conflicting second URL label, differing subdomain, open-redirect query parameter, or occurrence truncation remains a hard warning.
+- **Mandatory opaque click-wrapper clearance ordering & clearer blockers:** The Stage-2 evidence contract now enforces opaque click-wrapper checks before every early-return clearance route (including website/context IBAN proofs, sent-folder proofs, org baselines, and domain age), records explicit diagnostic blocker reasons across schemas and EN/NL/DE translations, and guides the Investigator to check passive domain intel for both the sender domain and click-tracking host. Sensitive link terms and `dmarc == "pass"` requirements remain unchanged, and an observation-only RFC 8058 one-click unsubscribe verifier is available for diagnostics with zero live enforcement impact.
+- **Fail-closed Certificate Transparency truncation & retry reliability:** Truncated newest-first `crt.sh` responses (>256 KB) and malformed short JSON reads now return `unavailable` (`truncated`) on both cold lookups and warm PostgreSQL cache reads, eliminating false `ct_young` flags on mature domains without granting unearned maturity credit. Lookups now query `deduplicate=Y` under a single `5.0s` wall-clock deadline with at most one bounded retry on transient `502`/`503`/`504` responses.
+
+### Configuration & Isolation
+
+- **Restored custom brand and detection pack mounts:** Operators configuring `[brands].custom_file` or `[detection_packs].custom_{saas,tactic,taxonomy}_file` no longer hit startup `FileNotFoundError` after the `v2026.12.20` mount tightening. `config/custom/` is mounted read-only on `dokimasia` and `admin` only, isolated per-mailbox workers mount only their own effective pack files (with exact `[detection_packs]` inheritance parity), non-`admin`/non-worker services never receive pack mounts, and path/schema validation rejects host-absolute paths, Compose/YAML delimiters, traversal, symlinks, hidden files, `mailboxes/`, reserved config files, and missing files with actionable guidance.
+
+### Portal UX & Replay Tooling
+
+- **Auto-cleared Stage-2 verdict alignment in the portal:** Messages automatically cleared by Stage 2 (`soft_clear`, `iban_verified_clear`, `iban_observed_clear`) now display their final safe verdict, floor transition (`review → safe`), past-tense `No alert sent (cleared)` chip, and `Why this was cleared` heading across the mail stream, detail view, filters, and 7-day counts (EN/NL/DE), while keeping `keep_human` warnings unchanged and preserving initial triggers inside the collapsed audit drawer.
+- **Offline privacy-safe replay manifest comparator:** Added `scripts/compare_replay_manifests.py` to compare two local JSON or CSV replay manifests per case (`(suite, case_id)`), failing nonzero on swapped move/flag outcomes, lost warnings, missing/duplicate case IDs, changed or dropped fingerprints, relabeled classes, deferred clearances, or unverified moves without touching raw mail, addresses, or domains.
+
 ## [2026.12.21.1] — Attested Auto-Update Reliability
 
 [Release notes](docs/releases/v2026.12.21.1.md) · [Upgrade guide](docs/updating.md) · [Attested Operator Flow](docs/deployment-integrity-operations.md#schema-2-socketless--imap-free-operator_integrity-v202612201)

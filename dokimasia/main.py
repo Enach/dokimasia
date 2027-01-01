@@ -18,13 +18,13 @@ import signal
 import sys
 import time
 
-from . import actions, bills, card_intents, catchup, classify, clawback, escalation, features, policy, public_intel
+from . import actions, attachment_channel, bills, card_intents, catchup, classify, clawback, escalation, features, policy, public_intel
 from . import baseline as baseline_mod
 from . import decision_trace as trace, intake_trace
 from . import fp_domains
 from . import instance as _instance
 from . import investigator as investigator_mod
-from . import investigation_evidence, investigator_worker
+from . import investigation_evidence, investigator_worker, round_handoff
 from . import signals as sigmod
 from .config import (
     Config, KNOWN_QUARANTINE_FOLDERS, effective_investigator_llm, load_config, share_pdf_text_enabled,
@@ -33,7 +33,7 @@ from .imap_client import Mailbox
 from .store import Store
 from .profile_observation import Collector as ProfileCollector, PILOT as PROFILE_PILOT, mid_digest
 from . import profile_actions, profile_behavior, profile_learning
-from . import pipeline_metrics, relation_live, telemetry
+from . import pipeline_metrics, relation_live, telemetry, virustotal
 
 log = logging.getLogger("dokimasia")
 
@@ -306,7 +306,15 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     try:
         with telemetry.span("parse"):
             msg = features.parse_message(raw)
-            facts = features.sender_facts(msg, cfg.brands.names)
+            _brand_reg_cfg = getattr(cfg.brands, "registry", None)
+            if _brand_reg_cfg is not None:
+                facts = features.sender_facts(
+                    msg,
+                    _brand_reg_cfg.all_match_names,
+                    exact_case_acronyms=_brand_reg_cfg.exact_case_acronyms,
+                )
+            else:
+                facts = features.sender_facts(msg, cfg.brands.names)
             message_id = (msg.get("Message-ID") or "").strip()
             if unified_outbox and (len(msg.get_all('Message-ID', [])) != 1 or not mid_digest(message_id)):
                 message_id = ''  # ambiguous or missing identities cannot get an IMAP write
@@ -434,7 +442,11 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             thread_hist = []
             trace.check("thread_history", "skipped", "history_unavailable", level=thread_level)
     with telemetry.span("body"):
-        body_info = features.body_analysis(msg, cfg.llm.max_body_chars)
+        body_info = features.body_analysis(
+            msg,
+            cfg.llm.max_body_chars,
+            scan_chars=features.DETERMINISTIC_BODY_SCAN_CHARS,
+        )
     body = body_info["text"]
     from . import attachment_text
     empty_att_findings = {
@@ -480,17 +492,45 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                 if prev["quoted"] != item["quoted"] or item.get("quote_conflict"):
                     prev["quote_conflict"] = True
                 prev["quoted"] = bool(prev["quoted"] or item["quoted"])
+    raw_from_dom = str(facts.get('from_domain') or facts.get('registrable_domain') or '').strip().lower().rstrip('.')
+    from_tenant_reg = features.tenant_registrable_domain(raw_from_dom) if raw_from_dom else ''
+    icann_from_reg = str(facts.get('registrable_domain') or '').strip().lower().rstrip('.')
+    is_shared_pay_dom = bool(facts.get('freemail')) or any(
+        bool(d) and (baseline_mod.is_shared_sender_domain(d) or features.is_shared_mailbox_domain(d))
+        for d in (raw_from_dom, from_tenant_reg, icann_from_reg)
+    )
+    sibling_anchors = (
+        store.domain_payment_anchors(facts['from_addr'], from_tenant_reg)
+        if (
+            facts.get('from_addr')
+            and from_tenant_reg
+            and not is_shared_pay_dom
+            and hasattr(store, 'domain_payment_anchors')
+        )
+        else []
+    )
+    sibling_auth_ok = bool(not is_shared_pay_dom and bills.sibling_anchor_auth_satisfied(auth))
     payment = bills.payment_deviation(
-        list(body_accounts.values()) + attachment_accounts, store.payment_anchors(facts['from_addr']),
-        mailbox=cfg.imap.mailbox, from_addr=facts['from_addr'], message_id=message_id)
+        list(body_accounts.values()) + attachment_accounts,
+        store.payment_anchors(facts['from_addr']),
+        mailbox=cfg.imap.mailbox,
+        from_addr=facts['from_addr'],
+        message_id=message_id,
+        sibling_anchors=sibling_anchors,
+        sibling_auth_ok=sibling_auth_ok,
+    )
     payment['attachment_coverage'] = attachment_coverage
     if payment_body["truncated"]:
         payment['body_truncated'] = True
     intake_trace.payment_anchor(payment)
-    gaps = [r for r in attachment_coverage if r['status'] != 'ok']
-    if gaps:
+    gaps = [r for r in attachment_coverage if r.get('status') != 'ok']
+    if attachment_channel.has_blocking_coverage_gap(attachment_coverage):
+        blocking_gaps = [r for r in gaps if attachment_channel.is_blocking_coverage_entry(r)]
         log.warning('attachment payment coverage incomplete: %s',
-                    ','.join(r['status'] for r in gaps))
+                    ','.join(str(r.get('status') or '') for r in blocking_gaps))
+    elif gaps:
+        log.debug('attachment payment coverage non-blocking entries: %s',
+                  ','.join(f"{r.get('status')}:{r.get('mime_bucket', '')}" for r in gaps))
     # Decouple deterministic sensor scanning (LINK_SCAN_LIMIT) from prompt display (cfg.limits.max_links)
     # while keeping a look-ahead item so truncation past the deterministic scan ceiling stays fail-closed.
     scan_limit = max(cfg.limits.max_links, features.LINK_SCAN_LIMIT)
@@ -544,29 +584,108 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     thread_keys = (baseline_mod.own_domain_thread_keys(msg, facts["from_addr"])
                    if od_status else ())
     recent = store.own_domain_floor_recent(thread_keys) if thread_keys else False
-    from . import virustotal
     from . import brand_candidates
-    brand_sets = brand_candidates.approved_sets(store, cfg.brands.domains)
+    brand_base = getattr(cfg.brands, 'registry', None) or cfg.brands.domains
+    brand_sets = brand_candidates.approved_registry(store, brand_base)
     gate_args = dict(sets=brand_sets, authserv=cfg.imap.authserv_id,
                      history_hits=known['heard_from'], relation=relation, mailbox=cfg.imap.mailbox)
     domain = facts['registrable_domain']
+    trusted_link_hosts = store.trusted_link_hosts() if hasattr(store, 'trusted_link_hosts') else frozenset()
+    trusted_sister_domains = store.trusted_sister_domains() if hasattr(store, 'trusted_sister_domains') else frozenset()
+    att_link_hosts_all = list(attachment_findings.get('link_hosts') or ())
+    approved_trackers_for_sender = tuple(
+        h for s, h in trusted_link_hosts if str(s).strip().lower() == domain and h
+    )
+    familiar_hosts_for_sender = tuple(dict.fromkeys(
+        [*(b for a, b in trusted_sister_domains if str(a).strip().lower() == domain and b),
+         *(a for a, b in trusted_sister_domains if str(b).strip().lower() == domain and a)]
+    ))
+    qr_ocr_att_hosts = tuple(dict.fromkeys([*qr_hosts, *ocr_link_hosts, *att_link_hosts_all]))
     # Run four cheap gates before spending one shared VT host slot.
     possible = brand_candidates.eligible(msg, vt=[], require_vt=False, **gate_args)
     extra = {'extra_hosts': (domain,)} if possible else {}
+    vt_api_key_set = bool(os.environ.get("VIRUSTOTAL_API_KEY", "").strip())
+    vt_uv = 0
+    if hasattr(store, "uidvalidity"):
+        try:
+            vt_uv = int(store.uidvalidity(cfg.imap.mailbox) or 0)
+        except Exception:
+            vt_uv = 0
+    vt_follow_up_enabled = bool(
+        not dry_run
+        and cfg.actions.mode != 'dark'
+        and vt_api_key_set
+        and isinstance(store, Store)
+        and vt_uv > 0
+        and virustotal.deferred_queue_installed(store)
+    )
+    vt_delivery_key = (cfg.imap.mailbox, vt_uv, uid) if (vt_uv > 0 and uid > 0) else None
     with telemetry.span("virustotal") as step:
-        vt = virustotal.lookup(msg, store, own_domain=own_domain(cfg), **extra) if not dry_run else []
+        vt = (
+            virustotal.lookup(
+                msg,
+                store,
+                own_domain=own_domain(cfg),
+                links=all_links,
+                qr_ocr_att_hosts=qr_ocr_att_hosts,
+                sender_domain=domain,
+                familiar_hosts=familiar_hosts_for_sender,
+                approved_tracker_hosts=approved_trackers_for_sender,
+                follow_up_enabled=vt_follow_up_enabled,
+                delivery_key=vt_delivery_key,
+                **extra,
+            )
+            if not dry_run
+            else []
+        )
         failures = sum(item.get("status") not in {"ok", "unknown"} for item in vt)
         step.finish("partial" if failures else "ok" if vt else "skipped",
                     lookup_count=len(vt), cache_hits=sum(bool(item.get("cached")) for item in vt),
                     failures=failures)
+    vt_deferred_candidates = (
+        virustotal.deferred_candidates_from_lookup(vt) if vt_follow_up_enabled else []
+    )
+    vt_mode = "dry_run" if dry_run else ("enabled" if (vt_api_key_set or vt) else "disabled")
     candidates = brand_candidates.eligible(msg, vt=vt, **gate_args)
     link_hosts_local = list(dict.fromkeys(h for h in (features.safe_url_hostname(l["href"]) for l in all_links) if h))
-    att_link_hosts_all = list(attachment_findings.get('link_hosts') or ())
+    # HTML and plain-text `all_links` supply both exact URL-hash matching (`public_intel_url_exact`)
+    # and host-level matching; QR, OCR, and attachment links supply host-level evidence.
+    link_urls_local = [str(l["href"]) for l in all_links if isinstance(l, dict) and l.get("href")]
+    public_intel_enabled = True
+    try:
+        from . import instance as _instance
+        if _instance.has_explicit_instance():
+            public_intel_enabled = bool(_instance.current_instance().features.public_intel_feeds)
+    except Exception:
+        public_intel_enabled = True
     with telemetry.span("public_intel") as step:
-        pub_intel = public_intel.check_local(
-            store, domain, link_hosts_local + list(qr_hosts) + att_link_hosts_all + ocr_link_hosts,
-        )
-        step.finish("ok", matched=bool(pub_intel.get("disposable_sender") or pub_intel.get("openphish_hosts")))
+        if not public_intel_enabled:
+            pub_intel = {
+                "disposable_sender": False,
+                "disposable_domain": "",
+                "exact_url_matches": [],
+                "openphish_hosts": [],
+                "stale_feeds": [],
+                "url_hash_coverage": "disabled",
+                "unavailable": False,
+                "disabled": True,
+            }
+            step.finish("skipped", matched=False)
+        else:
+            pub_intel = public_intel.check_local(
+                store,
+                domain,
+                link_hosts_local + list(qr_hosts) + att_link_hosts_all + ocr_link_hosts,
+                link_urls=link_urls_local,
+            )
+            step.finish(
+                "ok",
+                matched=bool(
+                    pub_intel.get("disposable_sender")
+                    or pub_intel.get("exact_url_matches")
+                    or pub_intel.get("openphish_hosts")
+                ),
+            )
     from . import tone as tone_mod
     from . import conversation as conv_mod
     from . import campaign_metadata as campaign_mod
@@ -588,11 +707,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         or qr_hosts
         or any(h and features.registrable_domain(h) != domain for h in link_hosts_local)
     )
-    has_attachments_pre = bool(
-        attachments or any(part.get_content_disposition() == 'attachment' for part in msg.walk())
-    )
-    trusted_link_hosts = store.trusted_link_hosts() if hasattr(store, 'trusted_link_hosts') else frozenset()
-    trusted_sister_domains = store.trusted_sister_domains() if hasattr(store, 'trusted_sister_domains') else frozenset()
+    has_attachments_pre = bool(features.has_any_attachment(msg))
     identity_ctx = None
     style_drift = None
     domain_style = None
@@ -637,7 +752,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             thread_pivot=thread_pivot,
             trusted_link_hosts=[h for s, h in trusted_link_hosts if s == domain],
             sender_domain=domain,
-            is_bulk=bool(features.bulk_reason(msg)),
+            is_bulk=bool(features.bulk_reason(msg) and features.bulk_suppression_authenticated(auth)),
         )
     sender_known_links = (style_drift or {}).get("known_link_domains")
     domain_known_links = (domain_style or {}).get("known_link_domains")
@@ -714,11 +829,13 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                   sender_ask_novel=sender_ask_novel if ask_novel is None else bool(ask_novel),
                                   composite_drift=composite_drift,
                                   provider_collision_allowed=provider_collision_allowed,
-                                  provider_collision_soft_allowed=provider_collision_soft_allowed)
+                                  provider_collision_soft_allowed=provider_collision_soft_allowed,
+                                  vt_mode=vt_mode)
             step.finish("ok", floor=result["floor"], hard=bool(result.get("hard")),
                         hits=len(result["hits"]), signals=result.get("signal_codes") or [],
                         tracker_decisions=result.get("tracker_decisions"),
-                        collision_decisions=result.get("collision_decisions"))
+                        collision_decisions=result.get("collision_decisions"),
+                        link_mismatch_reasons=result.get("link_mismatch_reasons"))
             return result
 
     with trace.evaluation("initial"):
@@ -728,8 +845,12 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     shared = store.campaign_metadata(facts['from_domain'], coarse_shape(msg),
                                      message_id, now=arrival_time)
     from .decision_explanation import add_raise, risk_snapshot
+    r1_sender_posture = None
+
     def add_context(sig):
         sig["trusted_bill"] = investigation_evidence.configured_bill_sender(cfg, facts["from_addr"])
+        if isinstance(r1_sender_posture, dict) and r1_sender_posture.get("eligible"):
+            sig["sender_domain_posture"] = r1_sender_posture
         sig['hits'].extend(anomaly['hits'])
         prior_floor = sig['floor']
         if anomaly['floor'] == 'review' and sig['floor'] == 'safe':
@@ -771,8 +892,15 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                              hard=bool(candidate["hard"]))
             return candidate
 
+    tactic_enabled = True
+    try:
+        from . import instance as _instance
+        if _instance.has_explicit_instance():
+            tactic_enabled = bool(_instance.current_instance().features.tactic_memory)
+    except Exception:
+        tactic_enabled = True
     tactic_matches: list[dict] = []
-    if isinstance(store, Store):
+    if tactic_enabled and isinstance(store, Store):
         from . import tactic_memory
         if tactic_memory.should_lookup(facts=facts, signals=sig, personal_score=personal_score,
                                        own_domain=own_domain(cfg), thread_pivot=thread_pivot,
@@ -788,12 +916,19 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     domain_relation = None
     if (baseline is not None and hasattr(baseline, 'lookup_domain_relation')
             and auth.get('dmarc') == 'pass' and domain):
-        raw_dom_rel = baseline.lookup_domain_relation(cfg.imap.mailbox, domain)
-        domain_relation = baseline_mod.eligible_domain_relation(raw_dom_rel, auth=auth, from_dom=domain)
+        try:
+            raw_dom_rel = baseline.lookup_domain_relation(
+                cfg.imap.mailbox, domain, brand_registry=brand_sets,
+            )
+        except TypeError:
+            raw_dom_rel = baseline.lookup_domain_relation(cfg.imap.mailbox, domain)
+        domain_relation = baseline_mod.eligible_domain_relation(
+            raw_dom_rel, auth=auth, from_dom=domain, brand_registry=brand_sets,
+        )
     link_summary = features.summarize_link_roles(
         ordered_summary_links or all_links,
         from_domain=facts.get("from_domain") or "",
-        ownership_sets=brand_sets if isinstance(brand_sets, dict) else None,
+        ownership_sets=brand_sets,
     )
     with telemetry.span("prompt"):
         prompt = classify.build_prompt(facts, sig["auth"], sig, body, links, attachments,
@@ -817,15 +952,16 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     # Office links, encrypted PDFs, active_content already escalated, and >8 inline
     # images) remain in attachment_coverage without blocking learning or auto-clearing.
     inspection = set()
-    if features.message_soft_limits():
+    body_truncated_p1 = bool(body_info.get("body_truncated"))
+    body_det_truncated = bool(body_info.get("deterministic_truncated"))
+    body_chars_total = body_info.get("body_chars_total")
+    body_omitted_parts = list(body_info.get("omitted_parts") or ())
+    if features.message_soft_limits() or body_det_truncated:
         inspection.add('inspection_limit')
         trace.check("body_coverage", "insufficient_evidence", "inspection_incomplete")
-    elif trace.enabled() and type(cfg.llm.max_body_chars) is int:
-        # The extractor returns a bounded slice, not proof that the full body
-        # was decoded. A slice ending exactly at the budget might be truncated.
-        bounded = max(len(body_info[key]) for key in ("plain", "html", "text")) >= cfg.llm.max_body_chars
-        trace.check("body_coverage", "insufficient_evidence" if bounded else "no_match",
-                    "body_limit_reached" if bounded else "no_limit_reported")
+    elif trace.enabled():
+        trace.check("body_coverage", "insufficient_evidence" if body_truncated_p1 else "no_match",
+                    "body_limit_reached" if body_truncated_p1 else "no_limit_reported")
     for gap in gaps:
         st = gap.get('status')
         if st == 'disabled':
@@ -836,6 +972,37 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     'extractor_unavailable', 'invalid_request'}:
             inspection.add('inspection_attachment')
     telemetry.checkpoint()
+    if (
+        is_cold_pre
+        and domain
+        and not facts.get("freemail")
+        and not baseline_mod.is_shared_mailbox_domain(domain)
+        and not sig.get("own_auth")
+        and not auth.get("local_submission")
+        and not auth.get("local_mta_injected")
+        and not catchup
+        and isinstance(store, Store)
+        and getattr(store, "dsn", None)
+    ):
+        try:
+            from . import passive_intel as _pi_r1
+            r1_sender_posture = _pi_r1.lookup_sender_age_posture_r1(
+                store,
+                domain,
+                live_budget_s=2.0,
+                allow_live=not dry_run,
+            )
+            if isinstance(r1_sender_posture, dict) and r1_sender_posture.get("eligible"):
+                sig["sender_domain_posture"] = r1_sender_posture
+        except Exception as exc:
+            log.debug("round1 sender_domain_posture lookup skipped: %s", type(exc).__name__)
+    pre_model = round_handoff.capture_pre_model_snapshot(
+        facts=facts,
+        signals=sig,
+        thread_pivot=thread_pivot,
+        msg=msg,
+        sender_domain_posture=r1_sender_posture,
+    )
     with telemetry.span("llm") as step:
         try:
             verdict = classify.call(cfg.llm, prompt, api_key)
@@ -977,10 +1144,15 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         trace.check("shape_relaxation", "suppressed", "new_indicators")
     else:
         trace.check("shape_relaxation", "skipped", "not_applicable")
-    from .brand_domains import flatten as _flatten_brands
-    brand_verified = bool(
-        domain and domain in {d.strip().lower() for d in _flatten_brands(brand_sets) if d}
-    )
+    from .brand_domains import BrandRegistry as _BrandRegistry, flatten as _flatten_brands
+    if isinstance(brand_sets, _BrandRegistry):
+        brand_verified = bool(
+            brand_sets.owners(facts.get('from_domain') or domain, exclusive=True)
+        )
+    else:
+        brand_verified = bool(
+            domain and domain in {d.strip().lower() for d in _flatten_brands(brand_sets) if d}
+        )
     has_any_bill_link = bool(all_links) or ('http://' in (body or '').lower() or 'https://' in (body or '').lower())
     bill_link_history = (
         store.shape_link_history(facts['from_addr'], message_id)
@@ -1111,20 +1283,46 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             mailbox_profile=getattr(cfg, "mailbox_profile", None),
         )
 
+    sig["learned_spam"] = learned_spam
+    if body_truncated_p1:
+        sig["body_truncated_phase1"] = True
+    if body_det_truncated:
+        sig["body_deterministic_truncated"] = True
+    if body_chars_total is not None:
+        sig["body_chars_total"] = body_chars_total
+    if body_omitted_parts:
+        sig["body_omitted_parts"] = body_omitted_parts
+    p1_incomplete_reasons: list[str] = []
+    if "inspection_limit" in inspection:
+        p1_incomplete_reasons.append("soft_limit")
+    if "inspection_attachment" in inspection:
+        p1_incomplete_reasons.append("attachment_gap")
+    if "inspection_model" in inspection:
+        p1_incomplete_reasons.append("model_invalid")
+    if links_truncated:
+        p1_incomplete_reasons.append("links_truncated")
+    if sig.get("link_occurrences_incomplete"):
+        p1_incomplete_reasons.append("link_occurrences_truncated")
+    if body_det_truncated:
+        p1_incomplete_reasons.append("body_truncated_deterministic")
+    sig["inspection_incomplete"] = bool(p1_incomplete_reasons)
+    if p1_incomplete_reasons:
+        sig["inspection_incomplete_reasons"] = p1_incomplete_reasons
+
     gate_available = isinstance(store, Store)
     gate_enabled = gate_available and _investigator_harness_enabled()
     if gate_available:
         trace.context(investigator=gate_enabled)
-    if gate_enabled:
-        _from_addr_lc = str(facts.get('from_addr') or '').strip().lower()
-        _trusted_lc = {str(a).strip().lower() for a in (cfg.trusted_senders or ()) if str(a).strip()}
-        _inv_human_trusted = bool(
-            baseline_mod.human_trusted(
-                (relation or {}).get('kind'),
-                (relation or {}).get('kind_source'),
-            )
-            or (_from_addr_lc and _from_addr_lc in _trusted_lc)
+    _from_addr_lc = str(facts.get('from_addr') or '').strip().lower()
+    _trusted_lc = {str(a).strip().lower() for a in (cfg.trusted_senders or ()) if str(a).strip()}
+    _inv_human_trusted = bool(
+        baseline_mod.human_trusted(
+            (relation or {}).get('kind'),
+            (relation or {}).get('kind_source'),
         )
+        or (_from_addr_lc and _from_addr_lc in _trusted_lc)
+    )
+    if gate_enabled:
         inv_gate = evaluate_gate(sig)
         if inv_gate.get('investigate'):
             review_reason = "gate_triggered"
@@ -1134,10 +1332,14 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             review_reason = "no_gate_matched"
             trace.check("review_gate", "no_match", review_reason)
     else:
+        # Evaluate Doubt Gate even when Investigator is disabled so required level-0
+        # reviews fail closed to visible human review instead of silently exiting clean.
+        inv_gate = evaluate_gate(sig) if gate_available else None
         review_reason = "investigator_disabled" if gate_available else "gate_unavailable"
         trace.check("review_gate", "skipped", review_reason)
     hold_phase1 = bool(
-        'inspection_model' not in inspection
+        gate_enabled
+        and 'inspection_model' not in inspection
         and investigator_wake is not None
         and inv_uv > 0
         and inv_gate
@@ -1200,50 +1402,9 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             and (decision.level or investigated or (inv_gate or {}).get("investigate"))
             and hasattr(store, "shape_link_history")):
         history = store.shape_link_history(facts["from_addr"], message_id)
-    sig["learned_spam"] = learned_spam
-    p1_incomplete_reasons: list[str] = []
-    if "inspection_limit" in inspection:
-        p1_incomplete_reasons.append("soft_limit")
-    if "inspection_attachment" in inspection:
-        p1_incomplete_reasons.append("attachment_gap")
-    if "inspection_model" in inspection:
-        p1_incomplete_reasons.append("model_invalid")
-    if links_truncated:
-        p1_incomplete_reasons.append("links_truncated")
-    sig["inspection_incomplete"] = bool(p1_incomplete_reasons)
-    if p1_incomplete_reasons:
-        sig["inspection_incomplete_reasons"] = p1_incomplete_reasons
     if not investigated:
         telemetry.event("flag_investigation", "skipped", 0, held=hold_phase1)
     if investigated:
-        imap_ctx = None
-        if (_imap_context_enabled() and _second_opinion_ai_enabled()
-                and box is not None and getattr(box, 'conn', None) is not None):
-            from . import imap_context as _imap_ctx
-            try:
-                from . import i18n as _i18n
-                with telemetry.span("imap_context"):
-                    imap_ctx = _imap_ctx.gather_doubt_context(
-                        box,
-                        msg=msg,
-                        facts=facts,
-                        refs=refs,
-                        subject_key_text=subj_key,
-                        exclude_uid=uid,
-                        exclude_mid=message_id,
-                        claimed_org=verdict.claimed_org,
-                        auth=sig['auth'],
-                        enable_full_body=_imap_full_body_enabled(),
-                        lang=_i18n.active_language(),
-                    )
-                if imap_ctx and imap_ctx.get('inspection_limit'):
-                    inspection.add('inspection_limit')
-            except _imap_ctx.ImapRestoreError:
-                raise
-            except Exception as exc:
-                log.warning('imap doubt context unavailable: %s', type(exc).__name__)
-                imap_ctx = None
-
         def no_other_floor():
             other = recheck("alternative", "alternative_only", benign_shape=True)
             clear = (not indicators and not learned_spam and other['floor'] == 'safe' and not other['hard']
@@ -1251,31 +1412,6 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             trace.check("independent_floor", "no_match" if clear else "triggered",
                         "no_other_floor" if clear else "independent_warning", floor=other["floor"])
             return clear
-
-        def ai_reviewer(cur_report):
-            so_llm = effective_investigator_llm(cfg)
-            so_prompt = classify.build_second_opinion_prompt(
-                facts=facts, auth=sig['auth'], sig=sig, verdict=verdict,
-                relation=relation, payment=payment, vt=vt,
-                raises=cur_report.get('raises'), body=body, links=links,
-                attachments=attachments, max_body_chars=so_llm.max_body_chars,
-                rspamd_threshold=cfg.rspamd.review_score,
-                domain_relation=domain_relation,
-                thread_history=thread_hist,
-                tactics=tactic_matches,
-                infra_drift=infra_drift,
-                style_drift=style_drift,
-                thread_pivot=thread_pivot,
-                composite_drift=composite_drift,
-                imap_context=imap_ctx,
-            )
-            so_key = api_key
-            if so_llm.key_env and so_llm.key_env != cfg.llm.key_env:
-                try:
-                    so_key = classify.api_key_from_env(so_llm.key_env)
-                except classify.ClassifierError:
-                    return {"error": "missing_api_key"}
-            return classify.second_opinion(so_llm, so_prompt, so_key)
 
         pre_bill_warning = None
         if decision.bill:
@@ -1287,8 +1423,10 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     pre_bill_warning = 'amount_outlier'
         try:
             with telemetry.span("flag_investigation") as step:
-                second_opinion = _second_opinion_ai_enabled()
-                trace.context(second_opinion=second_opinion)
+                # Legacy inline second-opinion LLM is retired (_second_opinion_ai_enabled() == False);
+                # deterministic inline DNS/RDAP young-domain escalation, lowering proofs, and fallback
+                # evidence remain active when background Stage-2 investigation is unavailable.
+                trace.context(second_opinion=False)
                 report, proof = investigation.investigate(
                     store, uid=uid, validity=validity, msg=msg, facts=facts, sig=sig,
                     decision=decision, verdict=verdict, relation=relation, payment=payment,
@@ -1296,11 +1434,11 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     attachments=attachments or any(p.get_content_disposition() == 'attachment' for p in msg.walk()),
                     verify_floor=no_other_floor, authserv=cfg.imap.authserv_id, own_domain=own_domain(cfg),
                     allow_dns=not (learned_spam or indicators),
-                    ai_reviewer=(ai_reviewer if second_opinion else None),
+                    ai_reviewer=None,
                     pub_intel=pub_intel, learned_spam=learned_spam,
                     domain_relation=domain_relation,
                     brand_verified=brand_verified, bill_warning=pre_bill_warning,
-                    imap_context=imap_ctx, link_history=history, current_links=all_links)
+                    imap_context=None, link_history=history, current_links=all_links)
                 step.finish("partial" if report.get("ai_review_error") else "ok",
                             escalated=bool(report.get("ai_escalated")))
             report['completed'] = True
@@ -1409,7 +1547,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         signals=sig, verdict=verdict, payment=payment, links=all_links, history=history,
         incomplete=bool(inspection - {"inspection_disabled"}), ocr_has_text=bool(ocr_excerpt),
         brand_verified=brand_verified, relation=relation,
-        max_links=cfg.limits.max_links,
+        max_links=cfg.limits.max_links, has_attachments=has_attachments_pre,
     )
     evidence["investigation_evidence"] = snapshot
     if catchup:
@@ -1439,7 +1577,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         evidence['shape_mark'] = True
     if sig.get('vt_context'):
         evidence['vt_context'] = sig['vt_context']
-    if pub_intel.get('disposable_sender') or pub_intel.get('openphish_hosts'):
+    if pub_intel.get('disposable_sender') or pub_intel.get('exact_url_matches') or pub_intel.get('openphish_hosts'):
         evidence['public_intel'] = pub_intel
     if infra_drift.get('drifted'):
         evidence['infra_drift'] = {
@@ -1582,6 +1720,14 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             'participant_shift': False,
         }
     evidence['contact_assessment'] = contact
+    evidence['pre_model'] = {
+        'signal_codes': list(pre_model.get('signal_codes') or ()),
+        'hits': list(pre_model.get('hits') or ()),
+        'verified_apple_relay': pre_model.get('verified_apple_relay') is True,
+        **({'thread_pivot': pre_model['thread_pivot']} if isinstance(pre_model.get('thread_pivot'), dict) else {}),
+        **({'rspamd': pre_model['rspamd']} if isinstance(pre_model.get('rspamd'), dict) else {}),
+        **({'sender_domain_posture': pre_model['sender_domain_posture']} if isinstance(pre_model.get('sender_domain_posture'), dict) else {}),
+    }
     if contact['first_contact'] and contact['kind'] == 'A' and decision.action == 'none':
         evidence['contact_assessment']['note'] = 'eerste contact, geen verder signaal'
     evidence['model_contact'] = dict(asks_for=verdict.asks_for, novelty_only=verdict.novelty_only,
@@ -1639,7 +1785,10 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
 
     flood_suppress_push = False
     with _decision_transaction(store, payment, body):
-        if isinstance(store, Store) and (pilot or decision.bill or decision.alert):
+        if isinstance(store, Store) and getattr(store, "dsn", None) and (
+            pilot or decision.bill or decision.alert
+            or (inv_gate and inv_gate.get('required_investigation'))
+        ):
             # The portal takes the sender lock before the source row lock.
             with store.db.cursor() as cur:
                 from .decisions import _same_sender_lock
@@ -1724,17 +1873,21 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         inv_job_id = None
         if inv_gate and inv_gate.get('investigate'):
             evidence['investigator_gate'] = dict(inv_gate, hold_active=hold_phase1)
-            if inv_uv <= 0:
+            if gate_enabled and inv_uv <= 0:
                 review_reason = "queue_unavailable"
                 telemetry.event("enqueue", "unavailable", 0, queued=False, gates=pipeline_metrics.gate_codes(inv_gate))
-            if inv_uv > 0:
+            if gate_enabled and inv_uv > 0:
                 inv_payload = investigator_worker.build_job_payload(
                     facts=facts, auth=sig['auth'], signals=inv_sig, verdict=verdict,
                     decision=decision, links=all_links, attachments=attachments,
                     payment=payment, relation=relation, domain_relation=domain_relation,
                     identity_ctx=identity_ctx, thread_pivot=thread_pivot,
                     style_drift=style_drift, infra_drift=infra_drift,
-                    pub_intel=pub_intel, rdap_young=bool(report and report.get('rdap_young')),
+                    pub_intel=pub_intel,
+                    rdap_young=bool(
+                        (report and report.get('rdap_young'))
+                        or (isinstance(r1_sender_posture, dict) and r1_sender_posture.get('rdap_young'))
+                    ),
                     brand_verified=brand_verified,
                     bill_warning=evidence.get("bill_warning_code"),
                     evidence_snapshot=snapshot, delivery_sha256=delivery_digest,
@@ -1751,6 +1904,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     max_links=cfg.limits.max_links,
                     mailbox_profile=getattr(cfg, "mailbox_profile", None),
                     required_investigation=bool(inv_gate.get('required_investigation')),
+                    pre_model=pre_model,
+                    has_attachments=has_attachments_pre,
                 )
                 inv_payload['raw_sha256'] = raw_sha256
                 if inspection - {'inspection_disabled'}:
@@ -1789,20 +1944,13 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         unscheduled_required_investigation = bool(
             inv_job_id is None and inv_gate and inv_gate.get('required_investigation')
         )
-        queue_rejected_required = bool(
-            inv_uv > 0 and unscheduled_required_investigation
-        )
-        # Fail-closed when a required level-0 investigation is rejected by the DB queue (or
-        # cannot enqueue for an unanchored/changed IBAN): escalate to level-1 human review
-        # so the message is never silently cleared or stamped Checked.
+        # Fail-closed whenever a required level-0 investigation cannot be durably scheduled
+        # (worker disabled, missing UIDVALIDITY, queue unavailable/rejected, or unconfirmed
+        # duplicate insert): escalate to level-1 human review so the message is never silently
+        # cleared, learned, or stamped Checked. Stronger actions remain untouched.
         required_fail_closed_level0 = bool(
             decision.level == 0
             and unscheduled_required_investigation
-            and (
-                queue_rejected_required
-                or "unanchored_or_changed_iban" in (inv_gate.get('reasons') or ())
-                or "payment_anchor_changed" in (inv_gate.get('reasons') or ())
-            )
         )
         if required_fail_closed_level0:
             fail_reasons = list(decision.reasons) + [
@@ -1890,14 +2038,100 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             and decision.level == 1
             and _maturity_now in ('cold', 'inbound_only')
         )
+        vt_deferred_pending = False
+        if vt_follow_up_enabled and vt_deferred_candidates and vt_uv > 0:
+            vt_queued_n = virustotal.enqueue_deferred_lookups(
+                store,
+                mailbox=cfg.imap.mailbox,
+                uidvalidity=vt_uv,
+                uid=uid,
+                message_id=message_id,
+                delivery_sha256=raw_sha256,
+                candidates=vt_deferred_candidates,
+                in_transaction=True,
+            )
+            if vt_queued_n > 0:
+                vt_deferred_pending = True
+                evidence['vt_deferred_pending'] = True
+                evidence['vt_deferred_hosts'] = [c['host'] for c in vt_deferred_candidates]
+                if (
+                    not sig.get('hard')
+                    and (sig.get('auth') or {}).get('dmarc') != 'fail'
+                    and not (thread_pivot or {}).get('participant_shift')
+                    and 'thread_turn_snapshot' not in evidence
+                ):
+                    evidence['thread_turn_snapshot'] = {
+                        'message_id': message_id,
+                        'refs': list(refs or ())[:10],
+                        'subject_key_text': subj_key[:120],
+                        'from_addr': facts['from_addr'],
+                        'reply_to_domain': facts['reply_domain'],
+                        'cc_addrs': list(cc_list or ())[:10],
+                        'asks_for': dict(verdict.asks_for or {}),
+                        'initiated_by': (
+                            'user_sent' if (thread_pivot or {}).get('initiated_by') == 'user_sent' else 'external'
+                        ),
+                        'has_external_links': bool(has_ext_links_pre),
+                        'has_attachments': bool(has_attachments_pre),
+                        'origin_pretext_flags': (
+                            ['claimed_prior_encounter'] if getattr(verdict, 'claimed_prior_encounter', False) else []
+                        ),
+                        'dmarc': str((sig.get('auth') or {}).get('dmarc') or ''),
+                        'participant_shift': False,
+                    }
+                if (
+                    'deferred_learning' not in evidence
+                    and not dry_run
+                    and not (inspection - {'inspection_disabled'})
+                    and decision.level == 0
+                    and not sig.get('hard')
+                    and verdict.verdict == 'safe'
+                ):
+                    _vt_def_auth = sig.get('auth') or {}
+                    _vt_def_auth_ok = bool(
+                        _vt_def_auth.get('dmarc') == 'pass'
+                        or _vt_def_auth.get('dkim') == 'pass'
+                        or _vt_def_auth.get('local_submission')
+                        or _vt_def_auth.get('local_mta_injected')
+                    )
+                    if _vt_def_auth_ok:
+                        evidence['deferred_learning'] = {
+                            'message_id': message_id,
+                            'from_addr': facts['from_addr'],
+                            'from_domain': str(facts.get('from_domain') or ''),
+                            'domain': str(domain or ''),
+                            'display_name': str(facts.get('display_name') or '')[:120],
+                            'auth_ok': True,
+                            'dmarc_pass': bool(_vt_def_auth.get('dmarc') == 'pass'),
+                            'established_contact': bool(established_contact),
+                            'intent': str(verdict.category or ''),
+                            'asks_for': dict(verdict.asks_for or {}),
+                            'lang': str((infra_drift or {}).get('lang') or ''),
+                            'infra': tone_mod.extract_infra(msg, facts),
+                            'style_feats': dict(style_feats) if isinstance(style_feats, dict) else {},
+                        }
         if flood_suppress_push:
             evidence['flood_suppressed_push'] = True
-        store.record_decision_evidence(uid, evidence)
-        lowered = lowered_inline
+        lowered = False if required_fail_closed_level0 else lowered_inline
+        if required_fail_closed_level0 and report and report.get('outcome') == 'verlaagd':
+            report = None
         held_ok = bool(hold_phase1 and inv_job_id is not None and not bill_warning)
         send_notice = False if (held_ok or flood_suppress_push) else bool(
             bill_warning or (decision.alert and (report or cfg.actions.mode != 'dark' or blocked_alert))
         )
+        if (
+            vt_deferred_pending
+            and not unscheduled_required_investigation
+            and _final_clean_for_checked(
+                cfg, decision=decision, effective_apply_imap=effective_apply_imap,
+                inv_job_id=inv_job_id, send_notice=send_notice,
+                lowered=lowered, model_verdict=verdict.verdict,
+                hard=bool(sig.get('hard') or sig.get('hard_hits')),
+                payment_changed=bool(payment.get('changed')),
+            )
+        ):
+            evidence['vt_checked_pending'] = True
+        store.record_decision_evidence(uid, evidence)
         profile_decision = None
         if unified_outbox and not held_ok:
             from psycopg2.extras import RealDictCursor
@@ -1966,7 +2200,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         done = apply_action()
         evidence['result'] = done
         store.record_decision_evidence(uid, evidence)
-    elif (not unified_outbox or profile_decision is None) and not unscheduled_required_investigation and _final_clean_for_checked(
+    elif (not unified_outbox or profile_decision is None) and not unscheduled_required_investigation and not vt_deferred_pending and _final_clean_for_checked(
             cfg, decision=decision, effective_apply_imap=effective_apply_imap,
             inv_job_id=inv_job_id, send_notice=send_notice,
             lowered=lowered, model_verdict=verdict.verdict,
@@ -2002,7 +2236,11 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         or _auth_dict.get("local_submission")
         or _auth_dict.get("local_mta_injected")
     )
-    _defer_learning = bool(pending_required_investigation or unscheduled_required_investigation)
+    _defer_learning = bool(
+        pending_required_investigation
+        or unscheduled_required_investigation
+        or vt_deferred_pending
+    )
     _learning_eligible = bool(
         not dry_run
         and complete
@@ -2341,6 +2579,9 @@ def _enqueue_human_investigation(
     ocr_has_text=False,
     max_links: int | None = None,
     mailbox_profile=None,
+    pre_model=None,
+    link_summary=None,
+    has_attachments: bool | None = None,
 ):
     payload = investigator_worker.build_job_payload(
         facts=facts, auth=auth, signals=signals_dict, verdict=verdict,
@@ -2354,6 +2595,9 @@ def _enqueue_human_investigation(
         source_folder=source_folder,
         max_links=max_links,
         mailbox_profile=mailbox_profile,
+        pre_model=pre_model,
+        link_summary=link_summary,
+        has_attachments=has_attachments,
     )
     return investigator_worker.enqueue_job(
         store,
@@ -2502,6 +2746,7 @@ def run_once(cfg: Config, *, dry_run: bool = False) -> int:
                     profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
                 if _investigator_harness_enabled():
                     investigator_worker.drain_outbox(store, cfg, box)
+                virustotal.drain_late_escalations(store, cfg, box)
         uv = box.select("INBOX", readonly=dry_run)
         _set_inbox_generation(cfg, store, uv)
         if not dry_run and cfg.actions.mode == "move":
@@ -2530,8 +2775,10 @@ def run_once(cfg: Config, *, dry_run: bool = False) -> int:
             print(f"niets nieuws (last_uid={last})")
         if not dry_run and pilot:
             profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
-        if not dry_run and isinstance(store, Store) and _investigator_harness_enabled():
-            investigator_worker.drain_outbox(store, cfg, box)
+        if not dry_run and isinstance(store, Store):
+            if _investigator_harness_enabled():
+                investigator_worker.drain_outbox(store, cfg, box)
+            virustotal.drain_late_escalations(store, cfg, box)
             if pilot:
                 profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
         return 0
@@ -2576,7 +2823,12 @@ def run_forever(cfg: Config) -> int:
             cfg, getattr(store, 'dsn', None), full_body_search=_imap_full_body_enabled(),
         )
         if started is not None:
-            inv_stop, inv_wake, _inv_thread = started
+            inv_stop, inv_wake, _inv_threads = started
+    vt_stop = vt_wake = None
+    if cfg.actions.mode != "dark" and isinstance(store, Store):
+        vt_started = virustotal.start_deferred_worker(cfg, getattr(store, 'dsn', None))
+        if vt_started is not None:
+            vt_stop, vt_wake, _vt_thread = vt_started
     maint_stop = None
     if isinstance(store, Store):
         from . import worker_jobs as _worker_jobs
@@ -2591,6 +2843,8 @@ def run_forever(cfg: Config) -> int:
     last_error_at = 0.0
     live_uid_errors: dict[tuple[int | None, int], tuple[str, int]] = {}
     catchup_uid_errors: dict[tuple[int, int], tuple[str, int]] = {}
+    was_catchup_backpressured = False
+    inv_queue_watermark = investigator_worker.catchup_queue_watermark(cfg)
     health = pathlib.Path(cfg.db.health_path or (cfg.imap.db_path + ".health"))
     if health.is_file():
         try:
@@ -2648,6 +2902,7 @@ def run_forever(cfg: Config) -> int:
                     profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
                 if _investigator_harness_enabled():
                     investigator_worker.drain_outbox(store, cfg, box)
+                virustotal.drain_late_escalations(store, cfg, box)
             uv = box.select("INBOX", readonly=False)
             _set_inbox_generation(cfg, store, uv)
             if isinstance(store, Store):
@@ -2658,9 +2913,16 @@ def run_forever(cfg: Config) -> int:
             has_live_backlog = len(live_all) > len(uids)
             _judge_backlog(cfg, store, box, uids, baseline, dry_run=False, card_guard=pilot,
                            investigator_wake=inv_wake, uid_errors=live_uid_errors, uv=uv)
+            if vt_wake is not None and uids:
+                vt_wake.set()
+            catchup_backpressured = False
             if isinstance(store, Store):
                 catchup.process_pending_command(store, cfg, box, uv=uv)
                 if not has_live_backlog and not stop["flag"]:
+                    catchup_bp_fn = (
+                        (lambda: investigator_worker.pending_job_count(store, cfg.imap.mailbox) >= inv_queue_watermark)
+                        if inv_wake is not None else None
+                    )
                     catchup_res = catchup.run_catchup_slice(
                         store, cfg, box, uv=uv,
                         judge_uid_fn=lambda c_uid, *, apply_actions, suppress_push: process_uid(
@@ -2675,16 +2937,28 @@ def run_forever(cfg: Config) -> int:
                             cfg, store, c_uid, exc, attempts=attempts, suppress_push=suppress_push,
                             uidvalidity=uv, catchup=True,
                         ),
+                        backpressure_fn=catchup_bp_fn,
                     )
+                    catchup_backpressured = bool(catchup_res.get("status") == "backpressure")
+                    if catchup_backpressured and not was_catchup_backpressured:
+                        log.info(
+                            "catchup yielding for Stage-2 queue backpressure (watermark=%d)",
+                            inv_queue_watermark,
+                        )
+                    was_catchup_backpressured = catchup_backpressured
                     if catchup_res.get("processed") or catchup_res.get("skipped"):
+                        if vt_wake is not None and catchup_res.get("processed"):
+                            vt_wake.set()
                         log.info(
                             "catchup processed=%d skipped=%d status=%s",
                             catchup_res["processed"], catchup_res["skipped"], catchup_res["status"],
                         )
             if pilot:
                 profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
-            if isinstance(store, Store) and _investigator_harness_enabled():
-                investigator_worker.drain_outbox(store, cfg, box)
+            if isinstance(store, Store):
+                if _investigator_harness_enabled():
+                    investigator_worker.drain_outbox(store, cfg, box)
+                virustotal.drain_late_escalations(store, cfg, box)
                 if pilot:
                     profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
             if isinstance(store, Store) and _sent_watch_enabled():
@@ -2720,13 +2994,15 @@ def run_forever(cfg: Config) -> int:
             if stop["flag"]:
                 break
             has_inv_work = bool(
-                inv_wake is not None and investigator_worker.has_pending_work(store, cfg.imap.mailbox)
+                (inv_wake is not None and investigator_worker.has_pending_work(store, cfg.imap.mailbox))
+                or (isinstance(store, Store) and virustotal.has_pending_work(store, cfg.imap.mailbox))
             )
             skip_idle, idle_s = catchup.idle_policy(
                 store, cfg.imap.mailbox,
                 default_idle=cfg.imap.idle_seconds,
                 has_live_backlog=has_live_backlog,
                 has_inv_work=has_inv_work,
+                catchup_backpressured=catchup_backpressured,
             )
             if skip_idle:
                 time.sleep(0.25)
@@ -2757,6 +3033,8 @@ def run_forever(cfg: Config) -> int:
         behavior_stop.set()
     if inv_stop is not None:
         inv_stop.set()
+    if vt_stop is not None:
+        vt_stop.set()
     if maint_stop is not None:
         maint_stop.set()
     box.close()

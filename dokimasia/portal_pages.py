@@ -19,7 +19,9 @@ SIGNAL_LABELS = {
     'nieuwe_vorm': 'Nieuwe vorm',
     'brand_mismatch': 'Merkmismatch',
     'disposable_email': 'Wegwerpdomein',
-    'openphish_host': 'OpenPhish',
+    'public_intel_url_exact': 'OpenPhish (exacte URL)',
+    'public_intel_corroborated_host': 'Publieke feeds (bevestigde host)',
+    'openphish_host': 'OpenPhish (host)',
     'rdap_young': 'Jong domein (<90d)',
     'tactic_memory': 'Eigen geheugen',
     'public_tactic_memory': 'Publiek geheugen',
@@ -338,7 +340,9 @@ def _short_measured_line(measured: dict | None) -> str:
     if isinstance(pi, dict):
         if pi.get('disposable_domain'):
             bits.append(i18n.t('portal.measured.disposable', domain=pi['disposable_domain']))
-        if pi.get('openphish_hosts'):
+        if pi.get('exact_url_matches'):
+            bits.append(i18n.t('portal.measured.openphish_url_exact'))
+        elif pi.get('openphish_hosts'):
             bits.append(i18n.t('portal.measured.openphish'))
     if measured.get('tactic_matches'):
         bits.append(i18n.t('portal.measured.tactics', n=len(measured['tactic_matches'])))
@@ -353,7 +357,59 @@ def _short_measured_line(measured: dict | None) -> str:
     return ' · '.join(bits[:4]) if bits else i18n.t('portal.measured.standard')
 
 
-def mail_stream(data: dict, labels, selected: str, *, verdict: str = '', query: str = '', page_num: int = 0) -> str:
+def _range_meta(page_num: int, limit: int, count: int) -> str:
+    from . import i18n
+    if count <= 0:
+        return ''
+    start = page_num * limit + 1
+    end = page_num * limit + count
+    return f'<span class="row-meta">{escape(i18n.t("portal.list.showing", start=start, end=end))}</span>'
+
+
+def _pager_nav(
+    *,
+    weergave: str,
+    selected: str,
+    page_num: int,
+    limit: int,
+    default_limit: int,
+    has_more: bool,
+    prev_label: str,
+    next_label: str,
+    aria_label: str,
+    **extra,
+) -> str:
+    from . import i18n
+    toon_param = str(limit) if limit != default_limit else ''
+    pager: list[str] = []
+    if page_num > 0:
+        prev_href = dp._url(
+            '/', weergave=weergave, mailbox=selected,
+            pagina=str(page_num - 1), toon=toon_param, **extra,
+        )
+        pager.append(f'<a class="tap" href="{prev_href}">{escape(prev_label)}</a>')
+    if page_num == 0 and has_more and limit < 100:
+        next_limit = 50 if limit < 50 else 100
+        more_href = dp._url(
+            '/', weergave=weergave, mailbox=selected,
+            toon=str(next_limit), **extra,
+        )
+        pager.append(
+            f'<a class="tap pager-more" href="{more_href}">'
+            f'{escape(i18n.t("portal.list.show_more", n=next_limit))}</a>'
+        )
+    if has_more:
+        next_href = dp._url(
+            '/', weergave=weergave, mailbox=selected,
+            pagina=str(page_num + 1), toon=toon_param, **extra,
+        )
+        pager.append(f'<a class="tap" href="{next_href}">{escape(next_label)}</a>')
+    if not pager:
+        return ''
+    return f'<nav class="pager" aria-label="{escape(aria_label)}">' + ''.join(pager) + '</nav>'
+
+
+def mail_stream(data: dict, labels, selected: str, *, verdict: str = '', query: str = '', page_num: int = 0, limit: int = 20) -> str:
     from . import i18n
     title = i18n.t('portal.stream.title')
     content = [_mailbox_switcher(labels, selected, weergave='mailstroom', oordeel=verdict, q=query)]
@@ -430,16 +486,27 @@ def mail_stream(data: dict, labels, selected: str, *, verdict: str = '', query: 
                 f'<span>{escape(summary_txt)}{dec_link}</span></div>'
                 '</div></li>'
             )
-        content.append(f'<section class="panel"><h2>{escape(i18n.t("portal.stream.heading"))}</h2>'
-                       '<ul class="rows">' + ''.join(items) + '</ul></section>')
+        content.append(
+            f'<section class="panel"><div class="section-head"><h2>{escape(i18n.t("portal.stream.heading"))}</h2>'
+            f'{_range_meta(page_num, limit, len(rows))}</div>'
+            '<ul class="rows">' + ''.join(items) + '</ul></section>'
+        )
 
-    pager = []
-    if page_num > 0:
-        pager.append(f'<a class="tap" href="{dp._url("/", weergave="mailstroom", mailbox=selected, oordeel=verdict, q=query, pagina=str(page_num - 1))}">{escape(i18n.t("portal.stream.newer"))}</a>')
-    if data.get('has_more'):
-        pager.append(f'<a class="tap" href="{dp._url("/", weergave="mailstroom", mailbox=selected, oordeel=verdict, q=query, pagina=str(page_num + 1))}">{escape(i18n.t("portal.stream.older"))}</a>')
-    if pager:
-        content.append(f'<nav class="pager" aria-label="{escape(i18n.t("portal.stream.pager_aria"))}">' + ''.join(pager) + '</nav>')
+    pager_html = _pager_nav(
+        weergave='mailstroom',
+        selected=selected,
+        page_num=page_num,
+        limit=limit,
+        default_limit=20,
+        has_more=bool(data.get('has_more')),
+        prev_label=i18n.t('portal.stream.newer'),
+        next_label=i18n.t('portal.stream.older'),
+        aria_label=i18n.t('portal.stream.pager_aria'),
+        oordeel=verdict,
+        q=query,
+    )
+    if pager_html:
+        content.append(pager_html)
 
     return dp.page(title, ''.join(content), wide=True, selected=selected, active_tab='mailstroom')
 
@@ -798,6 +865,7 @@ def learning(
     query: str = '',
     kind: str = '',
     page_num: int = 0,
+    limit: int = 20,
     writable_mailboxes=(),
     write_manageable_mailboxes=None,
     csrf_token: str | None = None,
@@ -855,6 +923,7 @@ def learning(
         f'<a href="#norms">{escape(i18n.t("portal.learning.jump.norms"))}</a>'
         f'<a href="#senders">{escape(i18n.t("portal.learning.jump.senders"))}</a>'
         f'<a href="#approvals">{escape(i18n.t("portal.learning.jump.approvals"))}</a>'
+        f'<a href="#context-folders">{escape(i18n.t("portal.learning.jump.context_folders"))}</a>'
         f'<a href="#infra-org">{escape(i18n.t("portal.learning.jump.infra"))}</a>'
         f'<a href="#memory">{escape(i18n.t("portal.learning.jump.memory"))}</a>'
         '</nav>'
@@ -1161,7 +1230,8 @@ def learning(
                 f'<td>{last}</td></tr>'
             )
         content.append(
-            f'<section class="panel"><h3>{escape(i18n.t("portal.learning.heading"))}</h3>'
+            f'<section class="panel"><div class="section-head"><h3>{escape(i18n.t("portal.learning.heading"))}</h3>'
+            f'{_range_meta(page_num, limit, len(contacts))}</div>'
             '<div class="table-wrap"><table><thead><tr>'
             f'<th>{escape(i18n.t("portal.learning.col.sender"))}</th>'
             f'<th>{escape(i18n.t("portal.learning.col.label"))}</th>'
@@ -1170,13 +1240,21 @@ def learning(
             f'<th>{escape(i18n.t("portal.learning.col.last_seen"))}</th>'
             '</tr></thead><tbody>' + ''.join(rows_html) + '</tbody></table></div></section>'
         )
-        pager = []
-        if page_num > 0:
-            pager.append(f'<a class="tap" href="{dp._url("/", weergave="leren", mailbox=selected, soort=kind, q=query, pagina=str(page_num - 1))}">{escape(i18n.t("portal.learning.prev"))}</a>')
-        if data.get('has_more_contacts'):
-            pager.append(f'<a class="tap" href="{dp._url("/", weergave="leren", mailbox=selected, soort=kind, q=query, pagina=str(page_num + 1))}">{escape(i18n.t("portal.learning.next"))}</a>')
-        if pager:
-            content.append(f'<nav class="pager" aria-label="{escape(i18n.t("portal.learning.pager_aria"))}">' + ''.join(pager) + '</nav>')
+        pager_html = _pager_nav(
+            weergave='leren',
+            selected=selected,
+            page_num=page_num,
+            limit=limit,
+            default_limit=20,
+            has_more=bool(data.get('has_more_contacts')),
+            prev_label=i18n.t('portal.learning.prev'),
+            next_label=i18n.t('portal.learning.next'),
+            aria_label=i18n.t('portal.learning.pager_aria'),
+            soort=kind,
+            q=query,
+        )
+        if pager_html:
+            content.append(pager_html)
 
     # Group 3 (#approvals): Payment anchors, Approved link hosts & Approved sister domains
     content.append(f'<h2 class="section-group-head" id="approvals">{escape(i18n.t("portal.learning.group.approvals"))}</h2>')
@@ -1256,6 +1334,11 @@ def learning(
     def _fmt_dt(val) -> str:
         if isinstance(val, datetime):
             return dp.stamp(val)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            try:
+                return dp.stamp(datetime.fromtimestamp(float(val), tz=timezone.utc))
+            except (OverflowError, OSError, ValueError):
+                pass
         if val:
             return escape(str(val))
         return '—'
@@ -1336,6 +1419,150 @@ def learning(
         content.append(
             f'<section class="panel"><h3>{escape(i18n.t("portal.learning.sister_domains_heading"))}</h3>'
             f'<p class="muted">{escape(i18n.t("portal.learning.sister_domains_empty"))}</p></section>'
+        )
+
+    brand_doms = data.get('approved_brand_domains') or []
+    if brand_doms:
+        bd_rows = []
+        for row in brand_doms:
+            bd_rows.append(
+                f'<tr><td><strong>{escape(str(row.get("brand") or "-"))}</strong><br>'
+                f'<small>{dp.label(row["mailbox"])}</small></td>'
+                f'<td><code>{escape(str(row.get("domain") or "-"))}</code></td>'
+                f'<td>{_fmt_dt(row.get("approved_at"))}</td></tr>'
+            )
+        content.append(
+            f'<section class="panel"><h3>{escape(i18n.t("portal.learning.brand_domains_heading"))}</h3>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.brand_domains_note"))}</p>'
+            '<div class="table-wrap"><table><thead><tr>'
+            f'<th>{escape(i18n.t("portal.learning.col.brand"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.domain"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.verified_at"))}</th>'
+            '</tr></thead><tbody>' + ''.join(bd_rows) + '</tbody></table></div></section>'
+        )
+    else:
+        content.append(
+            f'<section class="panel"><h3>{escape(i18n.t("portal.learning.brand_domains_heading"))}</h3>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.brand_domains_empty"))}</p></section>'
+        )
+
+    # Context folders (A2 Phase 2B — PR 4B: Context only / Context + Learning / Exclude / Reset)
+    ctx_folders = [r for r in (data.get('context_folders') or ()) if isinstance(r, dict)]
+    if ctx_folders:
+        cf_rows = []
+        for cf in ctx_folders:
+            fid = int(cf.get('folder_id') or 0)
+            mb_l = str(cf.get('mailbox') or '').strip().lower()
+            fname = str(cf.get('folder_name') or '')
+            raw_status = str(cf.get('status') or 'suggested').strip().lower()
+            disp_status = raw_status if raw_status in ('suggested', 'approved_context', 'approved_learning', 'excluded') else 'suggested'
+            rev = max(1, int(cf.get('revision') or 1))
+            prov = str(cf.get('provider_kind') or 'standard').strip().lower()
+            if prov not in ('standard', 'dovecot_dot', 'fastmail', 'gmail_label'):
+                prov = 'standard'
+            msg_n = int(cf.get('message_count') or 0)
+            h_moves = int(cf.get('human_move_count') or 0)
+            r_moves = int(cf.get('rule_move_count') or 0)
+            susp_reason = str(cf.get('suspended_reason') or '').strip()
+            noise_list = [str(f).strip() for f in (cf.get('noise_flags') or ()) if str(f or '').strip()]
+
+            st_tone = {
+                'approved_context': 'ok',
+                'approved_learning': 'ok',
+                'suggested': 'info',
+                'excluded': 'risk',
+            }.get(disp_status, 'info')
+            badges = [dp._badge(i18n.t(f'portal.learning.context_folders.status.{disp_status}'), st_tone)]
+            if susp_reason in ('uidvalidity_changed', 'folder_missing', 'excluded_by_config'):
+                susp_key = f'portal.learning.context_folders.suspended.{susp_reason}'
+                badges.append(dp._badge(i18n.t(susp_key), 'warn'))
+            if cf.get('toml_excluded'):
+                badges.append(dp._badge(i18n.t('portal.learning.context_folders.toml_excluded'), 'risk'))
+            elif cf.get('toml_extra'):
+                badges.append(dp._badge(i18n.t('portal.learning.context_folders.toml_extra'), 'info'))
+
+            meta_chips = [
+                f'<span class="chip">{escape(i18n.t(f"portal.learning.context_folders.provider.{prov}"))}</span>',
+                f'<span class="chip">{escape(i18n.t("portal.learning.context_folders.msgs_n", n=msg_n))}</span>',
+            ]
+            if h_moves > 0:
+                meta_chips.append(
+                    f'<span class="chip">{escape(i18n.t("portal.learning.context_folders.human_moves_n", n=h_moves))}</span>'
+                )
+            if r_moves > 0:
+                meta_chips.append(
+                    f'<span class="chip">{escape(i18n.t("portal.learning.context_folders.rule_moves_n", n=r_moves))}</span>'
+                )
+            for nf in noise_list[:4]:
+                if nf in ('high_rule_burst', 'catchall_name_hint'):
+                    meta_chips.append(dp._badge(i18n.t(f'portal.learning.context_folders.noise.{nf}'), 'warn'))
+
+            action_cell = ''
+            if can_revoke_any:
+                if csrf_token and mb_l in writable_set and fid > 0 and fname:
+                    sel_input = f'<input type="hidden" name="selected" value="{escape(selected, quote=True)}">' if selected else ''
+                    base_hidden = (
+                        f'<input type="hidden" name="csrf" value="{escape(csrf_token, quote=True)}">'
+                        f'<input type="hidden" name="mailbox" value="{escape(mb_l, quote=True)}">'
+                        f'<input type="hidden" name="folder_name" value="{escape(fname, quote=True)}">'
+                        f'<input type="hidden" name="revision" value="{rev}">'
+                        f'{sel_input}'
+                    )
+                    btns = []
+                    if disp_status != 'approved_context' and not cf.get('toml_excluded'):
+                        btns.append(
+                            f'<form method="post" action="/context-folders/{fid}/action">'
+                            f'{base_hidden}<input type="hidden" name="action" value="approve_context">'
+                            f'<button class="btn-sm btn-ok" type="submit">{escape(i18n.t("portal.learning.context_folders.btn_approve_context"))}</button></form>'
+                        )
+                    if disp_status != 'approved_learning' and not cf.get('toml_excluded'):
+                        btns.append(
+                            f'<form method="post" action="/context-folders/{fid}/action">'
+                            f'{base_hidden}<input type="hidden" name="action" value="approve_learning">'
+                            f'<button class="btn-sm btn-ok" type="submit">{escape(i18n.t("portal.learning.context_folders.btn_approve_learning"))}</button></form>'
+                        )
+                    if disp_status != 'excluded':
+                        btns.append(
+                            f'<form method="post" action="/context-folders/{fid}/action">'
+                            f'{base_hidden}<input type="hidden" name="action" value="exclude">'
+                            f'<button class="btn-sm btn-risk" type="submit">{escape(i18n.t("portal.learning.context_folders.btn_exclude"))}</button></form>'
+                        )
+                    if disp_status != 'suggested':
+                        btns.append(
+                            f'<form method="post" action="/context-folders/{fid}/action">'
+                            f'{base_hidden}<input type="hidden" name="action" value="reset_suggested">'
+                            f'<button class="btn-sm" type="submit">{escape(i18n.t("portal.learning.context_folders.btn_reset"))}</button></form>'
+                        )
+                    action_cell = f'<td><div class="receipt-actions">{"".join(btns)}</div></td>'
+                else:
+                    action_cell = '<td>—</td>'
+
+            act_ts = cf.get('last_activity_at') or cf.get('last_seen_at')
+            act_html = _iso_or_epoch_stamp(act_ts) if act_ts else '—'
+            cf_rows.append(
+                f'<tr><td><bdi><code>{escape(fname)}</code></bdi><br><small>{dp.label(mb_l)}</small></td>'
+                f'<td>{" ".join(badges)}</td>'
+                f'<td>{" ".join(meta_chips)}</td>'
+                f'<td>{act_html}</td>{action_cell}</tr>'
+            )
+        act_th = f'<th>{escape(i18n.t("portal.learning.col.action"))}</th>' if can_revoke_any else ''
+        content.append(
+            f'<section class="panel" id="context-folders" aria-labelledby="context-folders-heading">'
+            f'<h3 id="context-folders-heading">{escape(i18n.t("portal.learning.context_folders.heading"))}</h3>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.context_folders.note"))}</p>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.context_folders.learning_note"))}</p>'
+            '<div class="table-wrap"><table><thead><tr>'
+            f'<th>{escape(i18n.t("portal.learning.context_folders.col_folder"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.status"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.context_folders.col_activity"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.context_folders.col_last_seen"))}</th>'
+            f'{act_th}</tr></thead><tbody>' + ''.join(cf_rows) + '</tbody></table></div></section>'
+        )
+    else:
+        content.append(
+            f'<section class="panel" id="context-folders" aria-labelledby="context-folders-heading">'
+            f'<h3 id="context-folders-heading">{escape(i18n.t("portal.learning.context_folders.heading"))}</h3>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.context_folders.empty"))}</p></section>'
         )
 
     # Group 4 (#infra-org): Sender infrastructure drawer + Organization Domain Style Profiles drawer (#37)
@@ -1863,7 +2090,20 @@ def statistics(data: dict, labels, selected: str) -> str:
     feeds = data.get('feeds') or []
     f_rows = []
     for f in feeds:
-        ok = f.get('status') == 'ok'
+        state = str(f.get('state') or '').strip().lower()
+        if state == 'fresh':
+            badge = dp._badge(i18n.t("portal.stats.feed_ok"), "ok")
+        elif state == 'failing_usable':
+            badge = dp._badge(i18n.t("portal.stats.feed_degraded"), "warn")
+        elif state == 'expired':
+            badge = dp._badge(i18n.t("portal.stats.feed_expired"), "risk")
+        elif state == 'never_synced':
+            badge = dp._badge(i18n.t("portal.stats.feed_never_synced"), "warn")
+        elif state == 'disabled':
+            badge = dp._badge(i18n.t("portal.stats.feed_disabled"), "info")
+        else:
+            ok = f.get('status') == 'ok'
+            badge = dp._badge(i18n.t("portal.stats.feed_ok") if ok else i18n.t("portal.stats.feed_err"), "ok" if ok else "risk")
         synced = dp.stamp(f['synced_at']) if f.get('synced_at') else '—'
         feed_lbl = i18n.lookup('FEED_LABELS', f['feed'], FEED_LABELS.get(f['feed'], f['feed']))
         count_fmt = f'{int(f.get("item_count") or 0):,}'
@@ -1873,7 +2113,7 @@ def statistics(data: dict, labels, selected: str) -> str:
             count_fmt = count_fmt.replace(',', '\u202f')
         f_rows.append(
             f'<tr><td><strong>{escape(feed_lbl)}</strong></td>'
-            f'<td>{dp._badge(i18n.t("portal.stats.feed_ok") if ok else i18n.t("portal.stats.feed_err"), "ok" if ok else "risk")}</td>'
+            f'<td>{badge}</td>'
             f'<td>{count_fmt}</td><td>{synced}</td></tr>'
         )
     if packs.get('saas_count'):
@@ -2128,6 +2368,7 @@ def investigated(
     subtab: str = 'ai',
     outcome: str = '',
     page_num: int = 0,
+    limit: int = 20,
     csrf_token: str = '',
     writable: bool = False,
     writable_mailboxes=None,
@@ -2311,26 +2552,25 @@ def investigated(
                 + '</div></li>'
             )
         content.append(
-            f'<section class="panel"><h2>{escape(i18n.t("portal.investigated.runs_heading"))}</h2>'
+            f'<section class="panel"><div class="section-head"><h2>{escape(i18n.t("portal.investigated.runs_heading"))}</h2>'
+            f'{_range_meta(page_num, limit, len(runs))}</div>'
             '<ul class="rows">' + ''.join(run_items) + '</ul></section>'
         )
 
-    pager = []
-    if page_num > 0:
-        pager.append(
-            f'<a class="tap" href="{dp._url("/", weergave="onderzocht", mailbox=selected, uitkomst=outcome, pagina=str(page_num - 1))}">'
-            f'{escape(i18n.t("portal.stream.newer"))}</a>'
-        )
-    if data.get('has_more'):
-        pager.append(
-            f'<a class="tap" href="{dp._url("/", weergave="onderzocht", mailbox=selected, uitkomst=outcome, pagina=str(page_num + 1))}">'
-            f'{escape(i18n.t("portal.stream.older"))}</a>'
-        )
-    if pager:
-        content.append(
-            f'<nav class="pager" aria-label="{escape(i18n.t("portal.investigated.pager_aria"))}">'
-            + ''.join(pager) + '</nav>'
-        )
+    pager_html = _pager_nav(
+        weergave='onderzocht',
+        selected=selected,
+        page_num=page_num,
+        limit=limit,
+        default_limit=20,
+        has_more=bool(data.get('has_more')),
+        prev_label=i18n.t('portal.stream.newer'),
+        next_label=i18n.t('portal.stream.older'),
+        aria_label=i18n.t('portal.investigated.pager_aria'),
+        uitkomst=outcome,
+    )
+    if pager_html:
+        content.append(pager_html)
 
     return dp.page(title, ''.join(content), wide=True, selected=selected, active_tab='onderzocht')
 

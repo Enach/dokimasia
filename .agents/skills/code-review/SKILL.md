@@ -57,11 +57,7 @@ changes before merge to `dev`, batch promotion from `dev` to `main`, or release.
      advancement before candidate `git archive` build; docs kept outside
      attested candidates).
 6. **Test & Replay Evidence**
-   - Verify relevant unit tests (`python3 -m unittest discover -s tests -t .`),
-     disposable PG tests (`python3 scripts/test_disposable_pg.py`), `ruff check`,
-     `scripts/oss_privacy_audit.py --strict-export`, `scripts/validate_detection_packs.py --json`,
-     and `scripts/replay_gap_suite.py --benchmark` (plus `scripts/replay_false_positives.py`
-     and paired synthetic sequences for scoring/triage/baseline changes) match the exact reviewed commit.
+   - Verify full test evidence (`python3 scripts/test_disposable_pg.py` — which already runs all `tests/test_*.py` unit and PostgreSQL suites in parallel), `ruff check`, `scripts/oss_privacy_audit.py --strict-export`, `scripts/validate_detection_packs.py --json`, and `scripts/eval_precision_recall.py --baseline tests/fixtures/eval_baseline_manifest.json` (which runs `replay_gap_suite --benchmark`, `replay_false_positives`, and anonymized field-archetype regression cases) match the exact reviewed commit.
 7. **Product Vision & Anti-Hardcoding Check**
    - Confirm deterministic rules act as sensors, context, and narrow safety seatbelts for the AI investigation layer rather than piling on SpamAssassin-style hard floors.
    - Flag any single-case, sender-specific, provider-specific, or domain-specific hardcoded rule/allowlist band-aid where a general sensor, context, or AI investigation improvement belongs instead.
