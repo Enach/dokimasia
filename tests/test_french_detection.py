@@ -102,8 +102,7 @@ class FrenchDetectionTests(unittest.TestCase):
 
     def test_authenticated_french_owners_and_failed_brand_auth(self):
         french = brand_domains.load_brand_packs(("fr",))
-        opts = dict(brand_domains=brand_domains.load_brand_packs(("global", "fr")),
-                    contextual_lookalike_domains=brand_domains.flatten(french))
+        opts = dict(brand_domains=brand_domains.load_brand_packs(("global", "fr")))
         for name, domains in french.items():
             for domain in domains:
                 with self.subTest(name=name, domain=domain):
@@ -116,35 +115,45 @@ class FrenchDetectionTests(unittest.TestCase):
         self.assertIn("brand_dmarc_fail", failed["signal_codes"])
         self.assertTrue(failed["hard"])
 
-    def test_french_regional_lookalikes_require_context_but_preserve_legacy_floors(self):
-        brands = brand_domains.load_brand_packs(("global", "fr"))
-        contextual = brand_domains.flatten(brand_domains.load_brand_packs(("fr",)))
-        opts = dict(brand_domains=brands, contextual_lookalike_domains=contextual)
-        for domain in ("enac.fr", "edf.org", "caf.com", "engine.com", "party.com"):
+    def test_french_senders_follow_shared_lookalike_rules(self):
+        brands = brand_domains.load_brand_packs(("global", "fr", "nl"))
+        for domain in ("enac.fr", "engine.com", "party.com"):
             with self.subTest(domain=domain):
-                plain = signals.rule_signals(self._mail(domain), **opts)
+                plain = signals.rule_signals(self._mail(domain), brand_domains=brands)
                 self.assertFalse(plain["hard"], plain["hard_hits"])
                 self.assertEqual(plain["floor"], "review")
                 self.assertIn("lookalike_domain_soft", plain["signal_codes"])
-        impersonation = signals.rule_signals(self._mail("enac.fr", "FNAC"), **opts)
-        self.assertTrue(impersonation["hard"])
-        self.assertIn("lookalike_domain", impersonation["signal_codes"])
-        # Upstream treats a nonvisual, authenticated distance-1 match as
-        # review even for an explicit target. Exact SLD variants stay hard.
-        explicit = signals.rule_signals(self._mail("enac.fr"), brand_domains=brands)
-        self.assertIn("lookalike_domain_soft", explicit["signal_codes"])
-        self.assertTrue(signals.rule_signals(self._mail("edf.org"), brand_domains=brands)["hard"])
-        legacy = signals.rule_signals(self._mail("abnamr0.nl"), brand_domains={"ABN AMRO": ("abnamro.nl",)}, contextual_lookalike_domains=contextual)
-        self.assertTrue(legacy["hard"])
-        qr = signals.rule_signals(self._mail("sender.example"), qr_hosts=["enac.fr"], **opts)
-        self.assertFalse(qr["hard"], qr["hard_hits"])
-        ocr = signals.rule_signals(self._mail("sender.example"), attachment_findings={"ocr_link_hosts": ["enac.fr"], "ocr_text_excerpt": "FNAC"}, **opts)
-        self.assertIn("ocr_lookalike_domain", ocr["signal_codes"])
-        self.assertTrue(ocr["hard"])
+        for domain, display in (("enac.fr", "FNAC"), ("edf.org", "Newsletter"),
+                                ("caf.com", "Newsletter"), ("abnamr0.nl", "Newsletter")):
+            with self.subTest(domain=domain, display=display):
+                hit = signals.rule_signals(self._mail(domain, display), brand_domains=brands)
+                self.assertTrue(hit["hard"])
+                self.assertIn("lookalike_domain", hit["signal_codes"])
+
+    def test_french_destination_lookalikes_are_hard_without_brand_claims(self):
+        brands = brand_domains.load_brand_packs(("global", "fr"))
+        sender = "unrelated-example.com"
+        for host in ("amelii.fr", "chronopostt.fr", "lapostee.fr", "ameli-vitale.fr",
+                     "caf-allocation.fr", "antai-amende.fr", "impots-gouv-fr.com"):
+            for code, options in (
+                ("qr_lookalike_domain", {"qr_hosts": [host]}),
+                ("ocr_lookalike_domain", {"attachment_findings": {"ocr_link_hosts": [host]}}),
+                ("link_text_mismatch", {}),
+                ("link_text_mismatch", {"trusted_link_hosts": [(sender, host)]}),
+            ):
+                with self.subTest(host=host, code=code, options=options):
+                    msg = self._mail(sender, subject="Action requise")
+                    if code == "link_text_mismatch":
+                        msg.set_content(f'<a href="https://{host}/">https://{sender}/</a>', subtype="html")
+                    hit = signals.rule_signals(msg, brand_domains=brands, **options)
+                    self.assertIn(code, hit["signal_codes"])
+                    self.assertEqual(hit["floor"], "suspicious")
+                    self.assertTrue(hit["hard"])
+                    self.assertNotIn("link_host_candidates", hit)
 
     def test_regional_spoof_cues_and_unauthenticated_domains_stay_hard(self):
         brands = brand_domains.load_brand_packs(("fr",))
-        opts = dict(brand_domains=brands, contextual_lookalike_domains=brand_domains.flatten(brands))
+        opts = dict(brand_domains=brands)
         for domain in ("amel1.fr", "ameli-paiement.fr", "credit-agricole.net"):
             with self.subTest(domain=domain):
                 sender = signals.rule_signals(self._mail(domain), **opts)
@@ -160,14 +169,14 @@ class FrenchDetectionTests(unittest.TestCase):
         claimed.set_content("Votre dossier CAF est disponible.")
         self.assertTrue(signals.rule_signals(claimed, **opts)["hard"])
 
-    def test_regional_collision_rechecks_the_first_sensitive_request(self):
+    def test_authenticated_distance_one_sender_rechecks_the_first_sensitive_request(self):
         brands = brand_domains.load_brand_packs(("fr",))
-        opts = dict(brand_domains=brands, contextual_lookalike_domains=brand_domains.flatten(brands))
+        opts = dict(brand_domains=brands)
         for pivot in (False, True):
             with self.subTest(pivot=pivot):
                 for turn in range(3):
                     request = pivot and turn == 2
-                    msg = self._mail("caf.com")
+                    msg = self._mail("enac.fr")
                     if request:
                         msg.set_content("Veuillez confirmer votre mot de passe.")
                     sig = signals.rule_signals(msg, history_hits=turn, sent_to=turn, **opts)
@@ -201,20 +210,30 @@ class FrenchDetectionTests(unittest.TestCase):
         brands["Assurance Maladie"] += ("unrelated.example",)
         self.assertEqual(signals.brand_owners("ameli.fr", brands), {"ameli", "assurance maladie"})
 
-    def test_contextual_link_candidate_retains_human_approval_without_bypassing_impersonation(self):
+    def test_authenticated_contact_pivot_to_french_qr_lookalike(self):
         brands = brand_domains.load_brand_packs(("global", "fr"))
-        contextual = brand_domains.flatten(brand_domains.load_brand_packs(("fr",)))
-        opts = dict(brand_domains=brands, contextual_lookalike_domains=contextual)
-        msg = self._mail("unrelated-example.com")
-        msg.set_content('<a href="https://enac.fr/">https://unrelated-example.com/</a>', subtype="html")
-        before = signals.rule_signals(msg, **opts)
-        self.assertIn("link_text_mismatch", before["signal_codes"])
-        self.assertTrue(before["hard"])
-        self.assertEqual(before["link_host_candidates"][0]["href_host"], "enac.fr")
-        approved = dict(trusted_link_hosts=[("unrelated-example.com", "enac.fr")])
-        self.assertFalse(signals.rule_signals(msg, **opts, **approved)["hard"])
-        msg.replace_header("Subject", "FNAC")
-        after = signals.rule_signals(msg, **opts, **approved)
-        self.assertTrue(after["hard"])
-        self.assertIn("link_text_mismatch", after["signal_codes"])
-        self.assertNotIn("link_host_candidates", after)
+        for history in (False, True):
+            for compromised in (False, True):
+                for turn in range(3):
+                    with self.subTest(history=history, compromised=compromised, turn=turn):
+                        msg = self._mail("supplier.example")
+                        request = compromised and turn == 2
+                        if request:
+                            msg.set_content("Veuillez confirmer votre mot de passe.")
+                        elif turn == 2:
+                            msg.set_content("Pourriez-vous avancer la réunion à samedi ?")
+                        count = turn if history else 0
+                        sig = signals.rule_signals(
+                            msg, brand_domains=brands, history_hits=count, sent_to=count,
+                            qr_hosts=["amelii.fr"] if request else (),
+                        )
+                        verdict = classify.Verdict(verdict="safe", confidence=0.9,
+                                                   asks_for={"credentials": request})
+                        final, decision = escalation.contact_decision(
+                            verdict, sig, {"evidence": [], "first_contact": not count, "kind": "A"},
+                        )
+                        self.assertEqual(decision.level, 2 if request else 0)
+                        self.assertEqual(final["hard"], request)
+                        self.assertEqual("qr_lookalike_domain" in final["signal_codes"], request)
+                        self.assertEqual("amelii.fr" in str(decision.reasons), request)
+                        self.assertNotIn("mot de passe", str(decision.reasons))

@@ -1901,14 +1901,16 @@ def _rule_floor_label(evidence, *, cleared=False):
         return ''
     from . import i18n
     first_fl = evidence.get('first_floor')
+    if first_fl == fl:
+        first_fl = None
+    if not first_fl and cleared and str(fl).strip().lower() != 'safe':
+        first_fl, fl = fl, 'safe'
     if i18n.active_language() == 'fr':
         fl = i18n.lookup('VERDICT_META', fl, (fl, 'info'))[0]
         if first_fl:
             first_fl = i18n.lookup('VERDICT_META', first_fl, (first_fl, 'info'))[0]
-    if first_fl and first_fl != fl:
+    if first_fl:
         return i18n.t('portal.measured.rule_floor_transition', first_fl=first_fl, fl=fl)
-    if cleared and str(fl).strip().lower() != 'safe':
-        return i18n.t('portal.measured.rule_floor_transition', first_fl=fl, fl='safe')
     return i18n.t('portal.measured.rule_floor', fl=fl)
 
 

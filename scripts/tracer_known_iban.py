@@ -190,7 +190,6 @@ def deterministic_view(cfg, raw: bytes, baseline):
         if relation is not None:
             dev = relation.get("dev_kinds") or None
     sig = signals.rule_signals(msg, brands=cfg.brands.names, brand_domains=cfg.brands.domains,
-                              contextual_lookalike_domains=getattr(cfg.brands, "contextual_lookalike_domains", ()),
                               authserv=cfg.imap.authserv_id, history_hits=HISTORY,
                               sent_to=SENT_TO, thread_level=0, trusted=cfg.trusted_senders,
                               max_links=cfg.limits.max_links, own_senders=cfg.skip_review,

@@ -240,7 +240,6 @@ class DbCfg:
 class BrandsCfg:
     names: tuple[str, ...] = ()
     domains: dict[str, tuple[str, ...]] | tuple[str, ...] = ()
-    contextual_lookalike_domains: tuple[str, ...] = ()
 
     def __post_init__(self):
         from .brand_domains import domain_sets
@@ -428,24 +427,15 @@ def load_config(path: str | pathlib.Path) -> Config:
     brands_raw = data.get("brands") or {}
     brand_names = tuple(brands_raw.get("names", ()))
     brand_domains = brands_raw.get("domains", ())
-    contextual_lookalike_domains = ()
     if not brand_names and not brand_domains:
         from . import instance as _instance
         if _instance.has_explicit_instance():
             inst = _instance.current_instance()
-            from .brand_domains import domain_sets, flatten, load_brand_packs
+            from .brand_domains import load_brand_packs
             custom = str(inst.resolve_path(inst.brands.custom_file)) if inst.brands.custom_file else ""
             pack_sets = load_brand_packs(inst.brands.packs, custom_file=custom)
             brand_names = tuple(pack_sets.keys())
             brand_domains = pack_sets
-            if "fr" in inst.brands.packs:
-                # Only French-only targets use the regional collision checks.
-                # Shared and explicitly configured targets keep the standard checks.
-                french = flatten(domain_sets((), load_brand_packs(("fr",))))
-                existing = load_brand_packs(tuple(p for p in inst.brands.packs if p != "fr"),
-                                            custom_file=custom)
-                prior = flatten(domain_sets((), existing))
-                contextual_lookalike_domains = tuple(sorted(set(french) - set(prior)))
     folders_raw = data.get("folders") or {}
     quarantine_folder = str(
         folders_raw.get("quarantine")
@@ -467,8 +457,7 @@ def load_config(path: str | pathlib.Path) -> Config:
         bills=BillsCfg(**{k: tuple(v) if isinstance(v, list) else v
                           for k, v in (data.get("bills") or {}).items()
                           if k in BillsCfg.__dataclass_fields__}),
-        brands=BrandsCfg(names=brand_names, domains=brand_domains,
-                         contextual_lookalike_domains=contextual_lookalike_domains),
+        brands=BrandsCfg(names=brand_names, domains=brand_domains),
         rspamd=RspamdCfg(review_score=float((data.get("rspamd") or {}).get("review_score", 8.0))),
         escalation=_escalation(data.get("escalation") or {}),
         trusted_senders=tuple((data.get("trusted_senders") or {}).get("addresses", ())),

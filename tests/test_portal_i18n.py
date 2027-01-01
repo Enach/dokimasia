@@ -200,6 +200,21 @@ class PortalLocalizationTests(unittest.TestCase):
         for leak in DUTCH_LEAK_MARKERS:
             self.assertNotIn(leak, html)
 
+    def test_french_cleared_floor_uses_localized_canonical_verdicts(self):
+        cases = (
+            ({"floor": "safe"}, "Sûr"),
+            ({"floor": "review"}, "À vérifier → Sûr"),
+            ({"floor": "review", "first_floor": "review"}, "À vérifier → Sûr"),
+            ({"floor": "safe", "first_floor": "review"}, "À vérifier → Sûr"),
+        )
+        with i18n.use_language("fr"):
+            for evidence, label in cases:
+                with self.subTest(evidence=evidence):
+                    self.assertEqual(
+                        decision_pages._rule_floor_label(evidence, cleared=True),
+                        f"seuil minimal des règles : {label}",
+                    )
+
     def test_french_mail_diagnostics_localize_runtime_and_verdict_reasons(self):
         row = {
             "mailbox": "alice@example.com",
@@ -270,6 +285,17 @@ class PortalLocalizationTests(unittest.TestCase):
                 "fr",
             ),
             "le lien « example.org » passe par le domaine de suivi opaque tracker.example (à vérifier)",
+        )
+        self.assertEqual(
+            localize_signal_text(
+                "eigen domein, wijkt af: gewijzigd telefoonnummer in handtekening",
+                "fr",
+            ),
+            "Écarts sur votre propre domaine : changement de numéro de téléphone dans la signature",
+        )
+        self.assertEqual(
+            localize_research_text("VirusTotal: 3 scanners melden misbruik bij example.org.", "fr"),
+            "VirusTotal : 3 moteur(s) d’analyse signalent une activité malveillante pour example.org.",
         )
         evidence = localize_research_text(
             "DNS voor example.org: geen A-record. "

@@ -56,7 +56,7 @@ _EXACT_SIGNALS: dict[str, tuple[str, str, str]] = {
     "Reply-To op vrije mail, anders dan From": (
         "Reply-To uses a freemail address, different from From",
         "Reply-To verwendet eine Freemail-Adresse, abweichend von From",
-        'Répondre-To utilise une adresse de messagerie gratuite, différente de From',
+        'Le champ Reply-To indique une adresse de messagerie gratuite différente de celle du champ From',
     ),
     "Bijlage van een bestandstype dat extra controle vraagt": (
         "Attachment of a file type requiring extra inspection",
@@ -101,7 +101,7 @@ _EXACT_SIGNALS: dict[str, tuple[str, str, str]] = {
     "Vormafwijking zonder nieuwe risicosignalen — alleen kleurmarkering": (
         "Format deviation without new risk signals — color flag only",
         "Formatabweichung ohne neue Risikosignale — nur Farbmarkierung",
-        'Écart de format sans nouveaux signaux de risque — drapeau de couleur seulement',
+        'Écart de format sans nouveau signal de risque, avec un simple marqueur de couleur',
     ),
     "te weinig data: categorie onbekend of model onvoldoende zeker": (
         "insufficient data: category unknown or model confidence too low",
@@ -191,7 +191,7 @@ _EXACT_SIGNALS: dict[str, tuple[str, str, str]] = {
     "thread-observatie: eerste link of bijlage in voorheen puur tekstuele thread": (
         "thread observation: first link or attachment in a previously text-only thread",
         "Thread-Beobachtung: erster Link oder Anhang in einem bisher rein textbasierten Thread",
-        'observation de thread : premier lien ou pièce jointe dans un thread précédemment text-seulement',
+        'Premier lien ou première pièce jointe dans un fil jusque-là en texte seul (observation)',
     ),
     "gewijzigd telefoonnummer in handtekening": (
         "changed phone number in signature",
@@ -201,7 +201,7 @@ _EXACT_SIGNALS: dict[str, tuple[str, str, str]] = {
     "CC-deelnemers weggevallen uit lopende thread": (
         "CC participants dropped from ongoing thread",
         "CC-Teilnehmer aus laufendem Thread entfernt",
-        'Les participants au CC sont tombés du fil en cours',
+        'Des destinataires en copie ont été retirés du fil en cours',
     ),
     "eigen infrastructuur": (
         "own mail infrastructure",
@@ -211,7 +211,7 @@ _EXACT_SIGNALS: dict[str, tuple[str, str, str]] = {
     "menselijke keuze: vertrouwd — afwijkingen stil vanaf nu": (
         "human choice: trusted — future deviations handled quietly",
         "menschliche Entscheidung: vertrauenswürdig — künftige Abweichungen stiller behandelt",
-        'choix humain: confiance — les déviations futures manipulées tranquillement',
+        'Expéditeur déclaré fiable par un utilisateur. Les futurs écarts seront traités sans notification',
     ),
     "geen persoonlijke benadering": (
         "no personal targeting",
@@ -236,17 +236,17 @@ _EXACT_SIGNALS: dict[str, tuple[str, str, str]] = {
     "correspondent volume: >=20 in rolling hour and >=10x prior hourly rate": (
         "correspondent volume: >=20 in rolling hour and >=10x prior hourly rate",
         "Korrespondenten-Volumen: >=20 in gleitender Stunde und >=10× bisheriger Stundenrate",
-        'volume correspondant: >=20 en heure de roulement et >=10x taux horaire antérieur',
+        'Volume de messages du correspondant : ≥ 20 sur une heure glissante et ≥ 10 fois le rythme horaire antérieur',
     ),
     "correspondent volume: unusual rolling day": (
         "correspondent volume: unusual rolling day",
         "Korrespondenten-Volumen: ungewöhnlicher gleitender Tageswert",
-        'Volume correspondant : journée de roulement inhabituelle',
+        'Volume inhabituel de messages du correspondant sur une journée glissante',
     ),
     "correspondent volume: unusual rolling week": (
         "correspondent volume: unusual rolling week",
         "Korrespondenten-Volumen: ungewöhnlicher gleitender Wochenwert",
-        'volume correspondant: semaine de roulement inhabituelle',
+        'Volume inhabituel de messages du correspondant sur une semaine glissante',
     ),
 }
 
@@ -279,7 +279,7 @@ _BLOCK_REASONS: dict[str, tuple[str, str, str]] = {
     "ongeankerd IBAN aanwezig": (
         "unanchored IBAN present",
         "nicht verankerte IBAN vorhanden",
-        'Présent IBAN non ancred',
+        'IBAN non rattaché à une référence de paiement',
     ),
     "Rspamd-drempel overschreden bij betaal-/factuurmail": (
         "Rspamd threshold exceeded on payment/invoice email",
@@ -327,7 +327,7 @@ _TIER3_SUMMARIES: dict[str, tuple[str, str, str]] = {
     "Verdacht": (
         "Suspicious",
         "Verdächtig",
-        'Suspicieux',
+        'Suspect',
     ),
     "Legitimiteit niet bevestigd": (
         "Legitimacy not confirmed",
@@ -372,15 +372,15 @@ _INTENT_LABELS: dict[str, tuple[str, str, str]] = {
     "persoonlijk": ("personal", "persönlich", 'personnel'),
     "overig": ("other", "sonstiges", 'autres'),
     "werk": ("work", "Arbeit", 'Travail'),
-    "bestelling": ("order", "Bestellung", 'ordre'),
+    "bestelling": ("order", "Bestellung", 'commande'),
     "verzending": ("shipping", "Versand", 'Expédition'),
     "herinnering": ("reminder", "Erinnerung", 'rappel'),
     "uitnodiging": ("invitation", "Einladung", 'Invitation'),
 }
 
 _NL_ASKS: dict[str, tuple[str, str, str]] = {
-    "credentials": ("credentials", "Zugangsdaten", 'les pouvoirs'),
-    "inloggegevens": ("credentials", "Zugangsdaten", 'les pouvoirs'),
+    "credentials": ("credentials", "Zugangsdaten", 'identifiants'),
+    "inloggegevens": ("credentials", "Zugangsdaten", 'identifiants'),
     "payment": ("payment", "Zahlung", 'paiement'),
     "betaling": ("payment", "Zahlung", 'paiement'),
     "personal_data": ("personal data", "persönliche Daten", 'données à caractère personnel'),
@@ -1115,11 +1115,12 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
 
     if text.startswith("eigen domein, wijkt af: "):
         items = [localize_signal_text(p.strip(), active, _depth=_depth + 1) for p in text[len("eigen domein, wijkt af: "):].split(",")]
-        return (
-            "eigene Domain, weicht ab: " + ", ".join(items)
-            if active == "de"
-            else "own domain, deviates: " + ", ".join(items)
-        )
+        prefix = _pick((
+            "own domain, deviates: ",
+            "eigene Domain, weicht ab: ",
+            "Écarts sur votre propre domaine : ",
+        ), active)
+        return prefix + ", ".join(items)
 
     if text.startswith("afwijkend gedrag: "):
         raw_items = [p.strip() for p in text[len("afwijkend gedrag: "):].split(",") if p.strip()]
@@ -1291,7 +1292,7 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
                 loc_parts.append(_pick((
                     "CC participants dropped from ongoing thread",
                     "CC-Teilnehmer aus laufendem Thread entfernt",
-                    'Les participants au CC sont tombés du fil en cours',
+                    'Des destinataires en copie ont été retirés du fil en cours',
                 ), active))
             elif sub == "onbekende afzender of domeinwissel in bestaande thread":
                 loc_parts.append(_pick((
@@ -1833,7 +1834,7 @@ def localize_research_text(text: str, lang: str | None = None) -> str:
         return _pick((
             "Format highlight only; no elevated risk level.",
             "Nur eine Formatmarkierung; kein erhöhtes Risikoniveau.",
-            'Le format met en évidence seulement; aucun niveau de risque élevé.',
+            'Seul le format est signalé, sans hausse du niveau de risque.',
         ), active)
 
     if text == "Verhoogd risico; controleer de oorspronkelijke signalen.":
@@ -1908,7 +1909,7 @@ def localize_research_text(text: str, lang: str | None = None) -> str:
             return (
                 f"VirusTotal: {n} Scanner melden Missbrauch bei {host}."
                 if active == "de"
-                else (f'VirusTotal: Les scanners {n} signalent un abus pour {host}.' if active == "fr" else f"VirusTotal: {n} scanners report abuse for {host}.")
+                else (f'VirusTotal : {n} moteur(s) d’analyse signalent une activité malveillante pour {host}.' if active == "fr" else f"VirusTotal: {n} scanners report abuse for {host}.")
             )
 
     # AI second-opinion wrapper templates (strictly O(n) string partitioning)

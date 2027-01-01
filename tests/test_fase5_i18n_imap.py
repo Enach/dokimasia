@@ -262,6 +262,12 @@ class BilingualI18nTests(unittest.TestCase):
                         ops.finish_digest("📬 **Dokimasia — 1 mails in 24 hours**\nFrom: bad@evil.test\nOpen: https://mg.example.test/", 1765000000.0)
 
 
+    def test_french_summary_preserves_untranslated_keys(self):
+        self.assertEqual(ops.summary_verdict_label("future_verdict", "fr"), "future_verdict")
+        report = {"mailbox_profiles_v2": {"archetype_counts": {"future_archetype": 2}}}
+        with mock.patch.object(wcr, "_VALID_ARCHETYPES", {"future_archetype"}):
+            self.assertIn("future_archetype 2", wcr.format_matrix_summary(report, lang="fr"))
+
     def test_french_digest_and_weekly_round_trip_through_privacy_guards(self):
         digest_main = runpy.run_path(str(ROOT / "scripts/dokimasia-digest.py"))["main"]
         store = mock.Mock()

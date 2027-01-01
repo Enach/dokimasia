@@ -197,7 +197,7 @@ def due(name, spec, state, now, *, boot_at=0.0, locked=None):
 def summary_verdict_label(verdict: str, lang: str) -> str:
     if lang == 'fr':
         from . import i18n
-        return i18n.lookup('VERDICT_META', verdict, lang=lang)[0]
+        return i18n.lookup('VERDICT_META', verdict, default=(verdict, 'info'), lang=lang)[0]
     if verdict == 'overig':
         return {'en': 'other', 'de': 'sonstige'}.get(lang, verdict)
     return verdict

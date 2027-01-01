@@ -225,7 +225,6 @@ def judge_core(cfg, shared: dict, *, relation: dict | None, dev,
     facts, msg = shared["facts"], shared["msg"]
     sig = signals.rule_signals(
         msg, brands=cfg.brands.names, brand_domains=cfg.brands.domains,
-        contextual_lookalike_domains=getattr(cfg.brands, "contextual_lookalike_domains", ()),
         authserv=cfg.imap.authserv_id, history_hits=history_hits, sent_to=sent_to,
         thread_level=thread_level, trusted=cfg.trusted_senders,
         max_links=cfg.limits.max_links, own_senders=cfg.skip_review,

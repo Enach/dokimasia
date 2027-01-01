@@ -463,7 +463,9 @@ def format_matrix_summary(report: dict, *, lang: str | None = None) -> str:
     if arch_counts or active_floods > 0 or flood_suppressed > 0:
         mp_bits = []
         for key, count in sorted(arch_counts.items()):
-            label = i18n.lookup("MAILBOX_ARCHETYPE_META", key, lang=active)[0] if active == "fr" else key
+            label = key
+            if active == "fr":
+                label = i18n.lookup("MAILBOX_ARCHETYPE_META", key, default=(key, "info"), lang=active)[0]
             mp_bits.append(f"{label} {count}")
         if active_floods > 0 or flood_suppressed > 0:
             if active == "nl":
