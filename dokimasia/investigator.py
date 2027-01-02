@@ -128,6 +128,8 @@ _AUTOPAY_ACTION_QUERY_TOKENS: frozenset[str] = frozenset({
     "update_payment", "update-payment", "update_card", "update-card",
     "inloggen", "wachtwoord", "betalen", "annuleren", "terugbetaling",
     "anmelden", "passwort", "bezahlen", "stornieren",
+    "connexion", "connecter", "mot-de-passe", "mot_de_passe", "payer",
+    "paiement", "annuler", "remboursement", "contester", "resilier",
 })
 
 _AUTOPAY_ACTION_ANCHOR_TOKENS: tuple[str, ...] = (
@@ -136,6 +138,11 @@ _AUTOPAY_ACTION_ANCHOR_TOKENS: tuple[str, ...] = (
     "update payment", "update card", "inloggen", "wachtwoord", "nu betalen",
     "annuleren", "terugbetaling", "anmelden", "passwort", "jetzt bezahlen",
     "stornieren", "rückerstattung",
+    "se connecter", "connexion", "mot de passe", "payer maintenant",
+    "annuler", "remboursement", "contester", "résilier", "resilier",
+    "mettre à jour le paiement", "mettre a jour le paiement",
+    "mettre à jour la carte", "mettre a jour la carte",
+    "réinitialiser le mot de passe", "reinitialiser le mot de passe",
 )
 
 _HUMAN_ACCEPTED_REVIEW_CHOICES: frozenset[str] = frozenset({
@@ -595,16 +602,21 @@ def _path_has_autopay_action(decoded_path: str) -> bool:
         "update-payment", "update-card", "update_payment", "update_card",
         "inloggen", "wachtwoord", "betalen", "annuleren", "terugbetaling",
         "anmelden", "passwort", "bezahlen", "stornieren",
+        "connexion", "connecter", "mot-de-passe", "mot_de_passe", "payer",
+        "paiement", "annuler", "remboursement", "contester", "resilier",
     })
     strong_subtokens = frozenset({
         "login", "signin", "auth", "password", "reset", "dispute", "refund",
         "checkout", "oauth", "sso", "inloggen", "wachtwoord", "betalen",
         "annuleren", "terugbetaling", "anmelden", "passwort", "bezahlen",
         "stornieren",
+        "connexion", "connecter", "payer", "paiement", "annuler",
+        "remboursement", "contester", "resilier",
     })
     prefix_action = (
         "pay-", "pay_", "payment-", "payment_", "verify-", "verify_",
         "confirm-", "confirm_", "cancel-", "cancel_",
+        "payer-", "payer_", "annuler-", "annuler_",
     )
     for seg in segs:
         if seg in exact_action_segs or seg.startswith(prefix_action):

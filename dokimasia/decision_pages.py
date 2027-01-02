@@ -402,11 +402,11 @@ def _navigation(selected, *, active_tab='overview', trail=None, show_status=Fals
     crumb = ''
     if trail:
         parent, href, child = trail
-        if parent in ('Overzicht', 'Overview', 'Übersicht', lbl_overview):
+        if parent in ('Overzicht', 'Overview', 'Übersicht', 'Vue d’ensemble', lbl_overview):
             overview = href
-        elif parent in ('Onderzoeken', 'Investigations', 'Untersuchungen', 'Onderzocht', 'Investigated', 'Untersucht', lbl_inv):
+        elif parent in ('Onderzoeken', 'Investigations', 'Untersuchungen', 'Onderzocht', 'Investigated', 'Untersucht', 'Enquêtes', 'Messages analysés', lbl_inv):
             investigations = href
-        elif parent in ('Mailstroom', 'Mail Stream', 'E-Mail-Stream', lbl_stream):
+        elif parent in ('Mailstroom', 'Mail Stream', 'E-Mail-Stream', 'Flux de messages', 'Flux de courrier', lbl_stream):
             stream = href
         back_lbl = i18n.t('nav.back_to', parent=parent)
         crumb = (f'<p class="trail"><a href="{href}" aria-label="{escape(back_lbl)}">{escape(parent)}</a>'

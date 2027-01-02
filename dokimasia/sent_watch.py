@@ -71,7 +71,11 @@ _FALLBACK_SENT_FOLDERS = (
     "Verzonden",
     "Verzonden items",
     "Gesendet",
+    "Envoyés",
+    "Messages envoyés",
+    "Éléments envoyés",
     "[Gmail]/Sent Mail",
+    "[Gmail]/Messages envoyés",
 )
 _FLAGGED_VERDICTS = frozenset({"suspicious", "phishing", "scam"})
 _LIST_MAILBOX_RE = re.compile(r'\((?P<flags>[^)]*)\)\s+(?:"[^"]*"|NIL)\s+(?P<name>.+)$')

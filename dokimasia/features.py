@@ -38,7 +38,7 @@ SHARED_SENDER_DOMAINS = frozenset({
     "sendgrid.net", "amazonses.com", "mailchimp.com", "mandrillapp.com",
     "mailgun.org", "postmarkapp.com", "sparkpostmail.com",
     "exactonline.nl", "mollie.com", "stripe.com",
-    "google.com", "google.nl", "google.de", "google.co.uk",
+    "google.com", "google.nl", "google.de", "google.fr", "google.co.uk",
     "microsoft.com", "mail.microsoft", "outlook.com", "icloud.com",
     "onmicrosoft.com", "onmicrosoft.de", "appspotmail.com",
     "shopifyemail.com", "hubspotemail.net", "zendesk.com", "freshdesk.com",
@@ -73,6 +73,8 @@ _SERVICE_ROLE_LOCALS = frozenset({
     "contact", "kontakt", "postmaster", "mailer-daemon", "team", "orders",
     "bestellung", "bestellingen", "account", "accounts", "kundenportal",
     "servicecenter", "webmaster",
+    "facturation", "facture", "factures", "serviceclient", "nepasrepondre",
+    "ne-pas-repondre", "abonnement", "commandes",
 })
 _PERSONAL_SEP_RE = re.compile(r"^[a-z]{2,20}(?:[._-][a-z]{2,20})+$")
 _PERSONAL_INIT_RE = re.compile(r"^[a-z]\.[a-z]{2,20}$")
@@ -155,6 +157,8 @@ def dual_use_sender_context(from_addr: str) -> dict | None:
         "billing", "factuur", "facturen", "rechnung", "rechnungen", "invoice",
         "invoices", "newsletter", "notifications", "security", "helpdesk",
         "postmaster", "webmaster", "kundenportal", "servicecenter",
+        "facturation", "facture", "factures", "serviceclient", "nepasrepondre",
+        "abonnement", "commandes",
     )):
         role = "service_role"
     elif (
@@ -3387,15 +3391,19 @@ _FOOTER_PATH_TOKENS = (
     "/unsubscribe", "/opt-out", "/optout", "/preferences",
     "/manage-preferences", "/email-preferences", "/privacy",
     "/terms", "/impressum", "/datenschutz",
+    "/desabonnement", "/desinscription", "/confidentialite", "/mentions-legales",
 )
 _FOOTER_ANCHOR_TOKENS = (
     "unsubscribe", "afmelden", "abmelden", "uitschrijven",
     "opt out", "opt-out", "privacy", "preferences",
+    "désinscrire", "désabonner", "désabonnement", "désinscription",
+    "mentions légales", "confidentialité",
 )
 _SENSITIVE_PATH_TOKENS = (
     "/login", "/signin", "/sign-in", "/verify", "/confirm", "/reset",
     "/password", "/account", "/billing", "/invoice", "/payment",
     "/pay", "/update", "/secure", "/oauth", "/sso",
+    "/connexion", "/compte", "/facture", "/paiement", "/securite",
 )
 
 
@@ -3417,7 +3425,12 @@ def _strip_quoted_plain_lines(text: str) -> str:
         stripped = line.strip()
         if stripped.startswith(">"):
             continue
-        if re.match(r"^-{2,}\s*(original message|oorspronkelijk bericht|urspr[üu]ngliche nachricht)\s*-{2,}$", stripped, re.I):
+        if re.match(
+            r"^-{2,}\s*(original message|oorspronkelijk bericht|urspr[üu]ngliche nachricht|"
+            r"message d['’]origine|message transf[ée]r[ée])\s*-{2,}$",
+            stripped,
+            re.I,
+        ):
             break
         kept.append(line)
     return "\n".join(kept)
@@ -4656,8 +4669,9 @@ def _style_hides_element(attrs_dict: dict[str, str], parent_bg_non_white: bool) 
 _PREHEADER_SENSITIVE_RE = re.compile(
     r"(?:https?://|www\.|@|"
     r"\b(?:password|passcode|credential|wachtwoord|passwort|kennwort|log[ -]?in|sign[ -]?in|"
-    r"inlog|anmeld|verif|otp|2fa|mfa|iban|bank|wire|invoice|factuur|rechnung|betaal|betalen|"
-    r"whatsapp|telegram|signal|urgent|dringend|spoed)\b)",
+    r"inlog|anmeld|verif|vérif|otp|2fa|mfa|iban|bank|banque|bancaire|wire|virement|"
+    r"invoice|factuur|rechnung|facture|betaal|betalen|paiement|connexion|identifiant|"
+    r"mot\s+de\s+passe|whatsapp|telegram|signal|urgent|dringend|spoed)\b)",
     re.I,
 )
 

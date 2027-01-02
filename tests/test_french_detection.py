@@ -260,3 +260,74 @@ class FrenchDetectionTests(unittest.TestCase):
                         self.assertEqual("qr_lookalike_domain" in final["signal_codes"], request)
                         self.assertEqual("amelii.fr" in str(decision.reasons), request)
                         self.assertNotIn("mot de passe", str(decision.reasons))
+
+    def test_french_autopay_action_links_and_anchors_blocked(self):
+        from dokimasia import investigator
+
+        # Benign French info link stays clean for Option 3B autopay clearance
+        ok = investigator._autopay_brand_links_clean(
+            links=[{"href": "https://fournisseur.example/faq/prelevement", "anchor": "En savoir plus"}],
+            sender_domain="fournisseur.example",
+            sender_reg="fournisseur.example",
+            established_link_hosts=frozenset({"fournisseur.example"}),
+        )
+        self.assertTrue(ok)
+
+        # French action paths, query params, and anchor texts must be rejected
+        for href, anchor in (
+            ("https://fournisseur.example/connexion", "Accès"),
+            ("https://fournisseur.example/payer/facture", "Facture"),
+            ("https://fournisseur.example/remboursement", "Info"),
+            ("https://fournisseur.example/espace?action=annuler", "Info"),
+            ("https://fournisseur.example/info", "Payer maintenant"),
+            ("https://fournisseur.example/info", "Se connecter"),
+            ("https://fournisseur.example/info", "Résilier"),
+            ("https://fournisseur.example/info", "Resilier"),
+            ("https://fournisseur.example/info", "Mettre a jour la carte"),
+        ):
+            with self.subTest(href=href, anchor=anchor):
+                clean = investigator._autopay_brand_links_clean(
+                    links=[{"href": href, "anchor": anchor}],
+                    sender_domain="fournisseur.example",
+                    sender_reg="fournisseur.example",
+                    established_link_hosts=frozenset({"fournisseur.example"}),
+                )
+                self.assertFalse(clean, f"Expected French action link rejected: {href} / {anchor}")
+
+    def test_french_features_sensors_and_imap_folder_safety(self):
+        from dokimasia import actions, imap_client, instance, sent_watch
+
+        # 1. Dual-use French consumer service addresses
+        self.assertTrue(features.dual_use_sender_context("facturation@orange.fr"))
+        self.assertTrue(features.dual_use_sender_context("serviceclient@laposte.net"))
+        self.assertTrue(features.is_shared_sender_domain("google.fr"))
+
+        # 2. French quoted/forwarded headers stripped cleanly
+        stripped = features._strip_quoted_plain_lines(
+            "Bonjour,\n---- Message d'origine ----\nAncien texte\n---- Message transféré ----\nAutre"
+        )
+        self.assertEqual(stripped.strip(), "Bonjour,")
+
+        # 3. French callback lure phrases present (synced with PR #281)
+        for phrase in ("prélèvement non autorisé", "résilier votre abonnement", "demande de remboursement"):
+            self.assertIn(phrase, features._CALLBACK_LURE_PHRASES)
+
+        # 4. French preheader sensitive regex & footer tokens
+        self.assertIsNotNone(features._PREHEADER_SENSITIVE_RE.search("Saisissez votre mot de passe pour valider le virement"))
+        self.assertIsNotNone(features._PREHEADER_SENSITIVE_RE.search("Connexion requise pour consulter votre facture"))
+        self.assertIn("/confidentialite", features._FOOTER_PATH_TOKENS)
+        self.assertIn("mentions légales", features._FOOTER_ANCHOR_TOKENS)
+
+        # 5. French IMAP folder safety & discovery
+        for forbidden in ("Courrier indésirable", "Indésirables", "Éléments supprimés", "Pourriel", "Corbeille"):
+            self.assertTrue(actions.is_forbidden_folder(forbidden), forbidden)
+        self.assertTrue(actions.is_trash_folder("Éléments supprimés"))
+        self.assertTrue(actions.is_sent_folder("Éléments envoyés"))
+        self.assertTrue(actions.is_draft_folder("Brouillon"))
+        self.assertIn("courrier indésirable", imap_client._SPAM_DISCOVERY_SEGMENTS)
+        self.assertIn("Messages envoyés", sent_watch._FALLBACK_SENT_FOLDERS)
+
+        # 6. Default detection_packs table includes taxonomy_fr
+        packs = instance.parse_detection_packs_table({})
+        self.assertIn("taxonomy_fr", packs.taxonomy_packs)
+

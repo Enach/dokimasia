@@ -48,7 +48,7 @@ CONSUMER_DOMAINS = frozenset({
     "appleid.com",
     "yahoo.com", "yahoo.nl", "proton.me", "protonmail.com", "gmx.com", "gmx.net",
     "gmx.de", "web.de", "t-online.de", "online.de", "freenet.de", "arcor.de",
-    "bluewin.ch", "orange.fr", "laposte.net",
+    "bluewin.ch",
     "ziggo.nl", "kpnmail.nl", "xs4all.nl", "hetnet.nl", "planet.nl", "upcmail.nl",
     "chello.nl", "home.nl", "casema.nl", "telfort.nl", "caiway.nl", "zeelandnet.nl",
     "orange.fr", "wanadoo.fr", "free.fr", "laposte.net", "sfr.fr", "neuf.fr",

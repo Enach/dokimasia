@@ -787,7 +787,7 @@ def parse_detection_packs_table(raw: object) -> InstanceDetectionPacksCfg:
         custom_tactic_file=_expect_str(raw, "custom_tactic_file", "detection_packs", "").strip(),
         taxonomy_packs=_expect_str_list(
             raw, "taxonomy_packs", "detection_packs",
-            ("taxonomy_global", "taxonomy_nl", "taxonomy_de"),
+            ("taxonomy_global", "taxonomy_nl", "taxonomy_de", "taxonomy_fr"),
         ),
         custom_taxonomy_file=_expect_str(raw, "custom_taxonomy_file", "detection_packs", "").strip(),
     )
